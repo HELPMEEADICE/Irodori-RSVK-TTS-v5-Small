@@ -1,5 +1,12 @@
 # Irodori RSVK TTS v5 Small
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?logo=windows)](#从源码构建)
+[![CUDA](https://img.shields.io/badge/GPU-CUDA-76B900?logo=nvidia&logoColor=white)](crates/cuda/README.md)
+[![Vulkan](https://img.shields.io/badge/GPU-Vulkan-AC162C?logo=vulkan)](crates/vulkan/README.md)
+[![Audio](https://img.shields.io/badge/audio-48%20kHz-8A2BE2)](#推理选项)
+
 **默认解码**　`model.decoder_math` 默认是 `auto`。支持 TF32 的 NVIDIA CUDA 设备会自动使用 TF32 乘法，保留 FP32 累加和存储。Vulkan、较早 CUDA 设备和设置了 `NVIDIA_TF32_OVERRIDE=0` 的环境使用严格 FP32。旧配置若写了 `fp32` 会继续生效，改成 `auto` 即可启用自动选择。
 
 **切换方式**　给合成、服务或基准命令加 `--decoder-math fp32` 可恢复严格解码，加 `--decoder-math auto` 可覆盖旧配置。显式 `--decoder-math tf32` 在不支持时返回错误。优先顺序为命令行、CUDA 环境变量 `IRO_CUDA_TF32=0/1`、配置文件。通过启动日志、`/healthz` 或推理统计的 `codec_math` 和 `decoder_tf32_scope` 核查实际选择。主模型 BF16 允许全部适用的解码卷积使用 TF32，主模型 FP32 只对后两级残差卷积启用。若要两者都用严格 FP32，请同时指定 `--dtype fp32 --decoder-math fp32`。
@@ -85,4 +92,8 @@ cargo build --locked --release --no-default-features --features cuda
 ~~~
 
 使用 `-ModelSource .\models` 可把原始模型复制到新建的便携目录，不写入 ZIP。只在本机保留测试音频和 Golden。开发期 Python 对照见 [数值测试](tools/golden/README.md)。源码的架构与缓冲复用说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 许可证与模型
+
+本项目源码以 [GNU GPL v3.0](LICENSE) 发布。原始模型权重不包含在仓库或发行 ZIP 中，其使用与分发需遵循各自上游条款：[Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) 和 [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)。上游许可证文本保留在 [licenses](licenses/)；第三方依赖亦有各自的许可条款。
 
