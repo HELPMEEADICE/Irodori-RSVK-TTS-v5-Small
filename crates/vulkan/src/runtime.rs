@@ -45,6 +45,7 @@ struct Vulkan {
     fma_mlp: bool,
     wide_mlp: bool,
     rf_bias: bool,
+    rf_split: bool,
     text_split: bool,
     efficient: bool,
     split_k: bool,
@@ -149,6 +150,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             fma_mlp,
             wide_mlp: std::env::var("IRO_VULKAN_FMA_WIDE").as_deref() == Ok("1"),
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
+            rf_split: std::env::var("IRO_VULKAN_RF_SPLIT").as_deref() == Ok("1"),
             text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
@@ -708,27 +710,36 @@ impl Backend for Vulkan {
             grid.constants[5] = self.round_linear as u32;
             // The RF output projection may materialize BF16 before bias.
             // Other biased projections still add the bias to FP32 accumulators.
-            grid.constants[6] =
-                (self.rf_bias && c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280)
-                    as u32;
+            let rf_output = c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280;
+            let short_mma = self.small_mma && self.pipelines.len() > SHADERS.len() + 1;
+            let rf_split = self.rf_split
+                && rf_output
+                && short_mma
+                && self.adapter.mma
+                && (65..=512).contains(&m);
+            grid.constants[6] = ((self.rf_bias && rf_output) || rf_split) as u32;
             if !self.fp16
                 && self.adapter.mma
                 && m > 1
-                && (n % 64 == 0 || (self.mma_tail && n % 16 == 0))
+                && (n % 64 == 0 || (self.mma_tail && n % 16 == 0) || rf_split)
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
-                let short = self.small_mma
-                    && m <= 128
-                    && self.pipelines.len() > SHADERS.len() + 1
-                    && n / 16 <= 65535;
+                let short = rf_split || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
-                grid.constants[7] = (short
+                grid.constants[7] = if rf_split {
+                    192
+                } else if short
                     && self.text_split
                     && self.round_linear
                     && m <= 16
                     && n == 768
-                    && k == 3072) as u32;
+                    && k == 3072
+                {
+                    384
+                } else {
+                    0
+                };
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
             } else if self.fma_mlp && !self.fp16 {
