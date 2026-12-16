@@ -40,6 +40,7 @@ impl Replay {
             nodes
         };
         let count = nodes.len() as u32;
+        let ranges = std::env::var("IRO_VULKAN_GRAPH_RANGES").as_deref() == Ok("1");
         unsafe {
             let mut result = Self {
                 dispatches: nodes.len(),
@@ -93,7 +94,7 @@ impl Replay {
                 if !optimize
                     || nodes[batch..index]
                         .iter()
-                        .any(|prior| node.conflicts(prior))
+                        .any(|prior| node.hazard(prior, ranges))
                 {
                     engine.barrier(result.cmd);
                     batch = index;
@@ -102,7 +103,9 @@ impl Replay {
                 node.record(engine, result.cmd, set);
             }
             if std::env::var_os("IRO_VULKAN_GRAPH_STATS").is_some() {
-                eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers");
+                let whole = plan::critical(&nodes, false);
+                let partial = plan::critical(&nodes, true);
+                eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers, critical whole={whole} ranges={partial}");
             }
             dev.end_command_buffer(result.cmd)?;
             result.barriers = barriers;

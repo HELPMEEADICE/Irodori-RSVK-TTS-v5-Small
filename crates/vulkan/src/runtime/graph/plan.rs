@@ -38,6 +38,43 @@ impl Node {
         self.buffers.iter().any(|&v| earlier.writes(v))
             || earlier.buffers.iter().any(|&v| self.writes(v))
     }
+
+    fn copy(&self) -> bool {
+        self.grid.shader == 0 && self.grid.constants[0] == 4 && self.grid.constants[10] == 0
+    }
+
+    pub(super) fn hazard(&self, earlier: &Node, ranges: bool) -> bool {
+        if !ranges || !self.copy() || !earlier.copy() {
+            return self.conflicts(earlier);
+        }
+        // Copy uses only bindings 0 (dst) and 1 (src), both in float
+        // elements. Check WAW, RAW, WAR separately even for in-place copies.
+        let p = self.grid.constants;
+        let q = earlier.grid.constants;
+        [(0, 0), (1, 0), (0, 1)].into_iter().any(|(a, b)| {
+            let x = u64::from(p[3 - a]);
+            let y = u64::from(q[3 - b]);
+            same(self.buffers[a], earlier.buffers[b])
+                && x < y + u64::from(q[1])
+                && y < x + u64::from(p[1])
+        })
+    }
+}
+
+// Diagnostic only. Compute the minimum barrier count implied by the
+// dependency DAG, independent of the order used when recording commands.
+pub(super) fn critical(nodes: &[Node], ranges: bool) -> usize {
+    let mut depth = Vec::with_capacity(nodes.len());
+    for (i, node) in nodes.iter().enumerate() {
+        let mut current = 0;
+        for (prev, &d) in nodes[..i].iter().zip(&depth) {
+            if d >= current && node.hazard(prev, ranges) {
+                current = d + 1;
+            }
+        }
+        depth.push(current);
+    }
+    depth.into_iter().max().unwrap_or(0)
 }
 
 // During replay the plain output is still observable through the backend API.
@@ -116,6 +153,27 @@ mod tests {
         )
         .unwrap();
         Node { grid, buffers }
+    }
+    #[test]
+    fn copy_hazards() {
+        let copy = |out, input, dst, src| {
+            let mut x = map(out, input, 2);
+            x.grid = Grid::for_op(Op::Copy { dst, src, len: 8 }, [64; 4]).unwrap();
+            x
+        };
+        let left = copy(1, 0, 0, 0);
+        let right = copy(1, 2, 8, 0);
+        assert!(left.hazard(&right, false));
+        assert!(!left.hazard(&right, true));
+        assert!(left.hazard(&copy(1, 3, 7, 0), true));
+        assert!(left.hazard(&copy(0, 2, 7, 0), true));
+        assert!(!left.hazard(&copy(0, 2, 8, 0), true));
+        assert!(left.hazard(&copy(2, 1, 0, 7), true));
+        assert!(!left.hazard(&copy(2, 1, 0, 8), true));
+        assert!(left.hazard(&copy(1, 1, 8, 0), true));
+        let graph = [left, right, map(3, 1, 2)];
+        assert_eq!(critical(&graph, false), 2);
+        assert_eq!(critical(&graph, true), 1);
     }
     #[test]
     fn schedule_preserves_aliases_and_fused_writes() {
