@@ -293,5 +293,12 @@ void main(){
             y[base+p[3]*640]=uintBitsToFloat(bf16(c[src])|(bf16(c[src+1])<<16));
             break;
         }
+        case 14: {
+            // Concatenate two or three FP32 parameter spans into scratch.
+            if(i<d) y[p[4]+i]=a[i];
+            else if(i<p[3]) y[p[4]+i]=b[i-d];
+            else y[p[4]+i]=c[i-p[3]];
+            break;
+        }
     }
 }

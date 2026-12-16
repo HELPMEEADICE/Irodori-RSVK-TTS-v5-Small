@@ -1,5 +1,6 @@
 use super::{vk, Grid, Id, Vulkan, RES1, RES7};
 use anyhow::{ensure, Context, Result};
+use iro_gpu::Backend;
 use vk::DescriptorBufferInfo as View;
 
 // Coalesce read-only tensors on the same allocation page into one binding.
@@ -80,22 +81,62 @@ impl Vulkan {
         let tmp = view(temp, len)?;
         let w1 = view(w1, channels * channels * 7)?;
         let limit = self.adapter.props.limits.max_storage_buffer_range;
-        let params = combine(
-            [
-                view(a0, channels)?,
-                view(b1, channels)?,
-                view(a2, channels)?,
-            ],
-            limit,
-        );
-        let linear = combine([view(w3, channels * channels)?, view(b3, channels)?], limit);
-        let (Some((params, offsets)), Some((pointwise, matrix))) = (params, linear) else {
-            status(match (params.is_none(), linear.is_none()) {
-                (true, true) => "both_spans_unavailable",
-                (false, true) => "linear_span_unavailable",
-                _ => "snake_span_unavailable",
-            });
-            return Ok(false);
+        let [a0, b1, a2] = [
+            view(a0, channels)?,
+            view(b1, channels)?,
+            view(a2, channels)?,
+        ];
+        let [w3, b3] = [view(w3, channels * channels)?, view(b3, channels)?];
+        let force = std::env::var("IRO_VULKAN_RESIDUAL_PACK").as_deref() == Ok("1");
+        let limit = if force { 0 } else { limit };
+        let params = combine([a0, b1, a2], limit);
+        let linear = combine([w3, b3], limit);
+        let ((params, offsets), (pointwise, matrix)) = match (params, linear) {
+            (Some(p), Some(w)) => (p, w),
+            _ => {
+                // Decoding follows sampling on the same queue. No graph
+                // reuses packed activations from a previous execution.
+                let id = match self.residual_scratch.or(self.mlp_scratch) {
+                    Some(id) => id,
+                    None => match self.alloc(384 * (384 + 4) * 4) {
+                        Ok(id) => {
+                            self.residual_scratch = Some(id);
+                            id
+                        }
+                        Err(_) => {
+                            status("workspace_unavailable");
+                            return Ok(false);
+                        }
+                    },
+                };
+                let scratch = self.arena.view(id)?;
+                let n = channels;
+                let p = if let Some(p) = params {
+                    p
+                } else {
+                    self.enqueue(
+                        Grid::element(&[14, 3 * n, n, 2 * n, 0])?,
+                        [scratch, a0, b1, a2],
+                    )?;
+                    (scratch, [0, n as u32, (2 * n) as u32])
+                };
+                let w = if let Some(w) = linear {
+                    w
+                } else {
+                    let len = n * n + n;
+                    self.enqueue(
+                        Grid::element(&[14, len, n * n, len, 3 * n])?,
+                        [scratch, w3, b3, b3],
+                    )?;
+                    (scratch, [(3 * n) as u32, (3 * n + n * n) as u32])
+                };
+                status(match (params.is_none(), linear.is_none()) {
+                    (true, true) => "packed_both",
+                    (false, true) => "packed_linear",
+                    _ => "packed_snake",
+                });
+                (p, w)
+            }
         };
         let mut first = Grid::conv7(rows, channels, dilation, true)?;
         let mut second = Grid::conv7(rows, channels, 1, true)?;

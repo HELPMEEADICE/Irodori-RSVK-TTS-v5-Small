@@ -69,6 +69,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
             "timestep",
             "modulate",
             "pack_branch",
+            "pack_residual",
         ][p[0] as usize],
         1 => ["rmsnorm", "layernorm", "weightnorm"][p[3] as usize],
         2 if p[3] != 0 => "gemm_packed",
@@ -210,8 +211,11 @@ impl Profile {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
         eprintln!(
-            "vk_workspace packed_bytes={}",
+            "vk_workspace packed_bytes={} residual_bytes={}",
             gpu.mlp_scratch
+                .and_then(|id| gpu.arena.view(id).ok())
+                .map_or(0, |v| v.range),
+            gpu.residual_scratch
                 .and_then(|id| gpu.arena.view(id).ok())
                 .map_or(0, |v| v.range)
         );
