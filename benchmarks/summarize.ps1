@@ -1,4 +1,4 @@
-param([string]$Out='artifacts', [ValidateSet('fp32','tf32')][string]$DecoderMath='fp32')
+param([string]$Out='artifacts', [ValidateSet('auto','fp32','tf32')][string]$DecoderMath='auto')
 $ErrorActionPreference='Stop'
 function Get-Quantile($Values,$P) {
     if (!$Values.Count) { return $null }
@@ -16,7 +16,6 @@ function Get-PeakMiB($Values) {
     return [math]::Round(($Values | Measure-Object -Maximum).Maximum / 1MB,2)
 }
 foreach($backend in 'python','cuda','vulkan','flash'){
-  $expectedMath=if($backend -eq 'cuda'){$DecoderMath.ToLowerInvariant()}else{'fp32'}
   $expectedBackend=if($backend -eq 'flash'){'cuda'}else{$backend}
   foreach($case in 'standard','reference','long','mixed','variable'){
     $file=Join-Path $Out "$backend-$case.jsonl"
@@ -25,6 +24,14 @@ foreach($backend in 'python','cuda','vulkan','flash'){
     }
     if(!(Test-Path $file)){continue}
     $rows=@(Get-Content $file |ForEach-Object {$_|ConvertFrom-Json} |Where-Object {$null -ne $_.warmup})
+    $expectedMath='fp32'
+    if($backend -eq 'cuda'){
+        $expectedMath=$DecoderMath.ToLowerInvariant()
+        if($expectedMath -eq 'auto'){
+            $expectedMath=if($rows.Count -and $rows[0].PSObject.Properties['codec_math']){$rows[0].codec_math}else{'fp32'}
+            if($expectedMath -notin 'fp32','tf32'){throw "Invalid codec_math in $file"}
+        }
+    }
     foreach($group in ($rows|Group-Object {if($case -in 'mixed','variable'){$case} else{$_.seconds}})){
         $warm=($group.Group|Where-Object warmup|Select-Object -First 1)
         $data=@($group.Group|Where-Object {!$_.warmup})

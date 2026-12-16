@@ -8,7 +8,7 @@ param(
     [ValidateRange(0,1000)] [int]$Warmup=3,
     [ValidateRange(1,10000)] [int]$Runs=10,
     [switch]$Telemetry,
-    [ValidateSet('fp32','tf32')][string]$DecoderMath
+    [ValidateSet('auto','fp32','tf32')][string]$DecoderMath
 )
 $ErrorActionPreference='Stop'
 $seconds='1,2,5,10,20,30,45,60'
@@ -40,7 +40,8 @@ if ($Case -eq 'reference'){
     else{$argumentsList+=@('--reference-audio',$Voice)}
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
-foreach($flag in 'IRO_CUDA_EVENTS','IRO_VULKAN_TIMESTAMPS','IRO_STAGE_PROFILE','IRO_NO_GRAPH','IRO_INJECT_DIR'){
+foreach($flag in 'IRO_CUDA_EVENTS','IRO_VULKAN_TIMESTAMPS','IRO_STAGE_PROFILE','IRO_NO_GRAPH','IRO_INJECT_DIR',
+                 'IRO_CUDA_TF32_OPS','IRO_CUDA_TF32_FIXED','IRO_TF32_WINDOW','IRO_TRIM_STAGE2'){
     if(Test-Path "Env:$flag"){throw "Unset diagnostic option $flag for a production benchmark"}
 }
 $dest=Join-Path $Out "$Backend-$Case.jsonl"
