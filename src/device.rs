@@ -4,9 +4,10 @@ use iro_weights::{DType, Weights};
 use serde::Serialize;
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
+    time::Instant,
 };
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct Stats {
@@ -97,6 +98,9 @@ pub struct T {
     pub d: usize,
 }
 impl T {
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.bytes
+    }
     pub fn id(&self) -> Id {
         self.buf.id
     }
@@ -119,6 +123,7 @@ pub(crate) struct ScheduleCache {
     pub packed: T,
 }
 pub struct Device {
+    stages: Option<RefCell<BTreeMap<&'static str, (usize, f64)>>>,
     pool: Rc<RefCell<Pool>>,
     pub main: Weights,
     pub codec: Weights,
@@ -180,6 +185,8 @@ impl Device {
             }
         }
         Ok(Self {
+            stages: (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1"))
+                .then(Default::default),
             main,
             codec,
             cache: Default::default(),
@@ -200,6 +207,47 @@ impl Device {
     }
     pub fn stats(&self) -> Stats {
         self.pool.borrow().stats.clone()
+    }
+    pub(crate) fn profiling(&self) -> bool {
+        self.stages.is_some()
+    }
+    /// Diagnostic, inclusive synchronized wall time. Nested spans overlap.
+    #[inline]
+    pub(crate) fn measured<R>(
+        &self,
+        name: &'static str,
+        run: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let Some(stages) = &self.stages else {
+            return run();
+        };
+        self.sync()?;
+        let start = Instant::now();
+        let value = run()?;
+        self.sync()?;
+        let elapsed = start.elapsed().as_secs_f64() * 1e3;
+        let mut stages = stages.borrow_mut();
+        let entry = stages.entry(name).or_default();
+        entry.0 += 1;
+        entry.1 += elapsed;
+        Ok(value)
+    }
+    pub(crate) fn take_profile(&self) -> Option<serde_json::Value> {
+        let stages = self.stages.as_ref()?;
+        let cache: usize = self.cache.borrow().values().map(T::capacity).sum();
+        let schedule = self
+            .schedule_cache
+            .borrow()
+            .as_ref()
+            .map_or(0, |s| s.table.capacity() + s.packed.capacity());
+        Some(serde_json::json!({
+            "calls_inclusive_ms": stages.take(), "parameter_cache_bytes": cache,
+            "schedule_cache_bytes": schedule
+        }))
+    }
+    pub(crate) fn start_sample(&self) {
+        let mut p = self.pool.borrow_mut();
+        p.stats.stage_peak = p.stats.active;
     }
     pub fn prefer_modulate(&self) -> bool {
         self.pool.borrow().backend.prefer_modulate()
@@ -425,12 +473,14 @@ impl Device {
         let rows = if t.shape.len() > 1 { t.shape[0] } else { 1 };
         let d = t.data.len() / 4 / rows;
         let src = self.alloc(rows, d, 4, persist && !pack)?;
-        self.upload(&src, t.data)?;
+        self.measured("weight_upload", || self.upload(&src, t.data))?;
         if !pack {
             return Ok(src);
         }
         let y = self.alloc(rows, d, 2, true)?;
-        self.dispatch(Op::Pack { len: rows * d }, &y, &src, None, None)?;
+        self.measured("weight_pack", || {
+            self.dispatch(Op::Pack { len: rows * d }, &y, &src, None, None)
+        })?;
         Ok(y)
     }
     pub fn w(&self, name: &str) -> Result<T> {

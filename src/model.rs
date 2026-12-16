@@ -157,7 +157,9 @@ impl Device {
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
         let a = self.linear(x, &format!("{p}.mlp.w1"))?;
         let b = self.linear(x, &format!("{p}.mlp.w3"))?;
-        let h = self.round(self.map(&a, 3, Some(&b), None, 1.)?)?;
+        let h = self.measured("swiglu", || {
+            self.round(self.map(&a, 3, Some(&b), None, 1.)?)
+        })?;
         self.linear(&h, &format!("{p}.mlp.w2"))
     }
     pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {
@@ -193,21 +195,23 @@ impl Device {
         offset: usize,
         trace_layer: Option<usize>,
     ) -> Result<T> {
-        let project = |s: &str| self.linear(x, &format!("{p}.{s}"));
+        let project = |s: &str| self.measured("qkv_gate", || self.linear(x, &format!("{p}.{s}")));
         let qk = |s: &str| -> Result<T> {
             let y = self.norm(&project(&format!("w{s}"))?, &format!("{p}.{s}_norm"), false)?;
-            self.rope(
-                &y,
-                if x.d == 768 { 12 } else { 10 },
-                10000.,
-                false,
-                offset as f32,
-                1.,
-            )
+            self.measured("rope", || {
+                self.rope(
+                    &y,
+                    if x.d == 768 { 12 } else { 10 },
+                    10000.,
+                    false,
+                    offset as f32,
+                    1.,
+                )
+            })
         };
         let y = self.joint_sdpa(qk("q")?, qk("k")?, project("wv")?, ctx, trace_layer)?;
         let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
-        self.linear(&h, &format!("{p}.wo"))
+        self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")))
     }
     /// Only the linears and the head-wise norms span branches. Positions
     /// restart at the continuation offset and each branch has its own keys.
@@ -220,7 +224,7 @@ impl Device {
         trace_layer: Option<usize>,
     ) -> Result<T> {
         let rows = x.rows / parts.len();
-        let project = |s: &str| self.linear(x, &format!("{p}.{s}"));
+        let project = |s: &str| self.measured("qkv_gate", || self.linear(x, &format!("{p}.{s}")));
         let q = self.norm(&project("wq")?, &format!("{p}.q_norm"), false)?;
         let k = self.norm(&project("wk")?, &format!("{p}.k_norm"), false)?;
         let v = project("wv")?;
@@ -228,14 +232,16 @@ impl Device {
         let all = self.empty(x.rows, x.d)?;
         for (j, ctx) in parts.iter().enumerate() {
             let rot = |t| {
-                self.rope(
-                    &self.range(t, j * rows, rows)?,
-                    10,
-                    10000.,
-                    false,
-                    offset as f32,
-                    1.,
-                )
+                self.measured("rope_slice", || {
+                    self.rope(
+                        &self.range(t, j * rows, rows)?,
+                        10,
+                        10000.,
+                        false,
+                        offset as f32,
+                        1.,
+                    )
+                })
             };
             let y = self.joint_sdpa(
                 rot(&q)?,
@@ -247,7 +253,7 @@ impl Device {
             self.copy(&all, &y, 0, j * y.len(), y.len())?;
         }
         let h = self.round(self.map(&all, 5, Some(&gate), None, 1.)?)?;
-        self.linear(&h, &format!("{p}.wo"))
+        self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")))
     }
     fn joint_sdpa(
         &self,
@@ -274,7 +280,7 @@ impl Device {
                 self.dump(&format!("attn_{name}_{i}"), t)?;
             }
         }
-        let y = self.attention(&q, &k, &v, 0)?;
+        let y = self.measured("attention", || self.attention(&q, &k, &v, 0))?;
         if let Some(i) = trace_layer {
             self.dump(&format!("attn_y_{i}"), &y)?;
         }

@@ -24,6 +24,9 @@ impl Device {
         })
     }
     fn conv(&self, x: &T, key: &str, stride: usize, dilation: usize) -> Result<T> {
+        self.measured("conv", || self.conv_inner(x, key, stride, dilation))
+    }
+    fn conv_inner(&self, x: &T, key: &str, stride: usize, dilation: usize) -> Result<T> {
         let w = self.conv_weights(key, false)?;
         let b = self.param(&format!("{key}.bias"))?;
         let k = w.d / x.d;
@@ -101,7 +104,7 @@ impl Device {
     fn snake(&self, x: &T, key: &str) -> Result<T> {
         let a = self.param(&format!("{key}.alpha"))?;
         ensure!(a.len() == x.d, "snake channels");
-        self.map(x, 7, Some(&a), None, 1.)
+        self.measured("snake", || self.map(x, 7, Some(&a), None, 1.))
     }
     fn res(&self, x: &T, key: &str, dilation: usize) -> Result<T> {
         let mut h = self.snake(x, &format!("{key}.block.0"))?;
@@ -111,19 +114,24 @@ impl Device {
         self.map(&h, 0, Some(x), None, 1.)
     }
     fn decode_stage(&self, mut x: T, stage: usize) -> Result<T> {
-        let key = format!("decoder.model.{stage}.block");
-        let base = 6 * (stage - 1);
-        let capture = |i: usize, t: &T| self.dump(&format!("decoder_{}", base + i), t);
-        x = self.snake(&x, &format!("{key}.0"))?;
-        capture(1, &x)?;
-        x = self.up(&x, &format!("{key}.1"), [12, 10, 8, 2][stage - 1])?;
-        capture(2, &x)?;
-        for (j, (i, dil)) in [(4, 1), (5, 3), (8, 9)].into_iter().enumerate() {
-            x = self.res(&x, &format!("{key}.{i}"), dil)?;
-            capture(3 + j, &x)?
-        }
-        capture(6, &x)?;
-        Ok(x)
+        let name = ["decoder_1", "decoder_2", "decoder_3", "decoder_4"][stage - 1];
+        self.measured(name, || {
+            let key = format!("decoder.model.{stage}.block");
+            let base = 6 * (stage - 1);
+            let capture = |i: usize, t: &T| self.dump(&format!("decoder_{}", base + i), t);
+            x = self.snake(&x, &format!("{key}.0"))?;
+            capture(1, &x)?;
+            x = self.measured("conv_transpose", || {
+                self.up(&x, &format!("{key}.1"), [12, 10, 8, 2][stage - 1])
+            })?;
+            capture(2, &x)?;
+            for (j, (i, dil)) in [(4, 1), (5, 3), (8, 9)].into_iter().enumerate() {
+                x = self.res(&x, &format!("{key}.{i}"), dil)?;
+                capture(3 + j, &x)?
+            }
+            capture(6, &x)?;
+            Ok(x)
+        })
     }
     fn decode_tail(&self, x: T) -> Result<T> {
         let mut y = self.decode_stage(x, 3)?;

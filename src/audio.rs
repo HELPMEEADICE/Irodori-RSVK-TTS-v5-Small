@@ -14,6 +14,8 @@ pub fn wav(samples: &[f32]) -> Result<Vec<u8>> {
         !samples.is_empty() && samples.len() <= ((u32::MAX - 36) / 2) as usize,
         "invalid WAV length"
     );
+    let start =
+        (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1")).then(std::time::Instant::now);
     let mut buf = Vec::with_capacity(44 + 2 * samples.len());
     let spec = WavSpec {
         channels: 1,
@@ -29,6 +31,9 @@ pub fn wav(samples: &[f32]) -> Result<Vec<u8>> {
         writer.write_sample((q31 >> 16) as i16)?;
     }
     writer.finalize()?;
+    if let Some(t) = start {
+        eprintln!("wav_encode_ms={:.4}", t.elapsed().as_secs_f64() * 1e3);
+    }
     Ok(buf)
 }
 

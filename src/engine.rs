@@ -142,12 +142,17 @@ impl Engine {
         } else {
             (name, backend(name, index)?)
         };
+        let gpu_ms = ms(t);
         let tok = Tokenizer::open(main_dir.join("tokenizer/tokenizer.json"))?;
+        let tokenizer_ms = ms(t) - gpu_ms;
         ensure!(
             matches!(dtype, "fp16" | "bf16" | "fp32" | "auto"),
             "invalid dtype"
         );
         let d = Device::from_dirs(gpu, main_dir, codec_dir, dtype != "fp32", budget, trace)?;
+        if d.profiling() {
+            eprintln!("setup gpu_ms={gpu_ms:.4} tokenizer_ms={tokenizer_ms:.4} weights_and_device_ms={:.4}", ms(t)-gpu_ms-tokenizer_ms);
+        }
         if dtype == "fp16" {
             d.set_fp16()?
         }
@@ -202,8 +207,12 @@ impl Engine {
         let mut parts = vec![];
         let mut frames = 0;
         for path in paths {
-            let wav = audio::prepare_reference(path, r.ref_normalize_db, r.ref_ensure_max, limit)?;
-            let mut z = self.d.encode_audio(&wav)?;
+            let wav = self.d.measured("reference_preprocess", || {
+                audio::prepare_reference(path, r.ref_normalize_db, r.ref_ensure_max, limit)
+            })?;
+            let mut z = self
+                .d
+                .measured("reference_codec", || self.d.encode_audio(&wav))?;
             if z.rows > cap - frames {
                 z = self.d.range(&z, 0, cap - frames)?;
             }
@@ -214,12 +223,15 @@ impl Engine {
             }
         }
         let z = self.d.cat(&parts.iter().collect::<Vec<_>>())?;
-        let t = self.d.latent_encoder(&z, "speaker")?;
+        let t = self
+            .d
+            .measured("speaker", || self.d.latent_encoder(&z, "speaker"))?;
         self.last_ref = Some((key, t.clone()));
         Ok((Some(t), false))
     }
     pub fn synth(&mut self, r: &Request, noise_path: Option<&Path>) -> Result<Vec<f32>> {
         let start = Instant::now();
+        self.d.take_profile();
         let stats_before = self.d.stats();
         ensure!(
             !r.text.trim().is_empty() && r.text.len() <= 65536,
@@ -237,13 +249,15 @@ impl Engine {
         let new_text = iro_weights::normalize(&r.text);
         ensure!(!new_text.trim().is_empty(), "empty normalized text");
         let combined = iro_weights::normalize(original) + &new_text;
-        let ids = self.tok.encode_raw(combined.trim(), 1024)?;
+        let ids = self
+            .d
+            .measured("tokenizer", || self.tok.encode_raw(combined.trim(), 1024))?;
         let (speaker, hit) = self.speaker(r)?;
         let d = &self.d;
         let text = if let Some((_, state)) = self.last_text.as_ref().filter(|(k, _)| *k == ids) {
             state.clone()
         } else {
-            let h = d.text(&ids, "text")?;
+            let h = d.measured("text", || d.text(&ids, "text"))?;
             self.last_text = Some((ids.clone(), h.clone()));
             h
         };
@@ -272,26 +286,28 @@ impl Engine {
             });
         ensure!(max >= r.min_seconds, "bad duration bounds");
         ensure!((max * 48000.) >= 1., "duration shorter than a sample");
-        let samples = if let Some(seconds) = r.seconds {
-            ensure!(seconds > 0. && seconds.is_finite(), "bad seconds");
-            ((seconds.clamp(r.min_seconds, max) * 48000.) as usize).max(1)
-        } else {
-            let pred = if r.continuation_wav.is_some() {
-                let new_ids = self.tok.encode_raw(new_text.trim(), 1024)?;
-                let previous = std::mem::replace(&mut c.text, d.text(&new_ids, "new")?);
-                let estimate = d.duration(&new_ids, &c)?;
-                c.text = previous;
-                estimate
+        let samples = d.measured("duration", || {
+            Ok(if let Some(seconds) = r.seconds {
+                ensure!(seconds > 0. && seconds.is_finite(), "bad seconds");
+                ((seconds.clamp(r.min_seconds, max) * 48000.) as usize).max(1)
             } else {
-                d.duration(&ids, &c)?
-            };
-            ensure!(pred.is_finite(), "duration not finite");
-            ((pred * r.duration_scale).round_ties_even() as usize)
-                .min((max * 48000.) as usize / 1920)
-                .max((r.min_seconds * 25.).ceil() as usize)
-                * 1920
-        }
-        .min((max * 48000.) as usize);
+                let pred = if r.continuation_wav.is_some() {
+                    let new_ids = self.tok.encode_raw(new_text.trim(), 1024)?;
+                    let previous = std::mem::replace(&mut c.text, d.text(&new_ids, "new")?);
+                    let estimate = d.duration(&new_ids, &c)?;
+                    c.text = previous;
+                    estimate
+                } else {
+                    d.duration(&ids, &c)?
+                };
+                ensure!(pred.is_finite(), "duration not finite");
+                ((pred * r.duration_scale).round_ties_even() as usize)
+                    .min((max * 48000.) as usize / 1920)
+                    .max((r.min_seconds * 25.).ceil() as usize)
+                    * 1920
+            }
+            .min((max * 48000.) as usize))
+        })?;
         let frames = samples.div_ceil(1920);
         if let Some(plain) = iro_weights::tag_dropout(combined.trim()) {
             let ids = self.tok.encode_raw(&plain, 1024)?;
@@ -332,11 +348,13 @@ impl Engine {
             noise_path.is_none() || r.sampler.speaker_uncond_mode != "noise",
             "external noise is incompatible with speaker noise"
         );
+        d.start_sample();
         let z = d
             .flow(&c, &initial, &r.sampler, seed)
             .inspect_err(|_| d.graph_abort())?;
         d.sync()?;
         let sample_ms = ms(t);
+        let sample_peak = d.stats().stage_peak;
         let t = Instant::now();
         let mut keep = samples;
         if r.trim_tail {
@@ -351,9 +369,9 @@ impl Engine {
             (z, 0)
         };
         let (base, tile) = d.begin_decode(self.step);
-        let y = d.decode(&z, tile)?;
+        let y = d.measured("decoder", || d.decode(&z, tile))?;
         let decode_extra = d.end_decode(base);
-        let mut audio = d.read(&y)?;
+        let mut audio = d.measured("wave_readback", || d.read(&y))?;
         audio.drain(..skip);
         audio.truncate(keep);
         ensure!(audio.len() == keep, "short decode");
@@ -369,6 +387,14 @@ impl Engine {
         }
         let total = ms(start);
         self.last = json!({"tile":tile,"decode_extra":decode_extra,"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
+        if let Some(mut profile) = self.d.take_profile() {
+            profile["sample_active_peak"] = json!(sample_peak);
+            profile["last_text_bytes"] =
+                json!(self.last_text.as_ref().map_or(0, |(_, t)| t.capacity()));
+            profile["last_reference_bytes"] =
+                json!(self.last_ref.as_ref().map_or(0, |(_, t)| t.capacity()));
+            self.last["diagnostic"] = profile;
+        }
         Ok(audio)
     }
 }

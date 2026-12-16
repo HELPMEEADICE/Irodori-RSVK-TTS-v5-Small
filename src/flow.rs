@@ -301,14 +301,17 @@ impl Device {
             table
         };
         let packed = self.empty(72, table.rows * 1280)?;
-        if batches.is_empty() {
-            self.pack_modulations(&table, &packed, None)?;
-        } else {
-            for (i, &m) in batches.iter().enumerate() {
-                let row = self.range(&table, i, 1)?;
-                self.pack_modulations(&self.cat(&vec![&row; m])?, &packed, Some(i))?;
+        self.measured("adaln_precompute", || {
+            if batches.is_empty() {
+                self.pack_modulations(&table, &packed, None)?;
+            } else {
+                for (i, &m) in batches.iter().enumerate() {
+                    let row = self.range(&table, i, 1)?;
+                    self.pack_modulations(&self.cat(&vec![&row; m])?, &packed, Some(i))?;
+                }
             }
-        }
+            Ok(())
+        })?;
         self.dump("modulations", &packed)?;
         *self.schedule_cache.borrow_mut() = Some(ScheduleCache {
             times: schedule.to_vec(),
@@ -413,7 +416,16 @@ impl Device {
         } else {
             None
         };
-        let mut kv = self.contexts(c, speaker_noise.as_ref())?;
+        let mut kv = self.measured("condition_kv", || self.contexts(c, speaker_noise.as_ref()))?;
+        if self.profiling() {
+            let bytes: usize = kv
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|(k, v)| k.capacity() + v.capacity())
+                .sum();
+            eprintln!("initial_kv_bytes={bytes}");
+        }
         let threshold = s.speaker_kv_min_t.unwrap_or(0.9);
         if let Some(k) = s.speaker_kv_scale {
             ensure!(
@@ -439,7 +451,9 @@ impl Device {
                 } else {
                     vec![]
                 };
-            self.precompute_modulations(&ts, batches)?
+            self.measured("time_and_modulations", || {
+                self.precompute_modulations(&ts, batches)
+            })?
         } else {
             (self.time_table(&ts[..s.num_steps])?, None)
         };
@@ -466,6 +480,7 @@ impl Device {
             && s.speaker_kv_scale.is_none()
             && s.context_kv_cache
             && s.cfg_guidance_mode == "independent"
+            && !self.profiling()
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg =
@@ -528,7 +543,7 @@ impl Device {
                     &format!("{key}.attention_adaln"),
                     fused,
                 )?;
-                let h = self.adaln(&x, &m)?;
+                let h = self.measured("attention_adaln", || self.adaln(&x, &m))?;
                 if detail {
                     self.dump(&format!("attention_in_{i}"), &h)?;
                 }
@@ -602,7 +617,9 @@ impl Device {
                     &format!("{key}.mlp_adaln"),
                     fused,
                 )?;
-                x = self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))?;
+                x = self.measured("mlp_branch", || {
+                    self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))
+                })?;
                 if detail {
                     self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?;
                     self.dump(&format!("block_all_{i}"), &x)?;
@@ -623,32 +640,37 @@ impl Device {
             } else {
                 self.range(&all, 0, z.rows)?
             };
-            let mut v = full.clone();
-            for (i, &(_, scale)) in branches.iter().enumerate() {
-                let drop = self.range(&all, (i + 1) * z.rows, z.rows)?;
-                let diff = self.round(self.map(&full, 0, Some(&drop), None, -1.)?)?;
-                v = self.add(&v, &self.round(self.map(&diff, 10, None, None, scale)?)?)?;
-            }
-            if let (Some(k), Some(sigma)) = (s.rescale_k, s.rescale_sigma) {
-                let t = pair[0] as f64;
-                let remain = 1. - t;
-                let power = (remain / t).powi(2) * sigma * sigma;
-                let ratio = (power + 1.) / (power / k + 1.);
-                let data = self.add(
-                    &self.round(self.map(&v, 10, None, None, remain as f32)?)?,
-                    &z,
-                )?;
-                let adjusted = self.round(self.map(&data, 10, None, None, ratio as f32)?)?;
-                let centered = self.round(self.map(&adjusted, 0, Some(&z), None, -1.)?)?;
-                v = self.round(self.map(&centered, 10, None, None, (1. / remain) as f32)?)?;
-            }
+            let v = self.measured("cfg", || {
+                let mut v = full.clone();
+                for (i, &(_, scale)) in branches.iter().enumerate() {
+                    let drop = self.range(&all, (i + 1) * z.rows, z.rows)?;
+                    let diff = self.round(self.map(&full, 0, Some(&drop), None, -1.)?)?;
+                    v = self.add(&v, &self.round(self.map(&diff, 10, None, None, scale)?)?)?;
+                }
+                if let (Some(k), Some(sigma)) = (s.rescale_k, s.rescale_sigma) {
+                    let t = pair[0] as f64;
+                    let remain = 1. - t;
+                    let power = (remain / t).powi(2) * sigma * sigma;
+                    let ratio = (power + 1.) / (power / k + 1.);
+                    let data = self.add(
+                        &self.round(self.map(&v, 10, None, None, remain as f32)?)?,
+                        &z,
+                    )?;
+                    let adjusted = self.round(self.map(&data, 10, None, None, ratio as f32)?)?;
+                    let centered = self.round(self.map(&adjusted, 0, Some(&z), None, -1.)?)?;
+                    v = self.round(self.map(&centered, 10, None, None, (1. / remain) as f32)?)?;
+                }
+                Ok(v)
+            })?;
             if let Some(k) = s.speaker_kv_scale {
                 if pair[1] < threshold && pair[0] >= threshold {
                     self.scale_speaker(&mut kv, k.recip(), s)?
                 }
             }
-            let next = self.add(&z, &self.round(self.map(&v, 1, Some(&dt), None, 1.)?)?)?;
-            self.copy(&z, &next, 0, 0, z.len())?;
+            self.measured("euler", || {
+                let next = self.add(&z, &self.round(self.map(&v, 1, Some(&dt), None, 1.)?)?)?;
+                self.copy(&z, &next, 0, 0, z.len())
+            })?;
             if capture {
                 self.graph_end()?;
                 recorded = Some(branches)
