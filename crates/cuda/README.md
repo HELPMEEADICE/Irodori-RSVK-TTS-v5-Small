@@ -28,6 +28,7 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 - 打包 MLP 在 1024 至 3000 行时复用 BF16 输入、门控分支和上投影三块工作区。3000 行需要 51840000 字节，计入既有工作区。先将 SiLU 舍入到 BF16，再将逐元素乘积舍入为 BF16，直接交给下投影。GPU 回放中复用相同地址。RTX 5080 Laptop 上 1500 和 3000 行独立测试分别由 1.0272、1.9982 ms 降至 0.8650、1.5436 ms，预热 5 次，50 次重放后同步取均值，常规执行和重放输出均逐位相同。
 
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
+- `IRO_CUDA_JOINT=1` 在 SM120 的 BF16 K8 路径中直接读取 CFG 分支对应的 Q、K、V 行，同时对 Q、K 执行 RoPE 并按 BF16 打包。各组上下文沿用原拼接顺序。输出经 BF16 舍入后直接写回该分支，不为行切片和拼接分配 FP32 张量。使用已有工作区，需求为 `(查询行数 + 2 × 键行数) × 1280 × 2` 字节。超出 64 MiB 或需要逐层追踪时仍执行展开路径。独立回归见 [joint.rs](tests/joint.rs)。
 - `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。
 - `IRO_CUDA_GEMM=bf16bias`、`bf16lt`、`bf16ref` 均包含 bf16out 的无偏置投影。对 RF 末端 1280 到 32 维的速度投影，bf16bias 使用 BF16 输出再加偏置。bf16lt 采用 cuBLASLt 默认启发式和偏置尾处理。bf16ref 在 SM120 尝试复现本机 PyTorch 2.10、cuBLAS 12.8 的分段归约和偏置舍入位置。cuBLASLt 只保存一个按行数和设备地址校验的计划，1 MiB 临时空间取自现有工作区。尝试指定算法前用库接口校验支持情况与工作区需求，失败则改用启发式结果。其他架构直接采用启发式。库和 GPU 改变后需要复验。
 - `IRO_CUDA_WELFORD=1` 对 BF16 的 768 维文本 LayerNorm 使用与 [ATen](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L122-L229) 相同的四个 warp 合并顺序。逐线程处理连续四个值，再按 512 元素步长继续。向量化读取和显式乘加保留分组的舍入点。
@@ -58,6 +59,8 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 | k8 | 0 |
 
 实验中调整倒数、融合 exp2 前的缩放与减法、交换两组 32 维 QK 或 PV 的累加次序均未消除偏差。60 秒 long.txt 第 0 层的 [1500,20,64] 查询及 1610 个有效键另有 1,920,000 个输出，efficient 有 1057 个差异，k8 为 0。预热 5 次后连续调用 100 次并同步，含输入格式转换和输出舍入的 eager 平均耗时分别为 0.359、0.431 ms。PyTorch 相同紧凑输入测得 Efficient 0.439 ms，cuDNN Attention 0.189 ms 且 1058 个差异。该 PyTorch 构建没有可用的 FlashAttention 后端。单算子回放无法证明端到端数值一致。
+
+在同一 1500 行、1610 键的 K8 测试中，另做两次 A/B/A 对照。以 `ldmatrix` 读取共享内存时，原版、实验版、原版耗时分别为 0.4281、0.4446、0.3953 ms。先打包 K、V 再用 `cp.async` 搬到共享内存时分别为 0.4282、0.4062、0.3945 ms。两组实验的该层及三句 37 层独立输出均逐位对齐。前一组实验版更慢，后一组差值小于两轮原版计时波动，均未保留。
 
 同一三句样本的 ModernBERT 第 0 层 MLP 末投影 [14,3072] × [768,3072]ᵀ，在相同 GeGLU 输入上，普通路径相对 Python 有 3450/10752 项差异，bf16out 为 0。以上实验均不改变其他精度的验收标准。
 
