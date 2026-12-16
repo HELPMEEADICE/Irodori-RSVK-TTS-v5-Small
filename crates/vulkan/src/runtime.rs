@@ -1,0 +1,363 @@
+use super::{
+    device::{Adapter, Instance},
+    dispatch::{Grid, SHADERS},
+    memory::{Arena, Buffer, STAGE},
+};
+use anyhow::{ensure, Context, Result};
+use ash::{vk, Device};
+use iro_gpu::{Backend, Id, Op};
+use std::{io::Cursor, ptr};
+
+const BATCH: usize = 1024;
+const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
+
+struct Vulkan {
+    _instance: Instance,
+    adapter: Adapter,
+    dev: Device,
+    queue: vk::Queue,
+    arena: Arena,
+    staging: Option<Buffer>,
+    mapped: *mut u8,
+    cursor: u64,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    done: vk::Fence,
+    descriptor_pool: vk::DescriptorPool,
+    set_layout: vk::DescriptorSetLayout,
+    sets: Vec<vk::DescriptorSet>,
+    layout: vk::PipelineLayout,
+    cache: vk::PipelineCache,
+    pipelines: Vec<vk::Pipeline>,
+    pending: usize,
+    failed: bool,
+}
+
+impl Drop for Vulkan {
+    fn drop(&mut self) {
+        unsafe {
+            let d = &self.dev;
+            let _ = d.device_wait_idle();
+            d.destroy_command_pool(self.pool, None);
+            d.destroy_fence(self.done, None);
+            for pipeline in self.pipelines.drain(..) {
+                d.destroy_pipeline(pipeline, None);
+            }
+            d.destroy_pipeline_cache(self.cache, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_pool(self.descriptor_pool, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+            self.arena = Arena::default();
+            if let Some(stage) = self.staging.take() {
+                if !self.mapped.is_null() {
+                    d.unmap_memory(stage.memory);
+                }
+                drop(stage);
+            }
+            d.destroy_device(None);
+        }
+    }
+}
+
+pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    let instance = Instance::new()?;
+    let adapter = instance
+        .adapters()?
+        .into_iter()
+        .nth(index)
+        .context("Vulkan device index out of range")?;
+    let queue_info = vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(adapter.family)
+        .queue_priorities(&[1.0]);
+    unsafe {
+        let dev = instance.raw.create_device(
+            adapter.gpu,
+            &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
+            None,
+        )?;
+        let queue = dev.get_device_queue(adapter.family, 0);
+        let mut engine = Box::new(Vulkan {
+            _instance: instance,
+            adapter,
+            dev,
+            queue,
+            arena: Arena::default(),
+            staging: None,
+            mapped: ptr::null_mut(),
+            cursor: 0,
+            pool: vk::CommandPool::null(),
+            cmd: vk::CommandBuffer::null(),
+            done: vk::Fence::null(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            sets: Vec::new(),
+            layout: vk::PipelineLayout::null(),
+            cache: vk::PipelineCache::null(),
+            pipelines: Vec::new(),
+            pending: 0,
+            failed: false,
+        });
+        engine.init()?;
+        Ok(engine)
+    }
+}
+
+impl Vulkan {
+    unsafe fn init(&mut self) -> Result<()> {
+        let d = &self.dev;
+        let staging = Buffer::new(d, &self.adapter.mem, STAGE, true)?;
+        self.mapped = d
+            .map_memory(staging.memory, 0, STAGE, vk::MemoryMapFlags::empty())?
+            .cast();
+        self.staging = Some(staging);
+        self.pool = d.create_command_pool(
+            &vk::CommandPoolCreateInfo::default().queue_family_index(self.adapter.family),
+            None,
+        )?;
+        self.cmd = d.allocate_command_buffers(
+            &vk::CommandBufferAllocateInfo::default()
+                .command_pool(self.pool)
+                .command_buffer_count(1),
+        )?[0];
+        self.done = d.create_fence(&vk::FenceCreateInfo::default(), None)?;
+        let ty = vk::DescriptorType::STORAGE_BUFFER;
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(ty)
+            .descriptor_count(4 * BATCH as u32)];
+        self.descriptor_pool = d.create_descriptor_pool(
+            &vk::DescriptorPoolCreateInfo::default()
+                .max_sets(BATCH as u32)
+                .pool_sizes(&sizes),
+            None,
+        )?;
+        let bindings = [0, 1, 2, 3].map(|binding| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(COMPUTE)
+        });
+        self.set_layout = d.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+            None,
+        )?;
+        self.sets = d.allocate_descriptor_sets(
+            &vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(self.descriptor_pool)
+                .set_layouts(&[self.set_layout; BATCH]),
+        )?;
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(COMPUTE)
+            .size(48)];
+        self.layout = d.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&[self.set_layout])
+                .push_constant_ranges(&push),
+            None,
+        )?;
+        self.cache = d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
+        for bytes in SHADERS {
+            let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
+            let module =
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .module(module)
+                .stage(COMPUTE)
+                .name(c"main");
+            let info = vk::ComputePipelineCreateInfo::default()
+                .stage(stage)
+                .layout(self.layout);
+            let pipeline = d.create_compute_pipelines(self.cache, &[info], None);
+            d.destroy_shader_module(module, None);
+            self.pipelines.extend(pipeline.map_err(|(_, error)| error)?);
+        }
+        Ok(())
+    }
+
+    // Only one command buffer is in flight. Each dispatch has its own immutable
+    // descriptor set until the batch fence signals. Host writes use disjoint
+    // slices of a persistent staging mapping and are visible upon submission.
+    fn record(&mut self) -> Result<()> {
+        ensure!(
+            !self.failed,
+            "Vulkan queue unavailable after failed submission"
+        );
+        if self.pending == BATCH {
+            self.sync()?;
+        }
+        unsafe {
+            if self.pending == 0 {
+                self.dev.begin_command_buffer(
+                    self.cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )?;
+            }
+            let scope = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+            let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+            let all = writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
+            self.dev.cmd_pipeline_barrier(
+                self.cmd,
+                scope,
+                scope,
+                vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default()
+                    .src_access_mask(writes)
+                    .dst_access_mask(all)],
+                &[],
+                &[],
+            );
+        }
+        self.pending += 1;
+        Ok(())
+    }
+}
+
+impl Backend for Vulkan {
+    fn alloc(&mut self, bytes: usize) -> Result<Id> {
+        self.arena.alloc(&self.dev, &self.adapter, bytes)
+    }
+    fn free(&mut self, id: Id) -> Result<()> {
+        self.sync()?;
+        self.arena.free(id)
+    }
+    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        let dst = self.arena.view(id)?;
+        ensure!(data.len() as u64 <= dst.range, "upload exceeds tensor");
+        for (i, chunk) in data.chunks(STAGE as usize).enumerate() {
+            let size = chunk.len() as u64;
+            if self.cursor + size > STAGE {
+                self.sync()?;
+            }
+            self.record()?;
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    self.mapped.add(self.cursor as usize),
+                    chunk.len(),
+                );
+                let region = vk::BufferCopy::default()
+                    .src_offset(self.cursor)
+                    .dst_offset(dst.offset + i as u64 * STAGE)
+                    .size(size);
+                self.dev.cmd_copy_buffer(
+                    self.cmd,
+                    self.staging.as_ref().unwrap().raw,
+                    dst.buffer,
+                    &[region],
+                );
+            }
+            self.cursor += size.next_multiple_of(4);
+        }
+        Ok(())
+    }
+    fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {
+        let src = self.arena.view(id)?;
+        ensure!(data.len() as u64 <= src.range, "download exceeds tensor");
+        for (i, chunk) in data.chunks_mut(STAGE as usize).enumerate() {
+            self.record()?;
+            unsafe {
+                let region = vk::BufferCopy::default()
+                    .src_offset(src.offset + i as u64 * STAGE)
+                    .size(chunk.len() as u64);
+                self.dev.cmd_copy_buffer(
+                    self.cmd,
+                    src.buffer,
+                    self.staging.as_ref().unwrap().raw,
+                    &[region],
+                );
+                self.dev.cmd_pipeline_barrier(
+                    self.cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ)],
+                    &[],
+                    &[],
+                );
+                self.sync()?;
+                ptr::copy_nonoverlapping(self.mapped, chunk.as_mut_ptr(), chunk.len());
+            }
+        }
+        Ok(())
+    }
+    fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()> {
+        let mut buffers = [self.arena.view(a)?; 4];
+        buffers[0] = self.arena.view(out)?;
+        if b != 0 {
+            buffers[2] = self.arena.view(b)?;
+        }
+        if c != 0 {
+            buffers[3] = self.arena.view(c)?;
+        }
+        let mut bytes = buffers.map(|v| v.range as usize);
+        if b == 0 {
+            bytes[2] = 0;
+        }
+        if c == 0 {
+            bytes[3] = 0;
+        }
+        let grid = Grid::for_op(op, bytes)?;
+        self.record()?;
+        unsafe {
+            let set = self.sets[self.pending - 1];
+            let writes = [0, 1, 2, 3].map(|i| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buffers[i]))
+            });
+            let d = &self.dev;
+            d.update_descriptor_sets(&writes, &[]);
+            d.cmd_bind_pipeline(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.pipelines[grid.shader],
+            );
+            d.cmd_bind_descriptor_sets(
+                self.cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[set],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd,
+                self.layout,
+                COMPUTE,
+                0,
+                bytemuck::cast_slice(&grid.constants),
+            );
+            let [x, y, z] = grid.groups;
+            d.cmd_dispatch(self.cmd, x, y, z);
+        }
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        ensure!(!self.failed, "Vulkan submission previously failed");
+        if self.pending == 0 {
+            return Ok(());
+        }
+        self.failed = true;
+        unsafe {
+            let d = &self.dev;
+            d.end_command_buffer(self.cmd)?;
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&[self.cmd])],
+                self.done,
+            )?;
+            d.wait_for_fences(&[self.done], true, u64::MAX)?;
+            d.reset_fences(&[self.done])?;
+            d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
+        }
+        self.cursor = 0;
+        self.pending = 0;
+        self.failed = false;
+        Ok(())
+    }
+}

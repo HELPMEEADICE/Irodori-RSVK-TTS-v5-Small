@@ -1,0 +1,579 @@
+//! GPU-only, single-stream CUDA execution. Loading this crate does not require
+//! CUDA when only the Vulkan backend is used.
+use anyhow::{ensure, Context, Result};
+use cudarc::{
+    cublas::{
+        self,
+        sys::{
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasGemmAlgo_t,
+            cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T},
+            cudaDataType::{CUDA_R_16BF, CUDA_R_32F},
+        },
+        CudaBlas,
+    },
+    driver::{
+        self, CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+        PushKernelArg,
+    },
+    nvrtc,
+};
+use iro_gpu::{Backend, Id, Op};
+use std::{collections::HashMap, sync::Arc};
+
+/// Query the driver without creating a context or initializing cuBLAS.
+pub fn devices() -> Result<Vec<String>> {
+    if !unsafe { driver::sys::is_culib_present() } {
+        return Ok(vec![]);
+    }
+    (0..CudaContext::device_count()?)
+        .map(|index| {
+            let device = driver::result::device::get(index)?;
+            let name = driver::result::device::get_name(device)?;
+            let bytes = unsafe { driver::result::device::total_mem(device)? };
+            Ok(format!("{name} ({} MiB)", bytes >> 20))
+        })
+        .collect()
+}
+
+pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    unsafe {
+        ensure!(driver::sys::is_culib_present(), "CUDA driver unavailable");
+        ensure!(nvrtc::sys::is_culib_present(), "NVRTC library unavailable");
+        ensure!(
+            cublas::sys::is_culib_present(),
+            "cuBLAS library unavailable"
+        );
+    }
+    let ctx = CudaContext::new(index)?;
+    // All accesses, including stream-ordered free, use a single private stream.
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let stream = ctx.new_stream()?;
+    let blas = CudaBlas::new(stream.clone())?;
+    let (major, minor) = ctx.compute_capability()?;
+    let ptx = nvrtc::compile_ptx_with_opts(
+        include_str!("../kernels/ops.cu"),
+        nvrtc::CompileOptions {
+            name: Some("ops.cu".into()),
+            fmad: Some(false),
+            options: vec![format!("--gpu-architecture=compute_{major}{minor}")],
+            ..Default::default()
+        },
+    )
+    .context("NVRTC compile ops.cu")?;
+    let module = ctx.load_module(ptx)?;
+    let mut f = HashMap::new();
+    for name in [
+        "pack_bf16",
+        "point",
+        "gather",
+        "slice_rows",
+        "mean",
+        "row_norm",
+        "rope",
+        "softmax",
+        "im2col",
+        "col2im",
+        "transpose",
+    ] {
+        f.insert(name, module.load_function(name)?);
+    }
+    Ok(Box::new(Cuda {
+        stream,
+        blas,
+        f,
+        mem: vec![None],
+        free: Vec::new(),
+        scratch: None,
+        bf16: major >= 8,
+    }))
+}
+
+struct Cuda {
+    stream: Arc<CudaStream>,
+    blas: CudaBlas,
+    f: HashMap<&'static str, CudaFunction>,
+    mem: Vec<Option<CudaSlice<u8>>>,
+    free: Vec<Id>,
+    scratch: Option<CudaSlice<u8>>,
+    bf16: bool,
+}
+
+// Shape validation also protects C++ signed indexing in the CUDA kernels.
+fn size(dims: &[usize]) -> Result<usize> {
+    let mut n = 1;
+    for &d in dims {
+        ensure!(
+            d > 0 && d <= i32::MAX as usize / n,
+            "invalid CUDA shape {dims:?}"
+        );
+        n *= d;
+    }
+    Ok(n)
+}
+
+macro_rules! launch {
+    ($s:expr,$name:literal,$count:expr,$($arg:expr),+ $(,)?) => {{
+        let cfg=LaunchConfig{grid_dim:(($count).div_ceil(256) as u32,1,1),block_dim:(256,1,1),shared_mem_bytes:0};
+        // Signatures correspond to kernels/ops.cu. All device addresses are
+        // owned by self until the last enqueued user on this stream finishes.
+        unsafe { $s.stream.launch_builder(&$s.f[$name])$(.arg(&$arg))+.launch(cfg) }
+            .context($name)?;
+    }};
+}
+
+impl Cuda {
+    fn mem(&self, id: Id) -> Result<&CudaSlice<u8>> {
+        self.mem
+            .get(id)
+            .and_then(Option::as_ref)
+            .context("unknown CUDA buffer")
+    }
+    fn ptr(&self, id: Id, bytes: usize) -> Result<u64> {
+        let m = self.mem(id)?;
+        ensure!(
+            m.len() >= bytes,
+            "CUDA buffer {id}: {} < {bytes} bytes",
+            m.len()
+        );
+        Ok(m.device_ptr(&self.stream).0)
+    }
+    fn fp(&self, id: Id, n: usize) -> Result<u64> {
+        self.ptr(id, n.checked_mul(4).context("CUDA byte count overflow")?)
+    }
+    fn workspace(&mut self, bytes: usize) -> Result<u64> {
+        if self.scratch.as_ref().is_none_or(|s| s.len() < bytes) {
+            self.scratch = None;
+            self.scratch = Some(unsafe { self.stream.alloc(bytes.next_power_of_two())? });
+        }
+        Ok(self.scratch.as_ref().unwrap().device_ptr(&self.stream).0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn attn(
+        &mut self,
+        y: u64,
+        q: u64,
+        k: u64,
+        v: u64,
+        rows: usize,
+        keys: usize,
+        heads: usize,
+        window: usize,
+    ) -> Result<()> {
+        // [T,H,64] is a batch of H column-major matrices [64,T].
+        // Keep all keys for each query. Only tile the independent query axis.
+        let d = (heads * 64) as i32;
+        let tile = ((64 << 20) / (4 * keys * heads)).clamp(1, rows);
+        let p = self.workspace(size(&[keys, heads, tile])? * 4)?;
+        for start in (0..rows).step_by(tile) {
+            let m = tile.min(rows - start);
+            let offset = (start * d as usize * 4) as u64;
+            let stride = (m * keys) as i64;
+            unsafe {
+                cublas::result::sgemm_strided_batched(
+                    *self.blas.handle(),
+                    T,
+                    N,
+                    keys as i32,
+                    m as i32,
+                    64,
+                    &0.125,
+                    k as _,
+                    d,
+                    64,
+                    (q + offset) as _,
+                    d,
+                    64,
+                    &0.,
+                    p as _,
+                    keys as i32,
+                    stride,
+                    heads as i32,
+                )?;
+            }
+            launch!(
+                self,
+                "softmax",
+                m * heads * 256,
+                p,
+                m as u32,
+                keys as u32,
+                start as u32,
+                window as u32
+            );
+            unsafe {
+                cublas::result::sgemm_strided_batched(
+                    *self.blas.handle(),
+                    N,
+                    N,
+                    64,
+                    m as i32,
+                    keys as i32,
+                    &1.,
+                    v as _,
+                    d,
+                    64,
+                    p as _,
+                    keys as i32,
+                    stride,
+                    &0.,
+                    (y + offset) as _,
+                    d,
+                    64,
+                    heads as i32,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Backend for Cuda {
+    fn alloc(&mut self, bytes: usize) -> Result<Id> {
+        ensure!(
+            bytes > 0 && bytes <= isize::MAX as usize,
+            "invalid allocation size"
+        );
+        let m = self.stream.alloc_zeros(bytes)?;
+        if let Some(id) = self.free.pop() {
+            self.mem[id] = Some(m);
+            Ok(id)
+        } else {
+            self.mem.push(Some(m));
+            Ok(self.mem.len() - 1)
+        }
+    }
+    fn free(&mut self, id: Id) -> Result<()> {
+        self.mem
+            .get_mut(id)
+            .and_then(Option::take)
+            .context("unknown CUDA buffer")?;
+        self.free.push(id);
+        Ok(())
+    }
+    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        let m = self
+            .mem
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .context("unknown CUDA buffer")?;
+        ensure!(m.len() >= data.len(), "upload exceeds CUDA buffer");
+        self.stream.memcpy_htod(data, m)?;
+        self.sync()
+    }
+    fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {
+        let view = self
+            .mem(id)?
+            .try_slice(..data.len())
+            .context("download exceeds CUDA buffer")?;
+        self.stream.memcpy_dtoh(&view, data)?;
+        self.sync()
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()> {
+        ensure!(
+            out != a && out != b && out != c,
+            "CUDA requires distinct output"
+        );
+        self.stream.context().bind_to_thread()?;
+        match op {
+            Op::Linear { m, n, k, bf16 } => {
+                let len = size(&[m, n])?;
+                let y = self.fp(out, len)?;
+                let xlen = size(&[m, k])?;
+                let mut x = self.fp(a, xlen)?;
+                let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
+                let bias = if c != 0 { self.fp(c, n)? } else { 0 };
+                let dt = if bf16 {
+                    ensure!(self.bf16, "BF16 GEMM requires SM80+");
+                    let tmp = self.workspace(xlen * 2)?;
+                    launch!(self, "pack_bf16", xlen, tmp, x, xlen as u32);
+                    x = tmp;
+                    CUDA_R_16BF
+                } else {
+                    CUDA_R_32F
+                };
+                // Row-major x * W^T, expressed as the transposed problem.
+                unsafe {
+                    cublas::result::gemm_ex(
+                        *self.blas.handle(),
+                        T,
+                        N,
+                        n as i32,
+                        m as i32,
+                        k as i32,
+                        (&1f32 as *const f32).cast(),
+                        w as _,
+                        dt,
+                        k as i32,
+                        x as _,
+                        dt,
+                        k as i32,
+                        (&0f32 as *const f32).cast(),
+                        y as _,
+                        CUDA_R_32F,
+                        n as i32,
+                        CUBLAS_COMPUTE_32F,
+                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )?;
+                }
+                if bias != 0 {
+                    launch!(self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32);
+                }
+            }
+            Op::Pack { len } => {
+                let x = self.fp(a, size(&[len])?)?;
+                let y = self.ptr(out, len * 2)?;
+                launch!(self, "pack_bf16", len, y, x, len as u32);
+            }
+            Op::Gather { rows, d } => {
+                let len = size(&[rows, d])?;
+                let y = self.fp(out, len)?;
+                let x = self.fp(a, d)?;
+                let ids = self.fp(b, rows)?;
+                let limit = self.mem(a)?.len().min(i32::MAX as usize * 4) / (d * 4);
+                launch!(
+                    self,
+                    "gather",
+                    len,
+                    y,
+                    x,
+                    ids,
+                    len as u32,
+                    d as u32,
+                    limit as u32
+                );
+            }
+            Op::Slice {
+                rows,
+                stride,
+                start,
+                d,
+            } => {
+                let len = size(&[rows, d])?;
+                let y = self.fp(out, len)?;
+                let x = self.fp(a, size(&[rows, stride])?)?;
+                ensure!(start <= stride && d <= stride - start, "slice outside row");
+                launch!(
+                    self,
+                    "slice_rows",
+                    len,
+                    y,
+                    x,
+                    len as u32,
+                    d as u32,
+                    stride as u32,
+                    start as u32
+                );
+            }
+            Op::Copy { src, dst, len } => {
+                let x = self.fp(a, src.checked_add(len).context("src overflow")?)?;
+                let y = self.fp(out, dst.checked_add(len).context("dst overflow")?)?;
+                unsafe {
+                    driver::result::memcpy_dtod_async(
+                        y + dst as u64 * 4,
+                        x + src as u64 * 4,
+                        len * 4,
+                        self.stream.cu_stream(),
+                    )?;
+                }
+            }
+            Op::Norm {
+                rows,
+                d,
+                groups,
+                layer,
+            } => {
+                let len = size(&[rows, d])?;
+                let x = self.fp(a, len)?;
+                let y = self.fp(out, len)?;
+                let w = if b == 0 {
+                    0
+                } else {
+                    self.fp(b, size(&[groups, d])?)?
+                };
+                launch!(
+                    self,
+                    "row_norm",
+                    size(&[rows, 32])?,
+                    y,
+                    x,
+                    w,
+                    rows as u32,
+                    d as u32,
+                    groups as u32,
+                    layer as u32
+                );
+            }
+            Op::WeightNorm { rows, d } => {
+                let len = size(&[rows, d])?;
+                let x = self.fp(a, len)?;
+                let y = self.fp(out, len)?;
+                let g = self.fp(b, rows)?;
+                launch!(
+                    self,
+                    "row_norm",
+                    size(&[rows, 32])?,
+                    y,
+                    x,
+                    g,
+                    rows as u32,
+                    d as u32,
+                    1u32,
+                    2u32
+                );
+            }
+            Op::Rope {
+                rows,
+                heads,
+                rot,
+                theta,
+                split,
+                start,
+                step,
+            } => {
+                let len = size(&[rows, heads, 64])?;
+                let x = self.fp(a, len)?;
+                let y = self.fp(out, len)?;
+                launch!(
+                    self,
+                    "rope",
+                    len / 2,
+                    y,
+                    x,
+                    (len / 2) as u32,
+                    heads as u32,
+                    rot as u32,
+                    theta,
+                    split as u32,
+                    start,
+                    step
+                );
+            }
+            Op::Attn {
+                rows,
+                keys,
+                heads,
+                window,
+            } => {
+                let lq = size(&[rows, heads, 64])?;
+                let lk = size(&[keys, heads, 64])?;
+                self.attn(
+                    self.fp(out, lq)?,
+                    self.fp(a, lq)?,
+                    self.fp(b, lk)?,
+                    self.fp(c, lk)?,
+                    rows,
+                    keys,
+                    heads,
+                    window,
+                )?;
+            }
+            Op::Map {
+                len,
+                d,
+                kind,
+                scale,
+            } => {
+                let y = self.fp(out, size(&[len])?)?;
+                let x = self.fp(a, len)?;
+                ensure!(kind <= 11, "unknown CUDA Map {kind}");
+                let w = if matches!(kind, 0 | 1 | 3 | 4 | 5 | 7 | 8) {
+                    self.fp(b, size(&[d])?)?
+                } else {
+                    0
+                };
+                let z = if kind == 8 { self.fp(c, d)? } else { 0 };
+                launch!(self, "point", len, y, x, w, z, len as u32, d as u32, kind, scale);
+            }
+            Op::Mean { rows, d } => {
+                let x = self.fp(a, size(&[rows, d])?)?;
+                let y = self.fp(out, d)?;
+                launch!(self, "mean", d, y, x, d as u32, rows as u32);
+            }
+            Op::Im2col {
+                rows,
+                input,
+                channels,
+                k,
+                stride,
+                pad,
+                dilation,
+            } => {
+                let len = size(&[rows, channels, k])?;
+                let x = self.fp(a, size(&[input, channels])?)?;
+                let y = self.fp(out, len)?;
+                ensure!(
+                    size(&[rows, stride])? + size(&[k, dilation])? <= i32::MAX as usize
+                        && pad <= i32::MAX as usize,
+                    "invalid conv stride or padding"
+                );
+                launch!(
+                    self,
+                    "im2col",
+                    len,
+                    y,
+                    x,
+                    len as u32,
+                    input as u32,
+                    channels as u32,
+                    k as u32,
+                    stride as u32,
+                    pad as u32,
+                    dilation as u32
+                );
+            }
+            Op::Col2im {
+                rows,
+                input,
+                channels,
+                k,
+                stride,
+                pad,
+            } => {
+                let len = size(&[rows, channels])?;
+                let x = self.fp(a, size(&[input, channels, k])?)?;
+                let y = self.fp(out, len)?;
+                ensure!(
+                    pad <= i32::MAX as usize - rows && size(&[stride])? <= i32::MAX as usize - k,
+                    "invalid transpose conv stride or padding"
+                );
+                launch!(
+                    self,
+                    "col2im",
+                    len,
+                    y,
+                    x,
+                    len as u32,
+                    input as u32,
+                    channels as u32,
+                    k as u32,
+                    stride as u32,
+                    pad as u32
+                );
+            }
+            Op::Transpose { rows, d } => {
+                let len = size(&[rows, d])?;
+                let x = self.fp(a, len)?;
+                let y = self.fp(out, len)?;
+                launch!(
+                    self,
+                    "transpose",
+                    len,
+                    y,
+                    x,
+                    len as u32,
+                    d as u32,
+                    rows as u32
+                );
+            }
+        }
+        Ok(())
+    }
+}

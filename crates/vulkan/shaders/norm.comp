@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x=128) in;
+shared float scratch[128];
+float total(float x) {
+    uint i=gl_LocalInvocationIndex;
+    scratch[i]=x;
+    barrier();
+    for(uint step=64;step>0;step>>=1) {
+        if(i<step) scratch[i]+=scratch[i+step];
+        barrier();
+    }
+    float result=scratch[0];
+    barrier();
+    return result;
+}
+void main(){
+    uint row=groupId();
+    if(row>=p[0]) return;
+    uint d=p[1],start=row*d,lane=gl_LocalInvocationIndex;
+    float mean=0;
+    if(p[3]==1){
+        float sum=0;
+        for(uint i=lane;i<d;i+=128) sum+=a[start+i];
+        mean=total(sum)/float(d);
+    }
+    float ss=0;
+    for(uint i=lane;i<d;i+=128) {
+        float x=a[start+i]-mean;
+        ss=fma(x,x,ss);
+    }
+    ss=total(ss);
+    bool weight=p[3]==2;
+    float factor=weight ? b[row]*inversesqrt(ss) : inversesqrt(ss/float(d)+1e-5);
+    for(uint i=lane;i<d;i+=128) {
+        float x=(a[start+i]-mean)*factor;
+        y[start+i]=(weight || p[4]==0)?x:x*b[(row%p[2])*d+i];
+    }
+}

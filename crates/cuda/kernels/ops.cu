@@ -1,0 +1,170 @@
+// Header-free NVRTC source. Every input and output except pack_bf16 is FP32,
+// with matching intermediate rounding handled by explicit round operations.
+#define KERNEL extern "C" __global__ void
+#define INDEX int i = blockDim.x * blockIdx.x + threadIdx.x; if(i >= length) return
+__device__ __forceinline__ unsigned short to_bf(float v) {
+#if __CUDA_ARCH__ >= 800
+    unsigned short bits;
+    asm("cvt.rn.bf16.f32 %0,%1;" : "=h"(bits) : "f"(v));
+    return bits;
+#else
+    unsigned u = __float_as_uint(v);
+    return isnan(v) ? 0x7fff : (u + 0x7fff + ((u >> 16) & 1)) >> 16;
+#endif
+}
+
+KERNEL pack_bf16(unsigned short *y, const float *x, int length) {
+    INDEX;
+    y[i] = to_bf(x[i]);
+}
+
+KERNEL point(float *y, const float *x, const float *b, const float *c,
+             int length, int d, int op, float scale) {
+    INDEX;
+    float v=x[i], w;
+    switch(op) {
+        case 0: v += b[i%d]*scale; break;
+        case 1: v *= b[i%d]; break;
+        case 2: v /= (1.0f+expf(-v)); break;
+        case 3: v = (v/(1.0f+expf(-v)))*b[i%d]; break;
+        case 4: v = ((0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
+        case 5: v *= 1.0f/(1.0f+expf(-b[i%d])); break;
+        case 6: v = tanhf(v); break;
+        case 7:
+            w = b[i%d];
+            { float s = sinf(v*w); v = __fmaf_rn(1.f/(w+1e-9f), s*s, v); }
+            break;
+        case 8: v = v*b[i%d]+c[i%d]; break;
+        case 9: v += scale; break;
+        case 10: v *= scale; break;
+        case 11: v = __uint_as_float((unsigned)to_bf(v)<<16); break;
+    }
+    y[i]=v;
+}
+
+KERNEL gather(float *y, const float *x, const unsigned *ids, int length, int d, unsigned limit) {
+    INDEX;
+    unsigned row=ids[i/d];
+    y[i] = row < limit ? x[row*d+i%d] : __uint_as_float(0x7fc00000);
+}
+
+KERNEL slice_rows(float *y, const float *x, int length, int d, int stride, int start) {
+    INDEX;
+    y[i] = x[(i/d)*stride + start + i%d];
+}
+
+KERNEL transpose(float *y, const float *x, int length, int d, int rows) {
+    INDEX;
+    y[i] = x[(i%rows)*d + i/rows];
+}
+
+KERNEL mean(float *y, const float *x, int length, int rows) {
+    INDEX;
+    float sum=0.f;
+    for(int r=0;r<rows;r++) sum+=x[r*length+i];
+    y[i]=sum/rows;
+}
+
+__device__ __forceinline__ float warp_sum(float sum) {
+    #pragma unroll
+    for(int mask=16;mask>0;mask>>=1) sum+=__shfl_down_sync(0xffffffff,sum,mask);
+    return __shfl_sync(0xffffffff,sum,0);
+}
+
+// One warp per row. Keep four independent sums for aligned wide rows and
+// strided pairs for 64-wide Q/K. No contracted square or affine operations.
+KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int groups, int mode) {
+    int row=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    int lane=threadIdx.x%32;
+    if(row>=rows) return;
+    x+=row*d; y+=row*d;
+    float mu=0.f;
+    if(mode==1) {
+        for(int j=lane;j<d;j+=32) mu+=x[j];
+        mu=warp_sum(mu)/d;
+    }
+    float acc[4]={};
+    if(d>=256 && d%128==0) {
+        for(int j=4*lane;j<d;j+=128) {
+            float4 v=((const float4*)x)[j/4];
+            acc[0]+=(v.x-mu)*(v.x-mu);
+            acc[1]+=(v.y-mu)*(v.y-mu);
+            acc[2]+=(v.z-mu)*(v.z-mu);
+            acc[3]+=(v.w-mu)*(v.w-mu);
+        }
+    } else {
+        for(int j=lane;j<d;j+=32) {
+            float v=x[j]-mu;
+            acc[0]+=v*v;
+        }
+    }
+    float sum=warp_sum(acc[0]+acc[1]+acc[2]+acc[3]);
+    float inv=(mode==2) ? w[row]/sqrtf(sum) : rsqrtf(sum*(1.f/d)+1e-5f);
+    for(int j=lane;j<d;j+=32) {
+        float v=(x[j]-mu)*inv;
+        if(mode!=2 && w) v*=w[(row%groups)*d+j];
+        y[j]=v;
+    }
+}
+
+KERNEL rope(float *y, const float *x, int length, int heads, int rot, float theta,
+            int split, float start, float step) {
+    INDEX;
+    int head=i/32%heads, lane=i%32, t=i/32/heads;
+    int a=(i/32)*64+(split ? lane : lane*2);
+    int b=a+(split ? 32 : 1);
+    float u=x[a],v=x[b];
+    if(head<rot) {
+        float angle=(start+step*t)*powf(theta,-lane/32.f);
+        float c=cosf(angle),s=sinf(angle);
+        y[a]=u*c-v*s; y[b]=u*s+v*c;
+    } else { y[a]=u; y[b]=v; }
+}
+
+// One CTA per (head,query), overwriting logits in place. Softmax denominator
+// is reduced in FP32. Threads attend only valid columns for local ModernBERT.
+KERNEL softmax(float *logits,int rows,int keys,int offset,int window) {
+    int tx=threadIdx.x;
+    float *p=logits+blockIdx.x*keys;
+    int query=offset+blockIdx.x%rows;
+    __shared__ float partial[8];
+    float hi=-__int_as_float(0x7f800000);
+    for(int j=tx;j<keys;j+=256) {
+        if(window && abs(query-j)>window) p[j]=-__int_as_float(0x7f800000);
+        hi=fmaxf(hi,p[j]);
+    }
+    for(int m=16;m;m>>=1) hi=fmaxf(hi,__shfl_xor_sync(0xffffffff,hi,m));
+    if(tx%32==0) partial[tx/32]=hi;
+    __syncthreads();
+    hi=partial[tx%8];
+    for(int m=4;m;m>>=1) hi=fmaxf(hi,__shfl_xor_sync(0xffffffff,hi,m));
+    __syncthreads();
+    float sum=0.f;
+    for(int j=tx;j<keys;j+=256) {
+        float v=expf(p[j]-hi); p[j]=v; sum+=v;
+    }
+    sum=warp_sum(sum);
+    if(tx%32==0) partial[tx/32]=sum;
+    __syncthreads();
+    float inv=1.f/warp_sum(tx%32<8?partial[tx%32]:0.f);
+    for(int j=tx;j<keys;j+=256) p[j]*=inv;
+}
+
+KERNEL im2col(float *y,const float *x,int length,int input,int channels,
+              int k,int stride,int pad,int dilation) {
+    INDEX;
+    int src=i/k/channels*stride-pad+i%k*dilation;
+    y[i]=(unsigned)src < (unsigned)input ? x[src*channels+i/k%channels] : 0.f;
+}
+
+KERNEL col2im(float *y,const float *x,int length,int input,int channels,int k,int stride,int pad) {
+    INDEX;
+    int t=i/channels+pad;
+    float sum=0.f;
+    for(int j=t%stride;j<k;j+=stride) {
+        int row=(t-j)/stride;
+        if((unsigned)row<(unsigned)input) sum+=x[(row*channels+i%channels)*k+j];
+    }
+    y[i]=sum;
+}
+

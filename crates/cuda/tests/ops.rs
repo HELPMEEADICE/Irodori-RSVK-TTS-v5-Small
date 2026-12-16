@@ -1,0 +1,212 @@
+use anyhow::Result;
+use iro_gpu::{Backend, Id, Op::*};
+
+fn upload(g: &mut dyn Backend, v: &[f32]) -> Result<Id> {
+    let b = v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
+    let id = g.alloc(b.len())?;
+    g.upload(id, &b)?;
+    Ok(id)
+}
+fn check(g: &mut dyn Backend, id: Id, v: &[f32]) -> Result<()> {
+    let mut buf = vec![0u8; 4 * v.len()];
+    g.download(id, &mut buf)?;
+    for (i, (b, &expected)) in buf.as_chunks::<4>().0.iter().zip(v).enumerate() {
+        let x = f32::from_le_bytes(*b);
+        assert!((x - expected).abs() < 1e-5, "[{i}] {x} != {expected}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a CUDA GPU with BF16, NVRTC, and cuBLAS"]
+fn ops() -> Result<()> {
+    eprintln!("CUDA {:?}", iro_cuda::devices()?);
+    let mut gpu = iro_cuda::open(0)?;
+    let g = &mut *gpu;
+    let x = upload(g, &[1., 2., 3., 4., 5., 6.])?;
+    let w = upload(g, &[0., 1., 0., 1., 0., -1.])?;
+    let b = upload(g, &[0.5, 2.])?;
+    let pack = g.alloc(12)?;
+    let y = g.alloc(8192)?;
+    g.run(Pack { len: 6 }, pack, w, 0, 0)?;
+    for bf16 in [false, true] {
+        g.run(
+            Linear {
+                m: 2,
+                n: 2,
+                k: 3,
+                bf16,
+            },
+            y,
+            x,
+            if bf16 { pack } else { w },
+            b,
+        )?;
+        check(g, y, &[2.5, 0., 5.5, 0.])?;
+    }
+    g.run(Mean { rows: 2, d: 3 }, y, x, 0, 0)?;
+    check(g, y, &[2.5, 3.5, 4.5])?;
+    g.run(Transpose { rows: 2, d: 3 }, y, x, 0, 0)?;
+    check(g, y, &[1., 4., 2., 5., 3., 6.])?;
+    let ids = upload(g, &[f32::from_bits(1), 0.])?;
+    g.run(Gather { rows: 2, d: 3 }, y, x, ids, 0)?;
+    check(g, y, &[4., 5., 6., 1., 2., 3.])?;
+    g.run(
+        Slice {
+            rows: 2,
+            stride: 3,
+            start: 1,
+            d: 2,
+        },
+        y,
+        x,
+        0,
+        0,
+    )?;
+    g.run(
+        Copy {
+            src: 1,
+            dst: 2,
+            len: 2,
+        },
+        y,
+        x,
+        0,
+        0,
+    )?;
+    check(g, y, &[2., 3., 2., 3.])?;
+    g.run(
+        Map {
+            len: 6,
+            d: 2,
+            kind: 8,
+            scale: 0.,
+        },
+        y,
+        x,
+        b,
+        b,
+    )?;
+    check(g, y, &[1., 6., 2., 10., 3., 14.])?;
+    g.run(
+        Norm {
+            rows: 3,
+            d: 2,
+            groups: 1,
+            layer: true,
+        },
+        y,
+        x,
+        b,
+        0,
+    )?;
+    check(
+        g,
+        y,
+        &[-0.49999, 1.99996, -0.49999, 1.99996, -0.49999, 1.99996],
+    )?;
+    g.run(WeightNorm { rows: 2, d: 3 }, y, w, b, 0)?;
+    check(g, y, &[0., 0.5, 0., 2f32.sqrt(), 0., -2f32.sqrt()])?;
+    let z = g.alloc(4096)?;
+    g.run(
+        Im2col {
+            rows: 3,
+            input: 3,
+            channels: 2,
+            k: 3,
+            stride: 1,
+            pad: 1,
+            dilation: 1,
+        },
+        z,
+        x,
+        0,
+        0,
+    )?;
+    check(
+        g,
+        z,
+        &[
+            0., 1., 3., 0., 2., 4., 1., 3., 5., 2., 4., 6., 3., 5., 0., 4., 6., 0.,
+        ],
+    )?;
+    g.run(
+        Col2im {
+            rows: 3,
+            input: 3,
+            channels: 2,
+            k: 3,
+            stride: 1,
+            pad: 1,
+        },
+        y,
+        z,
+        0,
+        0,
+    )?;
+    check(g, y, &[2., 4., 9., 12., 10., 12.])?;
+    let q = upload(g, &[0.; 3 * 128])?;
+    let k = upload(g, &[1.; 4 * 128])?;
+    let v = upload(
+        g,
+        &(0..4 * 128).map(|i| (i / 64) as f32).collect::<Vec<_>>(),
+    )?;
+    g.run(
+        Rope {
+            rows: 4,
+            heads: 2,
+            rot: 1,
+            theta: 10000.,
+            split: false,
+            start: 1.,
+            step: 1.,
+        },
+        y,
+        k,
+        0,
+        0,
+    )?;
+    check(g, y, &[1f32.cos() - 1f32.sin(), 1f32.cos() + 1f32.sin()])?;
+    for window in 0..=1 {
+        g.run(
+            Attn {
+                rows: 3,
+                keys: 4,
+                heads: 2,
+                window,
+            },
+            y,
+            q,
+            k,
+            v,
+        )?;
+        let expected = (0..3 * 128)
+            .map(|i| {
+                if window == 0 {
+                    3. + (i / 64 % 2) as f32
+                } else {
+                    [1., 2., 2., 3., 4., 5.][i / 64]
+                }
+            })
+            .collect::<Vec<_>>();
+        check(g, y, &expected)?;
+    }
+    g.free(y)?;
+    assert!(g.free(y).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires NVRTC but no GPU"]
+fn nvrtc_build() -> Result<()> {
+    use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+    compile_ptx_with_opts(
+        include_str!("../kernels/ops.cu"),
+        CompileOptions {
+            arch: Some("compute_80"),
+            fmad: Some(false),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}

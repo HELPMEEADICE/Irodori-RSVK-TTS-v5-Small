@@ -1,0 +1,126 @@
+// D=64 BF16 Tensor Core SDPA. One CTA owns 64 queries of one head. Reuse
+// transposed K and untransposed V in shared memory across four warps.
+// Accumulate logits, online softmax denominator and weighted sums in FP32.
+// No workspace proportional to the product of query and sequence lengths.
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned pair_bf(float lo,float hi) {
+    unsigned out;
+    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(out) : "f"(hi),"f"(lo));
+    return out;
+}
+__device__ __forceinline__ unsigned load_pair(const float *x) {
+    float2 v=*(const float2*)x;
+    return pair_bf(v.x,v.y);
+}
+__device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
+        : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
+}
+
+extern "C" __global__ void __launch_bounds__(128) flash64(
+    float *y,const float *q,const float *k,const float *v,
+    int rows,int keys,int heads,int window) {
+    // Each lane holds row g and g+8 within its 16x8 MMA output tile.
+    int lane=threadIdx.x%32, g=lane/4, c=lane%4;
+    int first=blockIdx.x*64+(threadIdx.x/32)*16;
+    int head=blockIdx.y, stride=heads*64;
+    q+=head*64; k+=head*64; v+=head*64; y+=head*64;
+    unsigned Q[4][4];
+    #pragma unroll
+    for(int i=0;i<4;i++){
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int r=first+g+(j%2)*8, d=i*16+(j/2)*8+2*c;
+            Q[i][j]=r<rows ? load_pair(q+r*stride+d):0;
+        }
+    }
+    float acc[8][4]={}, den[2]={};
+    float hi[2]={-3.402823466e38f,-3.402823466e38f};
+    // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
+    __shared__ unsigned K[64][36], V[64][36];
+    for(int start=0;start<keys;start+=64) {
+        __syncthreads();
+        #pragma unroll
+        for(int r=threadIdx.x/32;r<64;r+=4){
+            int i=(start+r)*stride+2*lane;
+            K[r][lane]=start+r<keys?load_pair(k+i):0;
+            V[r][lane]=start+r<keys?load_pair(v+i):0;
+        }
+        __syncthreads();
+        float logits[8][4]={};
+        #pragma unroll
+        for(int i=0;i<4;i++){
+            #pragma unroll
+            for(int j=0;j<8;j++)
+                mma(logits[j],Q[i],K[j*8+g][i*8+c],K[j*8+g][i*8+c+4]);
+        }
+        #pragma unroll
+        for(int r=0;r<2;r++) {
+            int query=first+g+r*8;
+            float best=hi[r];
+            #pragma unroll
+            for(int j=0;j<8;j++) {
+                #pragma unroll
+                for(int u=0;u<2;u++) {
+                    int key=start+j*8+c*2+u;
+                    float &value=logits[j][2*r+u];
+                    value=(key<keys && (!window || abs(query-key)<=window))
+                        ? value*0.125f : -__int_as_float(0x7f800000);
+                    best=fmaxf(best,value);
+                }
+            }
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,2));
+            best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,1));
+            const float log2e=1.4426950408889634f;
+            float adjust=exp2f((hi[r]-best)*log2e);
+            den[r]*=adjust; hi[r]=best;
+            #pragma unroll
+            for(int j=0;j<8;j++){
+                #pragma unroll
+                for(int u=0;u<2;u++){
+                    acc[j][2*r+u]*=adjust;
+                    float &value=logits[j][2*r+u];
+                    value=exp2f((value-best)*log2e);
+                    den[r]+=value;
+                }
+            }
+        }
+        #pragma unroll
+        for(int depth=0;depth<4;depth++){
+            unsigned P[4];
+            #pragma unroll
+            for(int i=0;i<4;i++) {
+                float *s=&logits[2*depth+i/2][2*(i%2)];
+                P[i]=pair_bf(s[0],s[1]);
+            }
+            #pragma unroll
+            for(int j=0;j<8;j++){
+                // Gather two consecutive V rows from the same channel.
+                int row=16*depth+c*2, col=j*4+g/2;
+                unsigned perm=(g&1)?0x7632:0x5410;
+                unsigned b0=__byte_perm(V[row][col],V[row+1][col],perm);
+                unsigned b1=__byte_perm(V[row+8][col],V[row+9][col],perm);
+                mma(acc[j],P,b0,b1);
+            }
+        }
+    }
+    #pragma unroll
+    for(int r=0;r<2;r++) {
+        float sum=den[r];
+        sum+=__shfl_xor_sync(0xffffffff,sum,2);
+        sum+=__shfl_xor_sync(0xffffffff,sum,1);
+        int row=first+g+8*r;
+        if(row<rows) {
+            float inv=sum>0.f ? 1.f/sum:0.f;
+            #pragma unroll
+            for(int j=0;j<8;j++){
+                float2 value={acc[j][2*r]*inv,acc[j][2*r+1]*inv};
+                *(float2*)(y+row*stride+8*j+2*c)=value;
+            }
+        }
+    }
+}
+#endif
+

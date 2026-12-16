@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// One 32x64 tile per workgroup. Both inputs have contiguous K.
+// Shared memory is transposed with one column of bank padding.
+layout(local_size_x=16,local_size_y=8) in;
+shared float X[16][33];
+shared float W[16][65];
+
+float weight(uint i) {
+    if(p[3]==0) return b[i];
+    uint packedWord=floatBitsToUint(b[i>>1]);
+    return uintBitsToFloat((i&1u)==0 ? packedWord<<16 : packedWord&0xffff0000u);
+}
+void main(){
+    uint m=p[0],n=p[1],k=p[2];
+    uint tileRow=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*32;
+    uint tileCol=gl_WorkGroupID.x*64;
+    if(tileRow>=m) return;
+    uint tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y;
+    vec4 acc[4];
+    for(int r=0;r<4;r++) acc[r]=vec4(0.0);
+    for(uint q=0;q<k;q+=16) {
+        for(uint u=ty;u<32;u+=8) {
+            float x=(tileRow+u<m && q+tx<k)?a[(tileRow+u)*k+q+tx]:0;
+            X[tx][u]=p[3]==0?x:uintBitsToFloat(bf16(x)<<16);
+        }
+        for(uint u=ty;u<64;u+=8) W[tx][u]=(tileCol+u<n && q+tx<k)?weight((tileCol+u)*k+q+tx):0;
+        barrier();
+        for(uint t=0;t<16;++t) {
+            vec4 w=vec4(W[t][tx],W[t][tx+16],W[t][tx+32],W[t][tx+48]);
+            for(uint r=0;r<4;r++) acc[r]=fma(vec4(X[t][ty+8*r]),w,acc[r]);
+        }
+        barrier();
+    }
+    for(uint j=0;j<4;j++) {
+        uint col=tileCol+tx+16*j;
+        if(col>=n) continue;
+        float bias=p[4]==0?0.0:c[col];
+        for(uint r=0;r<4;r++) {
+            uint row=tileRow+ty+8*r;
+            if(row<m) y[row*n+col]=acc[r][j]+bias;
+        }
+    }
+}

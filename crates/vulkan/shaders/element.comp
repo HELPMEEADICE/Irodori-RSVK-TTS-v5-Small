@@ -1,0 +1,85 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(local_size_x=128) in;
+
+// GELU(x)=x*Phi(x), using the A&S 7.1.26 approximation for erf.
+// Evaluate the left tail directly to avoid cancellation near zero probability.
+float gelu(float x) {
+    float z=abs(x)*0.7071067811865475;
+    float t=1.0/(1.0+0.3275911*z);
+    float q=0.5*t*(0.254829592+t*(-0.284496736+t*(1.421413741+t*(-1.453152027+t*1.061405429))))*exp(-z*z);
+    return x*(x<0.0?q:1.0-q);
+}
+float mapValue(uint i,uint d,uint kind,float scale) {
+    float x=a[i];
+    uint j=i%d;
+    switch (kind) {
+        case 0: return x+b[j]*scale;
+        case 1: return x*b[j];
+        case 2: return x/(1.0+exp(-x));
+        case 3: return (x/(1.0+exp(-x)))*b[j];
+        case 4: return gelu(x)*b[j];
+        case 5: return x/(1.0+exp(-b[j]));
+        case 6: return tanh(x);
+        case 7: {
+            float s=sin(x*b[j]);
+            return fma(1.0/(b[j]+1e-9),s*s,x);
+        }
+        case 8: return x*b[j]+c[j];
+        case 9: return x+scale;
+        case 10: return x*scale;
+        case 11: return uintBitsToFloat(bf16(x)<<16);
+    }
+    return uintBitsToFloat(0x7fc00000u);
+}
+void main(){
+    uint i=groupId()*128+gl_LocalInvocationIndex;
+    if(i>=p[1]) return;
+    uint d=p[2];
+    switch(p[0]) {
+        case 0: y[i]=mapValue(i,d,p[3],uintBitsToFloat(p[4]));break;
+        case 1: y[i]=uintBitsToFloat(bf16(a[i*2]) | ((i*2+1<d ? bf16(a[i*2+1]) : 0u)<<16));break;
+        case 2: {
+            uint row=floatBitsToUint(b[i/d]);
+            y[i]=row<uint(a.length())/d ? a[row*d+i%d] : uintBitsToFloat(0x7fc00000u);
+            break;
+        }
+        case 3: y[i]=a[(i/d)*p[3]+p[4]+i%d];break;
+        case 4: y[i+p[3]]=a[i+d];break;
+        case 5: {
+            uint head=(i/32)%d, pair=i%32;
+            uint base=(i/32)*64+(p[5]!=0?pair:pair*2);
+            uint other=base+(p[5]!=0?32:1);
+            float u=a[base],v=a[other];
+            if (head<p[3]) {
+                float pos=uintBitsToFloat(p[6])+float(i/32/d)*uintBitsToFloat(p[7]);
+                float angle=pos*pow(uintBitsToFloat(p[4]),-float(pair)/32.0);
+                float co=cos(angle), si=sin(angle);
+                y[base]=u*co-v*si;
+                y[other]=u*si+v*co;
+            } else {y[base]=u; y[other]=v;}
+            break;
+        }
+        case 6: {
+            float sum=0;
+            for(uint row=0;row<p[3];++row) sum+=a[row*d+i];
+            y[i]=sum/float(p[3]);break;
+        }
+        case 7: {
+            uint k=p[4],ch=i/k%d;
+            uint t=i/k/d*p[5]+(i%k)*p[7]-p[6];
+            y[i]=t<p[3]?a[t*d+ch]:0.0;break;
+        }
+        case 8: {
+            uint k=p[4],ch=i%d,stride=p[5],t=i/d+p[6];
+            float sum=0;
+            for(uint tap=t%stride;tap<k;tap+=stride) {
+                uint row=(t-tap)/stride;
+                if (tap<=t && row<p[3]) sum+=a[(row*d+ch)*k+tap];
+            }
+            y[i]=sum;break;
+        }
+        case 9: y[(i%d)*p[3]+i/d]=a[i];break;
+    }
+}

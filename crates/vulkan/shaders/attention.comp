@@ -1,0 +1,51 @@
+#version 450
+// [T,H,64]. Online softmax over tiles of 16 keys; never store T x T scores.
+layout(set=0,binding=0,std430) writeonly buffer Out { vec4 y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 q[]; };
+layout(set=0,binding=2,std430) readonly buffer B { vec4 k[]; };
+layout(set=0,binding=3,std430) readonly buffer C { vec4 v[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+layout(local_size_x=16,local_size_y=8) in;
+
+shared vec4 Q[8][17];
+shared vec4 K[16][17];
+shared vec4 V[16][17];
+shared float scores[8][16];
+const float LOW=-3.4e38;
+void main(){
+    uint n=p[0],keys=p[1],h=p[2],window=p[3];
+    uint x=gl_LocalInvocationID.x,r=gl_LocalInvocationID.y;
+    uint head=gl_WorkGroupID.y,base=gl_WorkGroupID.x*8,row=base+r;
+    uint i=(row*h+head)*16+x;
+    Q[r][x]=row<n?q[i]:vec4(0);
+    float maxLogit=LOW,den=0;
+    vec4 acc=vec4(0);
+    uint begin=window>0 && base>window?base-window:0;
+    uint end=window>0?min(base+8+window,keys):keys;
+    for(uint t=begin;t<end;t+=16){
+        for(uint s=r;s<16;s+=8) {
+            uint j=((t+s)*h+head)*16+x;
+            K[s][x]=t+s<keys?k[j]:vec4(0);
+            V[s][x]=t+s<keys?v[j]:vec4(0);
+        }
+        barrier();
+        float dotprod=0;
+        for(uint z=0;z<16;z++) dotprod+=dot(Q[r][z],K[x][z]);
+        bool valid=t+x<keys && (window==0 || uint(abs(int(row)-int(t+x)))<=window);
+        scores[r][x]=valid?dotprod*0.125:LOW;
+        barrier();
+        float peak=maxLogit;
+        for(uint z=0;z<16;z++) peak=max(peak,scores[r][z]);
+        float rescale=exp(maxLogit-peak);
+        acc*=rescale;
+        den*=rescale;
+        for(uint z=0;z<16;z++) {
+            float prob=scores[r][z]>LOW?exp(scores[r][z]-peak):0.0;
+            den+=prob;
+            acc=fma(V[z][x],vec4(prob),acc);
+        }
+        maxLogit=peak;
+        barrier();
+    }
+    if(row<n) y[i]=den>0?acc/den:vec4(0);
+}

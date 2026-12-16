@@ -1,0 +1,124 @@
+use anyhow::{Context, Result};
+use ash::{vk, Entry};
+
+pub(super) struct Instance {
+    _entry: Entry,
+    pub raw: ash::Instance,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe { self.raw.destroy_instance(None) }
+    }
+}
+
+impl Instance {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let entry = Entry::load().context("cannot load Vulkan driver")?;
+            let version = entry
+                .try_enumerate_instance_version()?
+                .unwrap_or(vk::API_VERSION_1_0);
+            anyhow::ensure!(
+                version >= vk::API_VERSION_1_1,
+                "Vulkan 1.1 or newer required"
+            );
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"irodori")
+                .api_version(version.min(vk::API_VERSION_1_3));
+            let raw = entry.create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&app),
+                None,
+            )?;
+            Ok(Self { _entry: entry, raw })
+        }
+    }
+
+    pub fn adapters(&self) -> Result<Vec<Adapter>> {
+        let instance = &self.raw;
+        let mut list = Vec::new();
+        unsafe {
+            for gpu in instance.enumerate_physical_devices()? {
+                let props = instance.get_physical_device_properties(gpu);
+                if props.api_version < vk::API_VERSION_1_1
+                    || props.device_type == vk::PhysicalDeviceType::CPU
+                {
+                    continue;
+                }
+                let families = instance.get_physical_device_queue_family_properties(gpu);
+                let Some((family, _)) = families
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+                    .min_by_key(|(_, f)| f.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+                else {
+                    continue;
+                };
+                let extensions = instance.enumerate_device_extension_properties(gpu)?;
+                let supported = |name: &str| {
+                    extensions.iter().any(|x| {
+                        x.extension_name_as_c_str()
+                            .is_ok_and(|s| s.to_bytes() == name.as_bytes())
+                    })
+                };
+                let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+                instance.get_physical_device_properties2(
+                    gpu,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup),
+                );
+                let mut float16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                if props.api_version >= vk::API_VERSION_1_2
+                    || supported("VK_KHR_shader_float16_int8")
+                {
+                    instance.get_physical_device_features2(
+                        gpu,
+                        &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut float16),
+                    );
+                }
+                let mem = instance.get_physical_device_memory_properties(gpu);
+                let bytes: u64 = mem
+                    .memory_heaps_as_slice()
+                    .iter()
+                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .map(|h| h.size)
+                    .sum();
+                let name = props.device_name_as_c_str()?.to_string_lossy().into_owned();
+                let info = format!("{name} · Vulkan {}.{} · {} MiB · subgroup {} · FP16 {} · BF16 ext {} · cooperative matrix ext {}",
+                    vk::api_version_major(props.api_version),vk::api_version_minor(props.api_version), bytes>>20,
+                    subgroup.subgroup_size, float16.shader_float16!=0,supported("VK_KHR_shader_bfloat16"),supported("VK_KHR_cooperative_matrix"));
+                list.push(Adapter {
+                    gpu,
+                    family: family as u32,
+                    props,
+                    mem,
+                    info,
+                    bytes,
+                });
+            }
+        }
+        list.sort_by_key(|a| {
+            (
+                a.props.device_type != vk::PhysicalDeviceType::DISCRETE_GPU,
+                std::cmp::Reverse(a.bytes),
+            )
+        });
+        Ok(list)
+    }
+}
+
+pub(super) struct Adapter {
+    pub gpu: vk::PhysicalDevice,
+    pub family: u32,
+    pub props: vk::PhysicalDeviceProperties,
+    pub mem: vk::PhysicalDeviceMemoryProperties,
+    pub info: String,
+    bytes: u64,
+}
+
+pub fn devices() -> Result<Vec<String>> {
+    Ok(Instance::new()?
+        .adapters()?
+        .into_iter()
+        .map(|a| a.info)
+        .collect())
+}
