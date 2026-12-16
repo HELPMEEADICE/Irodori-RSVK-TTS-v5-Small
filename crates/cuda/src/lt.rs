@@ -1,13 +1,13 @@
-//! Experimental cuBLASLt BF16 velocity projection. The reference uses the
-//! bias epilogue and a 1 MiB heuristic budget. Reuse the backend scratch
-//! instead of allocating an additional persistent library workspace.
+//! Experimental cuBLASLt BF16 velocity and DiT projections. Reuse the backend
+//! scratch instead of allocating another persistent library workspace.
 use anyhow::{ensure, Result};
 use cudarc::cublaslt::{result as lt, sys::*};
 use cudarc::driver::CudaStream;
 use std::ptr::from_ref;
 
 pub const WORKSPACE: usize = 1 << 20;
-pub const DIT_WORKSPACE: usize = 8 << 20;
+// Peak observed for the small split-K DiT products is 1,966,080 bytes.
+pub const DIT_WORKSPACE: usize = 2 << 20;
 
 #[derive(Clone, Copy)]
 struct Config {
@@ -19,13 +19,19 @@ struct Config {
 fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     use cublasLtMatmulStages_t::*;
     use cublasLtMatmulTile_t::*;
-    let (tile, stages, splits) = match (n, k) {
-        (1280, 1280 | 3680) if (129..=192).contains(&rows) => {
+    // PyTorch 2.10 + cuBLAS 12.8 on SM120. Match the contiguous split-K
+    // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
+    // this range use the original direct BF16 projection path.
+    let (tile, stages, splits) = match (n, k, rows) {
+        (1280, 1280 | 3680, 161..=256) => {
             (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
         }
-        (3680, 1280) if (129..=192).contains(&rows) => {
-            (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, 0)
+        (1280, 1280 | 3680, 257..=288) | (3680, 1280, 65..=96) => {
+            (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 2)
         }
+        (1280, 3680, 97..=128) => (CUBLASLT_MATMUL_TILE_256x64, CUBLASLT_MATMUL_STAGES_32x4, 6),
+        (1280, 3680, 129..=160) => (CUBLASLT_MATMUL_TILE_256x64, CUBLASLT_MATMUL_STAGES_32x4, 4),
+        (3680, 1280, 129..=256) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, 0),
         _ => return None,
     };
     Some(Config {
