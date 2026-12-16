@@ -132,6 +132,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack_bf16",
+        "unpack_bf16",
         "bias_round",
         "point",
         "gather",
@@ -145,6 +146,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "conv7_input",
         "conv7_weights",
         "conv7_out",
+        "gaussian",
+        "time_embedding",
         "transpose",
     ] {
         f.insert(name, module.load_function(name)?);
@@ -159,10 +162,17 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mem: vec![None],
         free: Vec::new(),
         scratch: None,
+        packed: None,
+        reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
+        narrow_output: std::env::var("IRO_CUDA_BF16_OUT").as_deref() == Ok("1"),
         sm80: major >= 8,
         bf16: false,
         flash: std::env::var("IRO_CUDA_FLASH").as_deref() == Ok("1"),
-        conv7: std::env::var("IRO_CUDA_CONV7").as_deref() == Ok("1"),
+        conv7: match std::env::var("IRO_CUDA_CONV7").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        },
         recording: None,
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
@@ -182,10 +192,15 @@ struct Cuda {
     mem: Vec<Option<CudaSlice<u8>>>,
     free: Vec<Id>,
     scratch: Option<CudaSlice<u8>>,
+    // Only one cached projection input. No extra storage. Invalidate before
+    // writing its source ID, reusing scratch, or changing graph execution.
+    packed: Option<(Id, usize)>,
+    reuse_input: bool,
+    narrow_output: bool,
     sm80: bool,
     bf16: bool,
     flash: bool,
-    conv7: bool,
+    conv7: Option<bool>,
 }
 
 // Shape validation also protects C++ signed indexing in the CUDA kernels.
@@ -223,7 +238,11 @@ impl Cuda {
         channels: usize,
         dilation: usize,
     ) -> Result<bool> {
-        if !self.conv7
+        // For small tensors launch and filter reordering costs outweigh
+        // the savings. Keep the ordinary path for C=768 and small blocks.
+        if !self
+            .conv7
+            .unwrap_or(channels <= 384 && rows.saturating_mul(channels) >= 2 * 1024 * 1024)
             || !matches!(channels, 96 | 192 | 384 | 768)
             || !matches!(dilation, 1 | 3 | 9)
         {
@@ -252,6 +271,7 @@ impl Cuda {
         let groups = pitch * dilation / 7;
         let input = (pitch * dilation + 6) * channels;
         let output = pitch * dilation * channels;
+        self.packed = None;
         let weights = self.workspace(4 * (wlen + input + output))?;
         let packed = weights + (wlen * 4) as u64;
         let temp = packed + (input * 4) as u64;
@@ -262,51 +282,51 @@ impl Cuda {
             launch!(
                 self,
                 "conv7_input",
-                input,
+                input / 4,
                 packed,
                 x,
-                input as u32,
+                (input / 4) as u32,
                 rows as u32,
-                c,
+                c / 4,
                 start as u32,
                 pitch as u32,
                 dilation as u32
             );
             // Seven interleaved output columns share W. A reads [out,K,C],
             // B_k starts k rows later and advances seven at a time. C writes
-            // every seventh row so no two batch members update the same byte.
-            unsafe {
-                cublas::result::sgemm_strided_batched(
-                    *self.blas.handle(),
-                    T,
-                    N,
-                    c,
-                    groups as i32,
-                    7 * c,
-                    &1.,
-                    weights as _,
-                    7 * c,
-                    0,
-                    packed as _,
-                    7 * c,
-                    c as i64,
-                    &0.,
-                    temp as _,
-                    7 * c,
-                    c as i64,
-                    7,
-                )?;
+            // every seventh row. Use the standard SGEMM implementation to
+            // retain its fast large-matrix path with interleaved outputs.
+            for tap in 0..7u64 {
+                let offset = tap * (channels * 4) as u64;
+                unsafe {
+                    cublas::result::sgemm(
+                        *self.blas.handle(),
+                        T,
+                        N,
+                        c,
+                        groups as i32,
+                        7 * c,
+                        &1.,
+                        weights as _,
+                        7 * c,
+                        (packed + offset) as _,
+                        7 * c,
+                        &0.,
+                        (temp + offset) as _,
+                        7 * c,
+                    )?;
+                }
             }
             let dest = y + (start * channels * 4) as u64;
             launch!(
                 self,
                 "conv7_out",
-                n,
+                n / 4,
                 dest,
                 temp,
                 bias,
-                n as u32,
-                c,
+                (n / 4) as u32,
+                c / 4,
                 pitch as u32,
                 dilation as u32
             );
@@ -333,6 +353,7 @@ impl Cuda {
     }
     fn workspace(&mut self, bytes: usize) -> Result<u64> {
         if self.scratch.as_ref().is_none_or(|s| s.len() < bytes) {
+            self.packed = None;
             self.graph = None;
             self.scratch = None;
             self.scratch = Some(unsafe { self.stream.alloc(bytes.next_power_of_two())? });
@@ -378,6 +399,7 @@ impl Cuda {
         // Keep all keys for each query. Only tile the independent query axis.
         let d = (heads * 64) as i32;
         let tile = ((64 << 20) / (4 * keys * heads)).clamp(1, rows);
+        self.packed = None;
         let p = self.workspace(size(&[keys, heads, tile])? * 4)?;
         for start in (0..rows).step_by(tile) {
             let m = tile.min(rows - start);
@@ -443,6 +465,31 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()> {
+        self.packed = None;
+        use driver::sys::CUdevice_attribute::{
+            CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR as THREADS,
+            CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT as SMS,
+        };
+        self.recording = None;
+        let ctx = self.stream.context();
+        let sms = ctx.attribute(SMS)? as u32;
+        let threads = ctx.attribute(THREADS)? as u32;
+        let y = self.fp(out, size(&[len])?)?;
+        let span = (sms * (threads / 256)).min((len as u32).div_ceil(256)) * 256;
+        launch!(self, "gaussian", len, y, len as u32, seed, span);
+        Ok(())
+    }
+    fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()> {
+        self.packed = None;
+        self.recording = None;
+        ensure!(out != t, "timestep requires distinct output");
+        let n = size(&[rows, 512])?;
+        let y = self.fp(out, n)?;
+        let t = self.fp(t, rows)?;
+        launch!(self, "time_embedding", n / 2, y, t, (n / 2) as u32);
+        Ok(())
+    }
     fn conv7(
         &mut self,
         out: Id,
@@ -463,10 +510,12 @@ impl Backend for Cuda {
             .map(|(free, total)| (total - free, total))
     }
     fn graph_begin(&mut self) {
+        self.packed = None;
         self.graph = None;
         self.recording = self.enable_graphs.then(Vec::new);
     }
     fn graph_end(&mut self) -> Result<()> {
+        self.packed = None;
         use driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
         let Some(cmds) = self.recording.take() else {
             return Ok(());
@@ -490,6 +539,7 @@ impl Backend for Cuda {
             .try_for_each(|(op, out, a, b, c)| self.run(op, out, a, b, c));
         // Always leave capture mode, including after a rejected operation.
         let finished = self.stream.end_capture(CUgraphInstantiate_flags(0));
+        self.packed = None;
         match submitted.and_then(|_| Ok(finished?)) {
             Ok(graph) => self.graph = graph,
             Err(error) => {
@@ -500,6 +550,7 @@ impl Backend for Cuda {
         Ok(())
     }
     fn graph_replay(&mut self) -> Result<bool> {
+        self.packed = None;
         if let Some(graph) = &self.graph {
             graph.launch()?;
             return Ok(true);
@@ -507,6 +558,7 @@ impl Backend for Cuda {
         Ok(false)
     }
     fn set_bf16(&mut self, enabled: bool) {
+        self.packed = None;
         self.graph = None;
         self.recording = None;
         self.bf16 = enabled;
@@ -529,6 +581,7 @@ impl Backend for Cuda {
         }
     }
     fn free(&mut self, id: Id) -> Result<()> {
+        self.packed = None;
         self.graph = None;
         self.recording = None;
         self.mem
@@ -539,6 +592,7 @@ impl Backend for Cuda {
         Ok(())
     }
     fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        self.packed = None;
         // A host transfer in the middle of an eager pass (e.g. lazy weight
         // loading) cannot be represented by the Op list.
         self.recording = None;
@@ -566,6 +620,9 @@ impl Backend for Cuda {
     }
 
     fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()> {
+        if self.packed.is_some_and(|(id, _)| id == out) {
+            self.packed = None;
+        }
         ensure!(
             out != a && out != b && out != c,
             "CUDA requires distinct output"
@@ -579,11 +636,27 @@ impl Backend for Cuda {
                 let mut x = self.fp(a, xlen)?;
                 let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
+                let input_bytes = (xlen * 2).next_multiple_of(256);
+                let narrow = self.bf16
+                    && bf16
+                    && self.narrow_output
+                    && bias == 0
+                    && input_bytes + len * 2 <= 64 << 20;
+                let mut dst = y;
                 let dt = if bf16 {
                     ensure!(self.sm80, "BF16 GEMM requires SM80+");
-                    let tmp = self.workspace(xlen * 2)?;
-                    launch!(self, "pack_bf16", xlen, tmp, x, xlen as u32);
+                    let tmp = self.workspace(input_bytes + if narrow { len * 2 } else { 0 })?;
+                    if self.packed != Some((a, xlen)) {
+                        self.packed = None;
+                        launch!(self, "pack_bf16", xlen, tmp, x, xlen as u32);
+                        if self.reuse_input {
+                            self.packed = Some((a, xlen));
+                        }
+                    }
                     x = tmp;
+                    if narrow {
+                        dst = tmp + input_bytes as u64;
+                    }
                     CUDA_R_16BF
                 } else {
                     CUDA_R_32F
@@ -605,14 +678,16 @@ impl Backend for Cuda {
                         dt,
                         k as i32,
                         (&0f32 as *const f32).cast(),
-                        y as _,
-                        CUDA_R_32F,
+                        dst as _,
+                        if narrow { CUDA_R_16BF } else { CUDA_R_32F },
                         n as i32,
                         CUBLAS_COMPUTE_32F,
                         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                     )?;
                 }
-                if self.bf16 && bf16 {
+                if narrow {
+                    launch!(self, "unpack_bf16", len, y, dst, len as u32);
+                } else if self.bf16 && bf16 {
                     launch!(self, "bias_round", len, y, bias, len as u32, n as u32);
                 } else if bias != 0 {
                     launch!(self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32);

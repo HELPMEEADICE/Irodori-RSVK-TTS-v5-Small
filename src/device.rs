@@ -408,3 +408,37 @@ impl Device {
         self.pool.borrow().backend.driver_memory()
     }
 }
+impl Device {
+    pub fn conv7(&self, x: &T, w: &T, b: &T, dilation: usize) -> Result<Option<T>> {
+        let out = self.empty(x.rows, x.d)?;
+        let success = self.pool.borrow_mut().backend.conv7(
+            out.id(),
+            x.id(),
+            w.id(),
+            b.id(),
+            x.rows,
+            x.d,
+            dilation,
+        )?;
+        Ok(success.then_some(out))
+    }
+}
+impl Device {
+    pub fn normal(&self, rows: usize, seed: u64) -> Result<T> {
+        let y = self.empty(rows, 32)?;
+        self.pool
+            .borrow_mut()
+            .backend
+            .normal(y.id(), y.len(), seed)?;
+        Ok(y)
+    }
+    pub fn timestep(&self, times: &[f32]) -> Result<T> {
+        let t = self.round(self.put(times, 1)?)?;
+        let y = self.empty(times.len(), 512)?;
+        self.pool
+            .borrow_mut()
+            .backend
+            .timestep(y.id(), t.id(), times.len())?;
+        self.round(y)
+    }
+}

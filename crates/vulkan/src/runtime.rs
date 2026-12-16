@@ -127,6 +127,22 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Vulkan {
+    fn enqueue(&mut self, grid: Grid, buffers: [vk::DescriptorBufferInfo; 4]) -> Result<()> {
+        self.record()?;
+        let node = Node { grid, buffers };
+        unsafe {
+            node.record(self, self.cmd, self.sets[self.pending - 1]);
+        }
+        if let Some(capture) = &mut self.capture {
+            if capture.len() < 8192 {
+                capture.push(node);
+            } else {
+                self.capture = None;
+            }
+        }
+        Ok(())
+    }
+
     unsafe fn barrier(&self, cmd: vk::CommandBuffer) {
         let scope = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
         let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
@@ -250,6 +266,56 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()> {
+        let y = self.arena.view(out)?;
+        ensure!(len <= y.range as usize / 4, "undersized noise buffer");
+        self.enqueue(
+            Grid::element(&[10, len, seed as u32 as usize, (seed >> 32) as usize])?,
+            [y; 4],
+        )
+    }
+    fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()> {
+        let y = self.arena.view(out)?;
+        let x = self.arena.view(t)?;
+        ensure!(
+            rows <= y.range as usize / (512 * 4) && rows <= x.range as usize / 4,
+            "undersized timestep buffer"
+        );
+        self.enqueue(Grid::element(&[11, rows * 256])?, [y, x, x, x])
+    }
+    fn conv7(
+        &mut self,
+        out: Id,
+        x: Id,
+        w: Id,
+        b: Id,
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        if !matches!(channels, 96 | 192 | 384 | 768)
+            || !matches!(dilation, 1 | 3 | 9)
+            || std::env::var_os("IRO_VULKAN_NO_CONV7").is_some()
+        {
+            return Ok(false);
+        }
+        let views = [
+            self.arena.view(out)?,
+            self.arena.view(x)?,
+            self.arena.view(w)?,
+            self.arena.view(b)?,
+        ];
+        let bytes = rows.checked_mul(channels * 4).context("conv7 size")? as u64;
+        ensure!(
+            views[0].range >= bytes
+                && views[1].range >= bytes
+                && views[2].range >= (channels * channels * 28) as u64
+                && views[3].range >= (channels * 4) as u64,
+            "undersized conv7 buffer"
+        );
+        self.enqueue(Grid::conv7(rows, channels, dilation)?, views)?;
+        Ok(true)
+    }
     fn driver_memory(&self) -> Option<(usize, usize)> {
         self.adapter.budget(&self._instance)
     }
@@ -394,24 +460,12 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
-            if self.adapter.mma && m > 1 && n % 64 == 0 && k % 16 == 0 && m.div_ceil(16) <= 65535 {
+            if self.adapter.mma && m > 1 && n % 64 == 0 && k % 16 == 0 && m.div_ceil(32) <= 65535 {
                 grid.shader = SHADERS.len();
-                grid.groups = [(n / 64) as u32, m.div_ceil(16) as u32, 1];
+                grid.groups = [(n / 64) as u32, m.div_ceil(32) as u32, 1];
             }
         }
-        self.record()?;
-        let node = Node { grid, buffers };
-        unsafe {
-            node.record(self, self.cmd, self.sets[self.pending - 1]);
-        }
-        if let Some(capture) = &mut self.capture {
-            if capture.len() < 8192 {
-                capture.push(node);
-            } else {
-                self.capture = None;
-            }
-        }
-        Ok(())
+        self.enqueue(grid, buffers)
     }
     fn sync(&mut self) -> Result<()> {
         ensure!(!self.failed, "Vulkan submission previously failed");

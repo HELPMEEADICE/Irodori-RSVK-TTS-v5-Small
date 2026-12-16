@@ -17,6 +17,10 @@ KERNEL pack_bf16(unsigned short *y, const float *x, int length) {
     INDEX;
     y[i] = to_bf(x[i]);
 }
+KERNEL unpack_bf16(float *y,const unsigned short *x,int length) {
+    INDEX;
+    y[i]=__uint_as_float((unsigned)x[i]<<16);
+}
 
 __device__ __forceinline__ float round_bf(float x) {
     return __uint_as_float((unsigned)to_bf(x)<<16);
@@ -192,12 +196,12 @@ KERNEL col2im(float *y,const float *x,int length,int input,int channels,int k,in
 // interleaved phases. Group each phase into runs of seven so consecutive
 // rows of a batched matrix are disjoint 7*C windows. Padding aligns phases
 // and makes the first/last sample semantics identical to zero-padded Conv1d.
-KERNEL conv7_input(float *y, const float *x, int length, int rows, int channels,
+KERNEL conv7_input(float4 *y, const float4 *x, int length, int rows, int channels,
                    int start, int pitch, int dilation) {
     INDEX;
     int pos=i/channels;
     int src=start+pos/pitch+(pos%pitch-3)*dilation;
-    y[i]=(unsigned)src<(unsigned)rows ? x[src*channels+i%channels] : 0.f;
+    y[i]=(unsigned)src<(unsigned)rows ? x[src*channels+i%channels] : make_float4(0.f,0.f,0.f,0.f);
 }
 
 KERNEL conv7_weights(float *y,const float *x,int length,int channels) {
@@ -206,10 +210,42 @@ KERNEL conv7_weights(float *y,const float *x,int length,int channels) {
     y[i]=x[(oc*channels+i%channels)*7+i/channels%7];
 }
 
-KERNEL conv7_out(float *y,const float *x,const float *bias,int length,
+KERNEL conv7_out(float4 *y,const float4 *x,const float4 *bias,int length,
                  int channels,int pitch,int dilation) {
     INDEX;
     int t=i/channels;
     int row=(t%dilation)*pitch+t/dilation;
-    y[i]=x[row*channels+i%channels]+bias[i%channels];
+    float4 a=x[row*channels+i%channels], b=bias[i%channels];
+    y[i]=make_float4(a.x+b.x,a.y+b.y,a.z+b.z,a.w+b.w);
+}
+
+// Philox4x32-10 + Box-Muller. PyTorch maps each CUDA thread to its own
+// subsequence, writing the four normal lanes at one grid stride intervals.
+KERNEL gaussian(float *y,int length,unsigned long long seed,unsigned span) {
+    INDEX;
+    unsigned lane=i/span;
+    unsigned a=lane/4,b=0,c=i%span,d=0;
+    unsigned k0=(unsigned)seed,k1=(unsigned)(seed>>32);
+    #pragma unroll
+    for(int j=0;j<10;j++) {
+        unsigned lo0=0xd2511f53u*a,hi0=__umulhi(0xd2511f53u,a);
+        unsigned lo1=0xcd9e8d57u*c,hi1=__umulhi(0xcd9e8d57u,c);
+        a=hi1^b^k0; b=lo1;
+        c=hi0^d^k1; d=lo0;
+        k0+=0x9e3779b9u; k1+=0xbb67ae85u;
+    }
+    const float unit=0x1p-32f, circle=6.2831855f*unit;
+    float u=__fmaf_rn((float)((lane&2)?c:a),unit,unit*0.5f);
+    float v=__fmaf_rn((float)((lane&2)?d:b),circle,circle*0.5f);
+    float s,z;
+    __sincosf(v,&s,&z);
+    y[i]=sqrtf(-2.f*logf(u))*((lane&1)?z:s);
+}
+
+KERNEL time_embedding(float *y,const float *t,int length) {
+    INDEX;
+    float freq=1000.f*expf(-logf(10000.f)*(i%256)/256.f);
+    float arg=t[i/256]*freq;
+    int j=(i/256)*512+i%256;
+    y[j]=cosf(arg); y[j+256]=sinf(arg);
 }

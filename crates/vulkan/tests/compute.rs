@@ -54,6 +54,50 @@ fn compute() -> Result<()> {
     println!("{:?}", iro_vulkan::devices()?);
     let mut dev = iro_vulkan::open(index)?;
     let g = dev.as_mut();
+    let noise = g.alloc(48000 * 4)?;
+    let mut values = vec![0f32; 48000];
+    g.normal(noise, values.len(), 42)?;
+    g.download(noise, bytemuck::cast_slice_mut(&mut values))?;
+    let first = [
+        0.1940188, 2.161374, -0.1720502, 0.8490601, -1.924399, 0.6529855, -0.6494408, -0.8175247,
+    ];
+    for (&v, target) in values.iter().zip(first) {
+        assert!((v - target).abs() < 2e-5);
+    }
+    let mean = values.iter().sum::<f32>() / values.len() as f32;
+    let var = values.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / values.len() as f32;
+    println!("Philox 48k seed 42 mean={mean}, variance={var}");
+    assert!(mean.abs() < 0.02 && (0.95..1.05).contains(&var));
+    if let Some(file) = std::env::var_os("IRO_VULKAN_NOISE_GOLDEN") {
+        let data = std::fs::read(file)?;
+        assert!(data.len() <= values.len() * 4 && !data.is_empty());
+        let mut max = 0f32;
+        for (&v, &bytes) in values.iter().zip(data.as_chunks::<4>().0) {
+            max = max.max((v - f32::from_le_bytes(bytes)).abs());
+        }
+        println!(
+            "Philox max abs vs PyTorch CUDA over {} samples = {max}",
+            data.len() / 4
+        );
+        assert!(max < 2e-5);
+    }
+    let times = [0.999f32, 0.55, 0.125, 0.];
+    let t = g.alloc(16)?;
+    g.upload(t, bytemuck::cast_slice(&times))?;
+    g.timestep(noise, t, times.len())?;
+    let mut emb = [0f32; 2048];
+    g.download(noise, bytemuck::cast_slice_mut(&mut emb))?;
+    let mut peak = 0f32;
+    for (i, v) in emb.into_iter().enumerate() {
+        let a = times[i / 512] * 1000. * (-10000f32.ln() * (i % 256) as f32 / 256.).exp();
+        let expected = if i % 512 < 256 { a.cos() } else { a.sin() };
+        peak = peak.max((v - expected).abs());
+        assert!(v.is_finite());
+    }
+    println!("Sinusoidal embedding max abs = {peak}");
+    assert!(peak < 0.001);
+    g.free(t)?;
+    g.free(noise)?;
     let lhs = g.alloc(32)?;
     let rhs = g.alloc(32)?;
     g.upload(lhs, bytemuck::cast_slice(&[0f32; 8]))?;

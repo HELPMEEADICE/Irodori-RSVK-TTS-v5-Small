@@ -19,6 +19,11 @@ parser.add_argument("--seconds", type=float, default=2)
 parser.add_argument("--predict", action="store_true")
 parser.add_argument("--steps", type=int, default=40)
 parser.add_argument("--ref-wav")
+group=parser.add_mutually_exclusive_group()
+group.add_argument("--no-ref-normalize",dest="ref_normalize_db",action="store_const",const=None,
+                   help="Leave input reference loudness unchanged (peak safety still applies)")
+group.add_argument("--ref-normalize-db",type=float)
+parser.set_defaults(ref_normalize_db=-16.)
 parser.add_argument("--noise", type=Path)
 parser.add_argument("--trim-tail", action="store_true")
 parser.add_argument("--no-tf32", action="store_true",help="Disable TF32 in cuBLAS and cuDNN")
@@ -134,7 +139,8 @@ def ids(module, inputs):
     save("ids",inputs[0])
 m.pretrained_text_backbone.register_forward_pre_hook(ids)
 result=rt.synthesize(SamplingRequest(text=args.text, seconds=None if args.predict else args.seconds,
-    seed=args.seed,num_steps=args.steps,ref_wav=args.ref_wav,trim_tail=args.trim_tail))
+    seed=args.seed,num_steps=args.steps,ref_wav=args.ref_wav,trim_tail=args.trim_tail,
+    ref_normalize_db=args.ref_normalize_db))
 assert step==args.steps,step
 save("audio",result.audio)
 wav=save_wav(args.out/"audio.wav",result.audio,result.sample_rate)

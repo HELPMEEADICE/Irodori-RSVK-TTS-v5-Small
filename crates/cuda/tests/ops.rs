@@ -28,6 +28,44 @@ fn ops() -> Result<()> {
     let b = upload(g, &[0.5, 2.])?;
     let pack = g.alloc(12)?;
     let y = g.alloc(8192)?;
+    g.normal(y, 1600, 42)?;
+    // First 16 samples from torch 2.10.0+cu128 on the reference GPU.
+    let expected = [
+        0x3E46ACDD, 0x400A53F2, 0xBE302DEF, 0x3F595C01, 0xBFF652B5, 0x3F272A0F, 0xBF2641C1,
+        0xBF51494D, 0x3F0728AE, 0xBFA33EAA, 0xBFD4C08E, 0xBE9B4BF0, 0xBDBD9546, 0x3E4C04D3,
+        0xBF8F6A58, 0x3FEDC7C2,
+    ]
+    .map(f32::from_bits);
+    check(g, y, &expected)?;
+    if let Some(path) = std::env::var_os("IRO_CUDA_TEST_NOISE") {
+        let gold = std::fs::read(path)?;
+        assert_eq!(gold.len(), 6400);
+        let mut actual = vec![0u8; 6400];
+        g.download(y, &mut actual)?;
+        let mismatch = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(gold.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!("noise bit differences {mismatch} / 1600");
+        assert_eq!(mismatch, 0);
+    }
+    let t = upload(g, &[0., 0.5, 0.999])?;
+    g.timestep(y, t, 3)?;
+    let mut table = vec![0u8; 3 * 512 * 4];
+    g.download(y, &mut table)?;
+    for (i, b) in table.as_chunks::<4>().0.iter().enumerate() {
+        let freq = 1000. * (-10000f32.ln() * (i % 256) as f32 / 256.).exp();
+        let angle = [0., 0.5, 0.999][i / 512] * freq;
+        let expected = if i % 512 < 256 {
+            angle.cos()
+        } else {
+            angle.sin()
+        };
+        assert!((f32::from_le_bytes(*b) - expected).abs() < 1e-4);
+    }
     g.run(Pack { len: 6 }, pack, w, 0, 0)?;
     for bf16 in [false, true] {
         g.run(

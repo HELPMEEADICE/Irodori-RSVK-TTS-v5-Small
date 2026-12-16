@@ -90,14 +90,37 @@ pub enum Op {
 // 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
 // 12 softplus(a), 13 exp(clamp(a, -3, 3))
 pub trait Backend {
-    #[allow(clippy::too_many_arguments,unused_variables)]
-    fn conv7(&mut self,out:Id,x:Id,w:Id,b:Id,rows:usize,channels:usize,dilation:usize)->Result<bool>{Ok(false)}
-    fn driver_memory(&self)->Option<(usize,usize)>{None}
+    // Same stream/command ordering as run(). Fills len f32 values with independent N(0,1).
+    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()>;
+    // t: rows FP32 values (already bf16 rounded if needed). out: rows x 512 FP32.
+    fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()>;
+    #[allow(clippy::too_many_arguments, unused_variables)]
+    fn conv7(
+        &mut self,
+        out: Id,
+        x: Id,
+        w: Id,
+        b: Id,
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn driver_memory(&self) -> Option<(usize, usize)> {
+        None
+    }
     fn graph_begin(&mut self) {}
-    fn graph_end(&mut self) -> Result<()> { Ok(()) }
-    fn graph_replay(&mut self) -> Result<bool> {Ok(false)}
+    fn graph_end(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn graph_replay(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn set_bf16(&mut self, _enabled: bool) {}
-    fn linear_round_fused(&self) -> bool { false }
+    fn linear_round_fused(&self) -> bool {
+        false
+    }
     fn alloc(&mut self, bytes: usize) -> Result<Id>;
     fn free(&mut self, id: Id) -> Result<()>;
     fn upload(&mut self, id: Id, data: &[u8]) -> Result<()>;

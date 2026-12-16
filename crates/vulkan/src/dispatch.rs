@@ -1,12 +1,13 @@
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
-pub const SHADERS: [&[u8]; 5] = [
+pub const SHADERS: [&[u8]; 6] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/conv7.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -20,6 +21,10 @@ fn split(n: usize) -> [usize; 2] {
 }
 
 impl Grid {
+    pub fn conv7(rows: usize, c: usize, d: usize) -> Result<Self> {
+        let [y, z] = split(rows.div_ceil(32));
+        Self::new(5, [c.div_ceil(64), y, z], &[rows, c, d])
+    }
     fn new(shader: usize, [x, y, z]: [usize; 3], params: &[usize]) -> Result<Self> {
         ensure!(
             [x, y, z].iter().all(|&n| (1..=65535).contains(&n)),
@@ -35,7 +40,7 @@ impl Grid {
             constants,
         })
     }
-    fn element(p: &[usize]) -> Result<Self> {
+    pub fn element(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[1].div_ceil(128));
         Self::new(0, [x, y, 1], p)
     }

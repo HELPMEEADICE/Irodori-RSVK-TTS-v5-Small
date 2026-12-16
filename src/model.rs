@@ -138,7 +138,7 @@ impl Device {
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
         let a = self.linear(x, &format!("{p}.mlp.w1"))?;
         let b = self.linear(x, &format!("{p}.mlp.w3"))?;
-        let h = self.round(self.map(&self.silu(&a)?, 1, Some(&b), None, 1.)?)?;
+        let h = self.round(self.map(&a, 3, Some(&b), None, 1.)?)?;
         self.linear(&h, &format!("{p}.mlp.w2"))
     }
     pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {

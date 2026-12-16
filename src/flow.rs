@@ -175,24 +175,7 @@ impl Device {
         Ok(layers)
     }
     fn time_table(&self, times: &[f32]) -> Result<T> {
-        // Only N*512 scalar sinusoidal schedule constants, uploaded once.
-        let mut table = Vec::with_capacity(times.len() * 512);
-        for &t in times {
-            let t = if self.bf {
-                f32::from_bits((t.to_bits() + 0x7fff + ((t.to_bits() >> 16) & 1)) & 0xffff0000)
-            } else {
-                t
-            };
-            for j in 0..512 {
-                let f = 1000. * (-10000f32.ln() * (j % 256) as f32 / 256.).exp();
-                table.push(if j < 256 {
-                    (f * t).cos()
-                } else {
-                    (f * t).sin()
-                })
-            }
-        }
-        let mut h = self.round(self.put(&table, 512)?)?;
+        let mut h = self.timestep(times)?;
         for i in [0, 2, 4] {
             h = self.linear(&h, &format!("cond_module.{i}"))?;
             if i != 4 {

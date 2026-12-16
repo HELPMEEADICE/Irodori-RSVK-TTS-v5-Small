@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// [T,C] x [C,C,7], stride=1, padding=3*d. A workgroup covers 32 times
+// and 64 output channels. Stage four adjacent input channels, including
+// the full dilation halo. No [T,C,7] expansion or additional padding pass.
+layout(local_size_x=16,local_size_y=8) in;
+shared float X[4][87];
+shared float W[28][65];
+void main(){
+    uint m=p[0],n=p[1],d=p[2];
+    uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*32;
+    uint col=gl_WorkGroupID.x*64;
+    if (row>=m) return;
+    uint tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y,lane=gl_LocalInvocationIndex;
+    vec4 acc[4];
+    for(int i=0;i<4;i++) acc[i]=vec4(0.);
+    for(uint q=0;q<n;q+=4){
+        for(uint j=lane;j<4*(32+6*d);j+=128) {
+            uint time=row+j/4-3*d;
+            X[j%4][j/4]=time<m?a[time*n+q+j%4]:0.;
+        }
+        [[unroll]] for(uint i=0;i<14;i++) {
+            uint j=lane+128*i;
+            uint outputChannel=col+j/28;
+            W[j%28][j/28]=outputChannel<n?b[(outputChannel*n+q)*7+j%28]:0.;
+        }
+        barrier();
+        // Iterate in the same order as the explicit im2col GEMM.
+        [[unroll]] for(uint i=0;i<28;i++){
+            vec4 w=vec4(W[i][tx],W[i][tx+16],W[i][tx+32],W[i][tx+48]);
+            [[unroll]] for(uint r=0;r<4;r++){
+                float x=X[i/7][ty+8*r+(i%7)*d];
+                acc[r]=fma(vec4(x),w,acc[r]);
+            }
+        }
+        barrier();
+    }
+    for(uint j=0;j<4;j++) {
+        uint channel=col+tx+16*j;
+        if(channel>=n) continue;
+        float bias=c[channel];
+        for(uint r=0;r<4;r++) {
+            uint t=row+ty+8*r;
+            if(t<m)y[t*n+channel]=acc[r][j]+bias;
+        }
+    }
+}

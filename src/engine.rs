@@ -6,8 +6,7 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use iro_weights::Tokenizer;
-use rand::{rngs::StdRng, SeedableRng};
-use rand_distr::{Distribution, StandardNormal};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -253,24 +252,22 @@ impl Engine {
             history = Some(d.range(&z, z.rows - n, n)?);
         }
         let seed = r.seed.unwrap_or_else(rand::random);
-        let noise = if let Some(path) = noise_path {
+        let initial = if let Some(path) = noise_path {
             let buf = fs::read(path)?;
             ensure!(
                 buf.len() == frames * 32 * 4,
                 "noise length must be {} bytes",
                 frames * 32 * 4
             );
-            buf.chunks_exact(4)
+            let noise: Vec<_> = buf
+                .chunks_exact(4)
                 .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                .collect()
+                .collect();
+            ensure!(noise.iter().all(|v| v.is_finite()), "bad noise");
+            d.put(&noise, 32)?
         } else {
-            let mut rng = StdRng::seed_from_u64(seed);
-            (0..frames * 32)
-                .map(|_| StandardNormal.sample(&mut rng))
-                .collect::<Vec<f32>>()
+            d.normal(frames, seed)?
         };
-        ensure!(noise.iter().all(|v| v.is_finite()), "bad noise");
-        let initial = d.put(&noise, 32)?;
         d.sync()?;
         let prepare_ms = ms(start);
         let t = Instant::now();

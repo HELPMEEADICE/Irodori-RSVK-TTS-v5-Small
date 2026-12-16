@@ -3,6 +3,32 @@
 #include "common.glsl"
 layout(local_size_x=128) in;
 
+// Limit-dependent hardware trig on some Vulkan drivers can lose about
+// 1e-4 in Box-Muller and even flip a BF16 rotation bit. Reduce to +/-pi/4
+// using a split pi/2, then evaluate both Taylor series in FP32.
+vec2 sincosReduced(float x) {
+    if(abs(x)>8192.) return vec2(sin(x),cos(x));
+    float k=roundEven(x*0.6366197723675813);
+    precise float t=fma(-k,1.5703125,x);
+    t=fma(-k,0.0004837512969970703125,t);
+    t=fma(-k,7.549789954891882e-8,t);
+    float z=t*t;
+    float a=fma(z,-1./39916800.,1./362880.);
+    a=fma(z,a,-1./5040.);
+    a=fma(z,a,1./120.);
+    a=fma(z,a,-1./6.);
+    float s=fma(t*z,a,t);
+    float b=fma(z,1./479001600.,-1./3628800.);
+    b=fma(z,b,1./40320.);
+    b=fma(z,b,-1./720.);
+    b=fma(z,b,1./24.);
+    b=fma(z,b,-.5);
+    float c0=fma(z,b,1.);
+    int quadrant=int(k)&3;
+    vec2 outPair=(quadrant&1)==0?vec2(s,c0):vec2(c0,-s);
+    return quadrant>=2?-outPair:outPair;
+}
+
 // GELU(x)=x*Phi(x), using the A&S 7.1.26 approximation for erf.
 // Evaluate the left tail directly to avoid cancellation near zero probability.
 float gelu(float x) {
@@ -41,6 +67,23 @@ float mapValue(uint i,uint d,uint kind,float scale) {
     }
     return uintBitsToFloat(0x7fc00000u);
 }
+// First sample of a CUDA Philox4x32-10 subsequence. The model's maximum
+// latent length fits one independent counter per scalar on the reference GPU.
+float normal(uint i,uvec2 key){
+    uvec4 ctr=uvec4(0,0,i,0);
+    for(uint round=0;round<10;round++){
+        uint hi0,lo0,hi1,lo1;
+        umulExtended(0xd2511f53u,ctr.x,hi0,lo0);
+        umulExtended(0xcd9e8d57u,ctr.z,hi1,lo1);
+        ctr=uvec4(hi1^ctr.y^key.x,lo1,hi0^ctr.w^key.y,lo0);
+        key+=uvec2(0x9e3779b9u,0xbb67ae85u);
+    }
+    const float step=1./4294967296.;
+    const float angle=step*6.2831855;
+    float u=fma(float(ctr.x),step,step*0.5);
+    float v=fma(float(ctr.y),angle,angle*0.5);
+    return sqrt(-2.*log(u))*sincosReduced(v).x;
+}
 void main(){
     uint i=groupId()*128+gl_LocalInvocationIndex;
     if(i>=p[1]) return;
@@ -65,7 +108,8 @@ void main(){
                 // ModernBERT stores inv_freq in model dtype and casts factors
                 // back before multiplying float queries. DiT keeps FP32 factors.
                 float angle=pos*activation(pow(uintBitsToFloat(p[4]),-float(pair)/32.0));
-                float co=activation(cos(angle)), si=activation(sin(angle));
+                vec2 trig=sincosReduced(angle);
+                float co=activation(trig.y), si=activation(trig.x);
                 y[base]=u*co-v*si;
                 y[other]=u*si+v*co;
             } else {y[base]=u; y[other]=v;}
@@ -91,5 +135,15 @@ void main(){
             y[i]=sum;break;
         }
         case 9: y[(i%d)*p[3]+i/d]=a[i];break;
+        case 10: y[i]=normal(i,uvec2(p[2],p[3]));break;
+        case 11:{
+            float freq=1000.*exp(-log(10000.)*float(i%256)/256.);
+            float t=a[i/256]*freq;
+            uint base=i/256*512+i%256;
+            vec2 trig=sincosReduced(t);
+            y[base]=trig.y;
+            y[base+256]=trig.x;
+            break;
+        }
     }
 }

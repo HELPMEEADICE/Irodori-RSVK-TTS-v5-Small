@@ -31,6 +31,11 @@ impl Device {
             k >= stride && w.d == k * x.d && x.rows % stride == 0,
             "conv shape {key}"
         );
+        if k == 7 && stride == 1 && w.rows == x.d {
+            if let Some(y) = self.conv7(x, &w, &b, dilation)? {
+                return Ok(y);
+            }
+        }
         if k == 1 {
             return self.gemm(x, &w, Some(&b), false);
         }
@@ -167,6 +172,7 @@ impl Device {
     }
     fn encode_part(&self, x: &T) -> Result<T> {
         let mut x = self.conv(x, "encoder.block.0", 1, 1)?;
+        self.dump("encoder_0", &x)?;
         for (i, stride) in [2, 8, 10, 12].into_iter().enumerate() {
             let key = format!("encoder.block.{}.block", i + 1);
             for (j, dil) in [1, 3, 9].into_iter().enumerate() {
@@ -174,9 +180,12 @@ impl Device {
             }
             x = self.snake(&x, &format!("{key}.3"))?;
             x = self.conv(&x, &format!("{key}.4"), stride, 1)?;
+            self.dump(&format!("encoder_{}", i + 1), &x)?;
         }
         x = self.snake(&x, "encoder.block.5")?;
+        self.dump("encoder_5", &x)?;
         x = self.conv(&x, "encoder.block.6", 1, 1)?;
+        self.dump("encoder_6", &x)?;
         x = self.conv(&x, "quantizer.in_proj", 1, 1)?;
         self.slice(&x, 0, 32)
     }
@@ -190,6 +199,11 @@ impl Device {
         padded.extend(wav.iter().rev().skip(1).take(frames * 1920 - wav.len()));
         let x = self.put(&padded, 1)?;
         self.dump("reference", &x)?;
+        if frames <= 64 {
+            let z = self.encode_part(&x)?;
+            self.dump("reference_latent", &z)?;
+            return Ok(z);
+        }
         let z = self.empty(frames, 32)?;
         // Encoder receptive radius < 8 frames including all four strided convolutions.
         for start in (0..frames).step_by(48) {
