@@ -1,0 +1,181 @@
+"""Isolate numerical drift by injecting selected Python activations in a fresh Rust run."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import numpy as np
+import audio
+from compare import measure
+from suite import LIMITS, digest, write
+
+
+def layers(prefix, n=12):
+    return [f"{prefix}_{i}" for i in range(n)]
+
+
+def sdpa(prefix, n):
+    return [f"{prefix}_{t}_{i}" for i in range(n) for t in "qkv"]
+
+
+KV = [f"kv_{i}_text_{kind}" for i in range(12) for kind in "kv"]
+MOD = ["modulations"]
+STEPS = layers("step", 40)
+BLOCKS = layers("block_all")
+TEXT_LAYERS = [f"text_layers.{i}" for i in range(25)]
+MODES = {
+    "baseline": [], "text": ["text"], "embedding": ["text_embeddings"],
+    "text_qkv": sdpa("text", 25), "text_y": layers("text_y", 25),
+    "text_layers": ["text_embeddings", *TEXT_LAYERS],
+    "kv": KV, "timestep": ["timestep"], "time": ["time_table"], "mods": MOD,
+    "kv_mods": KV + MOD, "steps": STEPS, "step_inputs": KV + MOD + STEPS,
+    "velocity": STEPS + layers("velocity", 40),
+    "blocks": KV + MOD + ["in_proj"] + BLOCKS,
+    "attention": KV + layers("attention_in"), "attn_qkv": sdpa("attn", 12),
+    "latent": ["latent"], "decoder": ["latent", "out_proj", *layers("decoder", 25)],
+    "duration": [], "duration_text": ["text"], "duration_y": layers("text_y", 25),
+    "reference": ["reference_latent"],
+}
+
+
+def watched(mode, inject):
+    keys = {"ids", "text_embeddings", "text", "projected_text", *TEXT_LAYERS}
+    if mode.startswith("duration"):
+        return keys | {"duration", "duration_token_out_proj", *layers("duration", 3)}
+    if mode == "decoder":
+        return {"ids", "noise", *inject}
+    if mode == "reference":
+        return {"ids", "noise", "reference_latent", "speaker", "latent"}
+    return keys | {"noise", "in_proj", "timestep", "time_table", "modulations",
+                   "latent", "step_40", *STEPS, *layers("velocity", 40),
+                   *layers("attention"), *layers("block"), *KV,
+                   "text_layers.0.attn", "text_y_0", "text_q_0", "text_k_0", "text_v_0",
+                   "attn_q_0", "attn_k_0", "attn_v_0", "attn_y_0",
+                   *layers("attn_y"), *layers("text_y", 25), *inject}
+
+
+def run(args, mode, dst, base, extra, options):
+    inject = MODES[mode]
+    keys = watched(mode, inject)
+    inputs = {}
+    for name in keys | {"audio"}:
+        directory, manifest = (args.base, base) if name in base["tensors"] else (args.extra, extra)
+        src = directory / (name + ".f32")
+        if digest(src) != manifest["tensors"][name]["sha256"]:
+            raise RuntimeError(f"corrupt input {src}")
+        inputs[name] = src
+
+    auto = mode.startswith("duration")
+    dtype = options["precision"]
+    dst.mkdir()
+    cmd = [args.exe, "synthesize", "--backend", args.backend, "--models", args.models,
+           "--dtype", dtype, "--seed", str(options["seed"]), "--steps", "40", "--no-trim",
+           "--text", options["text"], "--trace", dst, "--tile", "0", "--output", dst / "audio.wav"]
+    if not auto:
+        cmd += ["--noise", inputs["noise"]]
+        if not options["predict"]:
+            cmd += ["--seconds", str(options["seconds"])]
+    if options["ref_wav"]:
+        cmd += ["--reference-audio", options["ref_wav"]]
+    env = os.environ.copy()
+    env.pop("IRO_INJECT_DIR", None)
+    env["IRO_TRACE_FILTER"] = ",".join(sorted(keys))
+    with TemporaryDirectory(dir=dst) as scratch:
+        if inject:
+            env["IRO_INJECT_DIR"] = scratch
+            for name in inject:
+                src = inputs[name]
+                shutil.copyfile(src, Path(scratch) / src.name)
+        with (dst / "stats.json").open("wb") as out, (dst / "trace.log").open("wb") as err:
+            subprocess.run(cmd, env=env, stdout=out, stderr=err, check=True)
+    injected = re.findall(r"^injected (\S+) ", (dst / "trace.log").read_text("utf8"), re.M)
+    if sorted(injected) != sorted(inject):
+        raise RuntimeError(f"wrong injection set: {injected}, expected {inject}")
+    stats = json.loads((dst / "stats.json").read_text("utf8"))
+    if (stats["dtype"], stats["backend"], stats["codec"], stats["sample_rate"],
+        stats["last"]["steps"], stats["last"]["seed"]) != (dtype, args.backend, "fp32", 48000, 40, 42):
+        raise RuntimeError("unexpected execution parameters")
+
+    pairs = {}
+    for name in sorted(keys):
+        pair = pairs[name] = measure(inputs[name], dst / (name + ".f32"))
+        if "max_abs" not in pair or (name in {"ids", "noise"} and not pair["bitwise_file"]):
+            raise ValueError(f"invalid {name} comparison: {pair}")
+    row = dict(mode=mode, frames=stats["last"]["frames"], text_l2=pairs.get("text", {}).get("relative_l2"))
+    if auto:
+        row["predicted_frames"] = math.expm1(float(np.fromfile(dst / "duration.f32", "<f4")[0]))
+    else:
+        ref, wav = args.base / "audio.wav", dst / "audio.wav"
+        pairs["audio"] = measure(inputs["audio"], dst / "audio.f32")
+        m = pairs["wav"] = measure(ref, wav)
+        x, y = audio.read(ref), audio.read(wav)
+        if len(x) != len(y) or "max_abs" not in pairs["audio"]:
+            raise ValueError("unaligned audio")
+        spec = [audio.spectrum(x, y, n) for n in (512, 1024, 2048)]
+        write(dst / "spectral.json", dict(actual=audio.stats(y, wav), spectra=spec,
+                                         transients=audio.transients(x, y, [])))
+        limits = LIMITS[dtype]
+        row.update(latent_l2=pairs["latent"]["relative_l2"], wav_max_abs=m["max_abs"],
+                   wav_snr_db=m["snr_db"], wav_cosine=m["cosine"], lsd_db=spec[1]["log_spectral_distance_db"],
+                   wav_within_limits=m["max_abs"] <= limits["audio_abs"] and m["cosine"] >= limits["audio_cosine"]
+                   and float(m["relative_l2"]) <= limits["relative_l2"])
+    write(dst / "report.json", dict(injected=injected, pairs=pairs))
+    return row
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--base", required=True, type=Path)
+    p.add_argument("--extra", type=Path, help="matching capture_rf.py directory")
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--backend", required=True, choices=("cuda", "vulkan"))
+    p.add_argument("--models", type=Path, default=Path("models"))
+    p.add_argument("--exe", type=Path, default=Path("target/release/irodori.exe"))
+    p.add_argument("--modes", nargs="+", choices=MODES,
+                   default=["baseline", "text", "mods", "kv_mods", "step_inputs", "velocity", "latent"])
+    args = p.parse_args()
+    base = json.loads((args.base / "manifest.json").read_text("utf8"))
+    opts = base["args"]
+    duration_only = all(m.startswith("duration") for m in args.modes)
+    if (opts["steps"] != 40 or opts["seed"] != 42 or (opts["trim_tail"] and not duration_only)
+            or base["sample_rate"] != 48000
+            or base["matmul_tf32"] or base["cudnn_tf32"] or digest(args.base / "audio.wav") != base["wav_sha256"]):
+        p.error("expected a valid seed 42 reference, 40 steps, 48 kHz, no trim or TF32")
+    if opts["ref_wav"] and args.modes != ["reference"]:
+        p.error("for a reference WAV use --modes reference")
+    extra = {}
+    if args.extra:
+        extra = json.loads((args.extra / "manifest.json").read_text("utf8"))
+        for name in ("noise", "latent", "audio"):
+            if base["tensors"][name]["sha256"] != extra["tensors"][name]["sha256"]:
+                p.error("inconsistent base and extra captures")
+    elif any(set(watched(m, MODES[m])) - set(base["tensors"]) for m in args.modes):
+        p.error("missing --extra for these modes")
+    args.out.mkdir(parents=True)
+    write(args.out / "run.json", dict(exe=digest(args.exe), backend=args.backend, dtype=opts["precision"],
+          modes=args.modes, flags={k: v for k, v in os.environ.items() if k.startswith("IRO_")}))
+    failed = False
+    with (args.out / "results.csv").open("w", encoding="utf8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["mode", "frames", "predicted_frames", "text_l2",
+            "latent_l2", "wav_max_abs", "wav_snr_db", "wav_cosine", "lsd_db", "wav_within_limits"])
+        writer.writeheader()
+        for mode in args.modes:
+            row = run(args, mode, args.out / mode, base, extra, opts)
+            writer.writerow(row)
+            f.flush()
+            print(row, flush=True)
+            failed |= not row.get("wav_within_limits", True)
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
