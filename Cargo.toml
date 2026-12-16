@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/gpu"]
+members = ["crates/gpu","crates/weights"]
 resolver = "2"
 [package]
 name = "irodori"
