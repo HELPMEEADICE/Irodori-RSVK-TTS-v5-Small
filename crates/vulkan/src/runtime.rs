@@ -437,6 +437,9 @@ impl Backend for Vulkan {
     fn prefer_modulate(&self) -> bool {
         std::env::var("IRO_VULKAN_MODULATE").as_deref() == Ok("1")
     }
+    fn max_buffer_bytes(&self) -> usize {
+        self.adapter.props.limits.max_storage_buffer_range as usize
+    }
     fn upload_at(&mut self, id: Id, offset: usize, data: &[u8]) -> Result<()> {
         self.capture = None;
         let dst = self.arena.view(id)?;

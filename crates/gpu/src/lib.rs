@@ -145,6 +145,9 @@ pub trait Backend {
     fn prefer_modulate(&self) -> bool {
         true
     }
+    fn max_buffer_bytes(&self) -> usize {
+        usize::MAX
+    }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()>;
     fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()>;
     fn sync(&mut self) -> Result<()>;

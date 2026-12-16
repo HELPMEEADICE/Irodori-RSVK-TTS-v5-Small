@@ -231,7 +231,14 @@ impl Device {
             513..=1024 => 2048,
             _ => usize::MAX,
         };
-        (start, requested.min(max_step))
+        // Last mono K=7 projection expands each tile position into
+        // 16 * 96 * 7 f32s. Include the two 16-position halos.
+        let range = p.backend.max_buffer_bytes();
+        let mut width = requested.min(max_step);
+        while width > 1 && (width + 32) > range / (16 * 96 * 7 * 4) {
+            width /= 2;
+        }
+        (start, width)
     }
     pub fn end_decode(&self, start: usize) -> usize {
         let mut p = self.pool.borrow_mut();
