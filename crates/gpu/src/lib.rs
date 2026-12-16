@@ -89,6 +89,8 @@ pub enum Op {
 // 5 a*sigmoid(b), 6 tanh(a), 7 a+sin(a*b)^2/(b+1e-9),
 // 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
 pub trait Backend {
+    fn set_bf16(&mut self, _enabled: bool) {}
+    fn linear_round_fused(&self) -> bool { false }
     fn alloc(&mut self, bytes: usize) -> Result<Id>;
     fn free(&mut self, id: Id) -> Result<()>;
     fn upload(&mut self, id: Id, data: &[u8]) -> Result<()>;

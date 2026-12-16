@@ -28,3 +28,18 @@ fn covers_tail() {
         assert_eq!(done, frames * 1920);
     }
 }
+mod codec;
+mod device;
+mod model;
+#[cfg(test)]
+mod verify;
+fn backend(name: &str, index: usize) -> Result<Box<dyn iro_gpu::Backend>> {
+    match name {
+        #[cfg(feature = "cuda")]
+        "cuda" => iro_cuda::open(index),
+        #[cfg(feature = "vulkan")]
+        "vulkan" => iro_vulkan::open(index),
+        _ => anyhow::bail!("unavailable backend {name}"),
+    }
+}
+pub mod audio;

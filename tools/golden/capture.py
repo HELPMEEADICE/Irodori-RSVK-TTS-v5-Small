@@ -28,6 +28,7 @@ sys.path.insert(0, str(args.reference.resolve()))
 import numpy as np
 import torch
 from irodori_tts import generation
+from irodori_tts.audio_io import load_audio
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest, save_wav
 
 manifest = {"args":vars(args), "torch":torch.__version__, "tensors":{}}
@@ -73,6 +74,10 @@ hook(m.in_proj,"in_proj",row=True)
 hook(m.cond_module,"time",row=True)
 hook(m.text_encoder,"projected_text",row=True)
 hook(m.duration_predictor,"duration")
+for i, block in enumerate(m.duration_predictor.token_blocks):
+    hook(block, f"duration_{i}",row=True)
+for head in ("token_out_proj","unit_out_proj","scope_rate_out_proj"):
+    hook(getattr(m.duration_predictor,head),f"duration_{head}")
 for i, layer in enumerate(codec.decoder.model):
     hook(layer,f"decoder_{i}",codec=True)
 hook(codec.quantizer.out_proj,"out_proj",codec=True)
@@ -127,6 +132,10 @@ result=rt.synthesize(SamplingRequest(text=args.text, seconds=None if args.predic
 assert step==args.steps,step
 save("audio",result.audio)
 wav=save_wav(args.out/"audio.wav",result.audio,result.sample_rate)
+# Feed the exact PCM file back through the reference loudness path for
+# the Rust WAV reader + input conditioning regression test.
+pcm,rate=load_audio(wav)
+save("preprocessed",rt.codec._normalize_loudness(pcm,rate,-16.))
 manifest["sample_rate"]=result.sample_rate
 manifest["wav_sha256"]=hashlib.sha256(wav.read_bytes()).hexdigest()
 (args.out/"manifest.json").write_text(json.dumps(manifest,ensure_ascii=False,indent=2,default=str),"utf8")

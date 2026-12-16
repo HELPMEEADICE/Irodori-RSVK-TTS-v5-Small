@@ -1,0 +1,394 @@
+use anyhow::{ensure, Context, Result};
+use iro_gpu::{Backend, Id, Op};
+use iro_weights::{DType, Weights};
+use serde::Serialize;
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct Stats {
+    pub reserved: usize,
+    pub active: usize,
+    pub peak: usize,
+    pub reserved_peak: usize,
+    pub allocations: usize,
+    pub h2d: usize,
+    pub d2h: usize,
+    pub dispatches: usize,
+    pub retries: usize,
+}
+struct Pool {
+    backend: Box<dyn Backend>,
+    idle: Vec<(Id, usize)>,
+    stats: Stats,
+    budget: usize,
+}
+impl Pool {
+    fn purge(&mut self) -> Result<()> {
+        self.backend.sync()?;
+        while let Some((id, n)) = self.idle.pop() {
+            self.backend.free(id)?;
+            self.stats.reserved -= n
+        }
+        Ok(())
+    }
+    fn take(&mut self, n: usize, persistent: bool) -> Result<(Id, usize)> {
+        let reuse = self
+            .idle
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= n && *s <= if persistent { n } else { n + n / 3 })
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i);
+        let (id, bytes) = if let Some(i) = reuse {
+            self.idle.swap_remove(i)
+        } else {
+            if self.stats.reserved + n > self.budget {
+                self.purge()?
+            }
+            ensure!(
+                self.stats.reserved + n <= self.budget,
+                "GPU memory budget exceeded ({} + {} > {})",
+                self.stats.reserved,
+                n,
+                self.budget
+            );
+            let id = match self.backend.alloc(n) {
+                Err(_) if !self.idle.is_empty() => {
+                    self.stats.retries += 1;
+                    self.purge()?;
+                    self.backend.alloc(n)?
+                }
+                res => res?,
+            };
+            self.stats.allocations += 1;
+            self.stats.reserved += n;
+            self.stats.reserved_peak = self.stats.reserved_peak.max(self.stats.reserved);
+            (id, n)
+        };
+        self.stats.active += bytes;
+        self.stats.peak = self.stats.peak.max(self.stats.active);
+        Ok((id, bytes))
+    }
+}
+struct Storage {
+    pool: Rc<RefCell<Pool>>,
+    id: Id,
+    bytes: usize,
+}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        let mut p = self.pool.borrow_mut();
+        p.stats.active -= self.bytes;
+        p.idle.push((self.id, self.bytes))
+    }
+}
+#[derive(Clone)]
+pub struct T {
+    buf: Rc<Storage>,
+    pub rows: usize,
+    pub d: usize,
+}
+impl T {
+    pub fn id(&self) -> Id {
+        self.buf.id
+    }
+    pub fn len(&self) -> usize {
+        self.rows * self.d
+    }
+    pub fn shape(&self, rows: usize, d: usize) -> Self {
+        assert_eq!(rows * d, self.len());
+        Self {
+            buf: self.buf.clone(),
+            rows,
+            d,
+        }
+    }
+}
+pub struct Device {
+    pool: Rc<RefCell<Pool>>,
+    pub main: Weights,
+    pub codec: Weights,
+    cache: RefCell<HashMap<String, T>>,
+    pub bf: bool,
+    pub trace: Option<PathBuf>,
+}
+impl Device {
+    pub fn open(
+        mut backend: Box<dyn Backend>,
+        path: &Path,
+        bf: bool,
+        mib: usize,
+        trace: Option<PathBuf>,
+    ) -> Result<Self> {
+        backend.set_bf16(bf);
+        let main = Weights::open(path.join("Irodori-TTS-v5-Small/model.safetensors"))?;
+        let codec = Weights::open(path.join("Semantic-DACVAE-Japanese-32dim/weights.pth"))?;
+        ensure!(
+            main.config["model_dim"] == 1280
+                && main.config["num_layers"] == 12
+                && main.config["latent_dim"] == 32
+                && codec.config["sample_rate"] == 48000,
+            "unsupported model"
+        );
+        if let Some(dir) = &trace {
+            std::fs::create_dir_all(dir)?
+        }
+        Ok(Self {
+            main,
+            codec,
+            cache: Default::default(),
+            pool: Rc::new(RefCell::new(Pool {
+                backend,
+                idle: vec![],
+                stats: Stats::default(),
+                budget: mib * 1048576,
+            })),
+            bf,
+            trace,
+        })
+    }
+    pub fn stats(&self) -> Stats {
+        self.pool.borrow().stats.clone()
+    }
+    pub fn sync(&self) -> Result<()> {
+        self.pool.borrow_mut().backend.sync()
+    }
+    fn alloc(&self, rows: usize, d: usize, size: usize, persist: bool) -> Result<T> {
+        ensure!(
+            rows > 0 && d > 0 && rows * d <= i32::MAX as usize,
+            "bad tensor {rows}x{d}"
+        );
+        let (id, bytes) = self.pool.borrow_mut().take(rows * d * size, persist)?;
+        Ok(T {
+            buf: Rc::new(Storage {
+                pool: self.pool.clone(),
+                id,
+                bytes,
+            }),
+            rows,
+            d,
+        })
+    }
+    pub fn empty(&self, rows: usize, d: usize) -> Result<T> {
+        self.alloc(rows, d, 4, false)
+    }
+    fn upload(&self, t: &T, data: &[u8]) -> Result<()> {
+        ensure!(t.len() * 4 == data.len(), "upload shape mismatch");
+        let mut p = self.pool.borrow_mut();
+        p.stats.h2d += data.len();
+        p.backend.upload(t.id(), data)
+    }
+    pub fn put<A: bytemuck::Pod>(&self, data: &[A], d: usize) -> Result<T> {
+        let t = self.empty(data.len() / d, d)?;
+        self.upload(&t, bytemuck::cast_slice(data))?;
+        Ok(t)
+    }
+    pub fn read(&self, t: &T) -> Result<Vec<f32>> {
+        let mut data = vec![0.; t.len()];
+        let mut p = self.pool.borrow_mut();
+        p.stats.d2h += t.len() * 4;
+        p.backend
+            .download(t.id(), bytemuck::cast_slice_mut(&mut data))?;
+        ensure!(data.iter().all(|x: &f32| x.is_finite()), "nonfinite tensor");
+        Ok(data)
+    }
+    pub fn dump(&self, name: &str, t: &T) -> Result<()> {
+        if let Some(dir) = &self.trace {
+            std::fs::write(
+                dir.join(format!("{name}.f32")),
+                bytemuck::cast_slice(&self.read(t)?),
+            )?
+        }
+        Ok(())
+    }
+    fn dispatch(&self, op: Op, out: &T, a: &T, b: Option<&T>, c: Option<&T>) -> Result<()> {
+        let mut p = self.pool.borrow_mut();
+        p.stats.dispatches += 1;
+        p.backend
+            .run(op, out.id(), a.id(), b.map_or(0, T::id), c.map_or(0, T::id))
+            .with_context(|| format!("{op:?}"))
+    }
+    pub fn op(
+        &self,
+        rows: usize,
+        d: usize,
+        op: Op,
+        a: &T,
+        b: Option<&T>,
+        c: Option<&T>,
+    ) -> Result<T> {
+        let y = self.empty(rows, d)?;
+        self.dispatch(op, &y, a, b, c)?;
+        Ok(y)
+    }
+    pub fn copy(&self, y: &T, x: &T, src: usize, dst: usize, len: usize) -> Result<()> {
+        ensure!(src + len <= x.len() && dst + len <= y.len(), "copy bounds");
+        self.dispatch(Op::Copy { src, dst, len }, y, x, None, None)
+    }
+    pub fn range(&self, x: &T, start: usize, rows: usize) -> Result<T> {
+        let y = self.empty(rows, x.d)?;
+        self.copy(&y, x, start * x.d, 0, y.len())?;
+        Ok(y)
+    }
+    pub fn cat(&self, xs: &[&T]) -> Result<T> {
+        let d = xs[0].d;
+        let y = self.empty(xs.iter().map(|x| x.rows).sum(), d)?;
+        let mut off = 0;
+        for x in xs {
+            ensure!(x.d == d, "cat shape");
+            self.copy(&y, x, 0, off, x.len())?;
+            off += x.len()
+        }
+        Ok(y)
+    }
+    pub fn slice(&self, x: &T, start: usize, d: usize) -> Result<T> {
+        ensure!(start + d <= x.d, "slice bounds");
+        self.op(
+            x.rows,
+            d,
+            Op::Slice {
+                rows: x.rows,
+                stride: x.d,
+                start,
+                d,
+            },
+            x,
+            None,
+            None,
+        )
+    }
+    pub fn cached(&self, key: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if let Some(t) = self.cache.borrow().get(key) {
+            return Ok(t.clone());
+        }
+        let t = f()?;
+        self.cache.borrow_mut().insert(key.into(), t.clone());
+        Ok(t)
+    }
+    pub fn raw(&self, codec: bool, name: &str, pack: bool, persist: bool) -> Result<T> {
+        let t = if codec { &self.codec } else { &self.main }.get(name)?;
+        ensure!(t.dtype == DType::F32, "not F32 {name}");
+        let rows = if t.shape.len() > 1 { t.shape[0] } else { 1 };
+        let d = t.data.len() / 4 / rows;
+        let src = self.alloc(rows, d, 4, persist && !pack)?;
+        self.upload(&src, t.data)?;
+        if !pack {
+            return Ok(src);
+        }
+        let y = self.alloc(rows, d, 2, true)?;
+        self.dispatch(Op::Pack { len: rows * d }, &y, &src, None, None)?;
+        Ok(y)
+    }
+    pub fn w(&self, name: &str) -> Result<T> {
+        self.cached(name, || self.round(self.raw(false, name, false, true)?))
+    }
+    pub fn linear(&self, x: &T, name: &str) -> Result<T> {
+        let key = format!("{name}.weight");
+        let bias = format!("{name}.bias");
+        let packed = self.bf && self.main.get(&key)?.shape[1] % 2 == 0;
+        let w = self.cached(&key, || self.raw(false, &key, packed, true))?;
+        let b = self
+            .main
+            .get(&bias)
+            .ok()
+            .map(|_| self.w(&bias))
+            .transpose()?;
+        let y = self
+            .gemm(x, &w, b.as_ref(), packed)
+            .with_context(|| name.to_string())?;
+        if packed && self.pool.borrow().backend.linear_round_fused() {
+            Ok(y)
+        } else {
+            self.round(y)
+        }
+    }
+    pub fn gemm(&self, x: &T, w: &T, b: Option<&T>, bf16: bool) -> Result<T> {
+        ensure!(
+            x.d == w.d && b.is_none_or(|v| v.len() == w.rows),
+            "GEMM shape {} {} {}",
+            x.d,
+            w.d,
+            w.rows
+        );
+        self.op(
+            x.rows,
+            w.rows,
+            Op::Linear {
+                m: x.rows,
+                n: w.rows,
+                k: x.d,
+                bf16,
+            },
+            x,
+            Some(w),
+            b,
+        )
+    }
+    pub fn map(&self, a: &T, kind: u32, b: Option<&T>, c: Option<&T>, scale: f32) -> Result<T> {
+        let d = b.map_or(a.len(), T::len);
+        ensure!(
+            a.len() % d == 0 && c.is_none_or(|v| v.len() == d),
+            "map shape"
+        );
+        self.op(
+            a.rows,
+            a.d,
+            Op::Map {
+                len: a.len(),
+                d,
+                kind,
+                scale,
+            },
+            a,
+            b,
+            c,
+        )
+    }
+    pub fn unary(&self, x: &T, kind: u32) -> Result<T> {
+        self.map(x, kind, None, None, 1.)
+    }
+    pub fn round(&self, x: T) -> Result<T> {
+        if self.bf {
+            self.unary(&x, 11)
+        } else {
+            Ok(x)
+        }
+    }
+    pub fn add(&self, x: &T, y: &T) -> Result<T> {
+        self.round(self.map(x, 0, Some(y), None, 1.)?)
+    }
+    pub fn norm(&self, x: &T, name: &str, layer: bool) -> Result<T> {
+        let w = self.w(&format!("{name}.weight"))?;
+        ensure!(x.d == w.len(), "norm shape {name}");
+        self.round(self.op(
+            x.rows,
+            x.d,
+            Op::Norm {
+                rows: x.rows * w.rows,
+                d: w.d,
+                groups: w.rows,
+                layer,
+            },
+            x,
+            Some(&w),
+            None,
+        )?)
+    }
+    pub fn mean(&self, x: &T) -> Result<T> {
+        self.round(self.op(
+            1,
+            x.d,
+            Op::Mean {
+                rows: x.rows,
+                d: x.d,
+            },
+            x,
+            None,
+            None,
+        )?)
+    }
+}

@@ -1,0 +1,204 @@
+use crate::device::{Device, T};
+use anyhow::{ensure, Result};
+use iro_gpu::Op;
+pub struct Conditions {
+    pub text: T,
+    pub speaker: Option<T>,
+    pub voice: Option<T>,
+    pub style: Option<T>,
+    pub prefix: Option<T>,
+    pub offset: usize,
+    pub plain: Option<T>,
+}
+impl Device {
+    pub fn rope(
+        &self,
+        x: &T,
+        rot: usize,
+        theta: f32,
+        split: bool,
+        start: f32,
+        step: f32,
+    ) -> Result<T> {
+        let heads = x.d / 64;
+        self.round(self.op(
+            x.rows,
+            x.d,
+            Op::Rope {
+                rows: x.rows,
+                heads,
+                rot,
+                theta,
+                split,
+                start,
+                step,
+            },
+            x,
+            None,
+            None,
+        )?)
+    }
+    fn attention(&self, q: &T, k: &T, v: &T, window: usize) -> Result<T> {
+        ensure!(
+            q.d == k.d && k.d == v.d && k.rows == v.rows,
+            "attention shapes"
+        );
+        self.round(self.op(
+            q.rows,
+            q.d,
+            Op::Attn {
+                rows: q.rows,
+                keys: k.rows,
+                heads: q.d / 64,
+                window,
+            },
+            q,
+            Some(k),
+            Some(v),
+        )?)
+    }
+    pub fn text(&self, ids: &[u32], kind: &str) -> Result<T> {
+        let tower = if kind == "text" { "text" } else { "caption" };
+        let key = format!("pretrained_{tower}_backbone.backbone");
+        let w = self.w(&format!("{key}.embeddings.tok_embeddings.weight"))?;
+        ensure!(
+            w.d == 768 && ids.iter().all(|&i| i < w.rows as u32),
+            "embedding range"
+        );
+        let tokens = self.put(ids, 1)?;
+        if self.trace.is_some() && kind == "text" {
+            self.dump(
+                "ids",
+                &self.put(&ids.iter().map(|&x| x as f32).collect::<Vec<_>>(), 1)?,
+            )?;
+        }
+        let mut x = self.op(
+            ids.len(),
+            768,
+            Op::Gather {
+                rows: ids.len(),
+                d: 768,
+            },
+            &w,
+            Some(&tokens),
+            None,
+        )?;
+        x = self.norm(&x, &format!("{key}.embeddings.norm"), true)?;
+        self.dump(&format!("{kind}_embeddings"), &x)?;
+        for i in 0..25 {
+            let p = format!("{key}.layers.{i}");
+            let h = if i == 0 {
+                x.clone()
+            } else {
+                self.norm(&x, &format!("{p}.attn_norm"), true)?
+            };
+            let qkv = self.linear(&h, &format!("{p}.attn.Wqkv"))?;
+            let local = i % 3 != 0;
+            let theta = if local { 10000. } else { 160000. };
+            let q = self.rope(&self.slice(&qkv, 0, 768)?, 12, theta, true, 0., 1.)?;
+            let k = self.rope(&self.slice(&qkv, 768, 768)?, 12, theta, true, 0., 1.)?;
+            let a = self.attention(
+                &q,
+                &k,
+                &self.slice(&qkv, 1536, 768)?,
+                if local { 64 } else { 0 },
+            )?;
+            let a = self.linear(&a, &format!("{p}.attn.Wo"))?;
+            self.dump(&format!("{kind}_layers.{i}.attn"), &a)?;
+            x = self.add(&x, &a)?;
+            let h = self.norm(&x, &format!("{p}.mlp_norm"), true)?;
+            let h = self.linear(&h, &format!("{p}.mlp.Wi"))?;
+            let h = self.round(self.map(
+                &self.slice(&h, 0, 3072)?,
+                4,
+                Some(&self.slice(&h, 3072, 3072)?),
+                None,
+                1.,
+            )?)?;
+            x = self.add(&x, &self.linear(&h, &format!("{p}.mlp.Wo"))?)?;
+            self.dump(&format!("{kind}_layers.{i}"), &x)?;
+        }
+        x = self.norm(&x, &format!("{key}.final_norm"), true)?;
+        let name = if kind == "voice" { "caption" } else { kind };
+        let p = format!("{name}_encoder");
+        let h = self.norm(&x, &format!("{p}.residual_norm"), false)?;
+        let h = self.silu(&self.linear(&h, &format!("{p}.residual_up"))?)?;
+        x = self.add(
+            &self.linear(&x, &format!("{p}.projector"))?,
+            &self.linear(&h, &format!("{p}.residual_down"))?,
+        )?;
+        self.dump(&format!("projected_{kind}"), &x)?;
+        let y = self.norm(&x, &format!("{name}_norm"), false)?;
+        self.dump(kind, &y)?;
+        Ok(y)
+    }
+    pub fn silu(&self, x: &T) -> Result<T> {
+        self.round(self.unary(x, 2)?)
+    }
+    pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
+        let a = self.linear(x, &format!("{p}.mlp.w1"))?;
+        let b = self.linear(x, &format!("{p}.mlp.w3"))?;
+        let h = self.round(self.map(&self.silu(&a)?, 1, Some(&b), None, 1.)?)?;
+        self.linear(&h, &format!("{p}.mlp.w2"))
+    }
+    pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {
+        let p = format!("{name}_encoder");
+        let z = if z.rows % 4 == 0 {
+            z.clone()
+        } else {
+            self.cat(&[z, &self.put(&vec![0f32; (4 - z.rows % 4) * 32], 32)?])?
+        };
+        let mut x = self.linear(&z.shape(z.rows / 4, 128), &format!("{p}.in_proj"))?;
+        x = self.round(self.map(&x, 10, None, None, 1. / 6.)?)?;
+        for i in 0..8 {
+            let k = format!("{p}.blocks.{i}");
+            let h = self.norm(&x, &format!("{k}.attention_norm"), false)?;
+            let a = self.joint(&h, &format!("{k}.attention"), &[], 0)?;
+            x = self.add(&x, &a)?;
+            let h = self.norm(&x, &format!("{k}.mlp_norm"), false)?;
+            x = self.add(&x, &self.mlp(&h, &k)?)?;
+            self.dump(&format!("{name}_{i}"), &x)?;
+        }
+        x = self.norm(&x, &format!("{name}_norm"), false)?;
+        if name == "speaker" {
+            x = self.cat(&[&self.mean(&x)?, &x])?
+        }
+        self.dump(name, &x)?;
+        Ok(x)
+    }
+    pub fn joint(&self, x: &T, p: &str, ctx: &[&(T, T)], offset: usize) -> Result<T> {
+        let project = |s: &str| self.linear(x, &format!("{p}.{s}"));
+        let qk = |s: &str| -> Result<T> {
+            let y = self.norm(&project(&format!("w{s}"))?, &format!("{p}.{s}_norm"), false)?;
+            self.rope(
+                &y,
+                if x.d == 768 { 12 } else { 10 },
+                10000.,
+                false,
+                offset as f32,
+                1.,
+            )
+        };
+        let q = qk("q")?;
+        let mut k = qk("k")?;
+        let mut v = project("wv")?;
+        if !ctx.is_empty() {
+            k = self.cat(
+                &std::iter::once(&k)
+                    .chain(ctx.iter().map(|kv| &kv.0))
+                    .collect::<Vec<_>>(),
+            )?;
+            v = self.cat(
+                &std::iter::once(&v)
+                    .chain(ctx.iter().map(|kv| &kv.1))
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+        let y = self.attention(&q, &k, &v, 0)?;
+        let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
+        self.linear(&h, &format!("{p}.wo"))
+    }
+    pub fn gated(&self, x: &T, gate: &T, y: &T) -> Result<T> {
+        self.add(x, &self.round(self.map(y, 1, Some(gate), None, 1.)?)?)
+    }
+}
