@@ -27,7 +27,7 @@ __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsig
         : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
 }
 
-template<bool HalfQK,bool HalfPV>
+template<bool HalfQK,bool HalfPV,bool Efficient=false>
 __device__ __forceinline__ void flash(
     float *y,const float *q,const float *k,const float *v,
     int rows,int keys,int heads,int window) {
@@ -49,6 +49,7 @@ __device__ __forceinline__ void flash(
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
     // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
     __shared__ unsigned K[64][36], V[64][36];
+    const float log2e=1.4426950408889634f;
     for(int start=0;start<keys;start+=64) {
         __syncthreads();
         #pragma unroll
@@ -75,24 +76,40 @@ __device__ __forceinline__ void flash(
                 for(int u=0;u<2;u++) {
                     int key=start+j*8+c*2+u;
                     float &value=logits[j][2*r+u];
+                    // Masked Efficient SDPA converts each scaled QK to log2
+                    // units before taking the row maximum. Rounding here can
+                    // change a probability's BF16 encoding at a midpoint.
                     value=(key<keys && (!window || abs(query-key)<=window))
-                        ? value*0.125f : -__int_as_float(0x7f800000);
+                        ? value*0.125f*(Efficient ? log2e : 1.f) : -__int_as_float(0x7f800000);
                     best=fmaxf(best,value);
                 }
             }
             best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,2));
             best=fmaxf(best,__shfl_xor_sync(0xffffffff,best,1));
-            const float log2e=1.4426950408889634f;
-            float adjust=exp2f((hi[r]-best)*log2e);
+            float adjust=exp2f((hi[r]-best)*(Efficient ? 1.f : log2e));
             den[r]*=adjust; hi[r]=best;
+            float partial[2]={};
             #pragma unroll
             for(int j=0;j<8;j++){
                 #pragma unroll
                 for(int u=0;u<2;u++){
                     acc[j][2*r+u]*=adjust;
                     float &value=logits[j][2*r+u];
-                    value=exp2f((value-best)*log2e);
-                    den[r]+=value;
+                    value=exp2f((value-best)*(Efficient ? 1.f : log2e));
+                    if(Efficient) partial[j/4]+=value;
+                    else den[r]+=value;
+                }
+            }
+            if(Efficient) {
+                // Match two independent 32-column warp fragments, reducing
+                // the two adjacent keys of each lane in column order, then
+                // adding both fragments to the rescaled running denominator.
+                #pragma unroll
+                for(int i=0;i<2;i++) {
+                    float s=partial[i];
+                    s+=__shfl_xor_sync(0xffffffff,s,1);
+                    s+=__shfl_xor_sync(0xffffffff,s,2);
+                    den[r]+=s;
                 }
             }
         }
@@ -118,8 +135,10 @@ __device__ __forceinline__ void flash(
     #pragma unroll
     for(int r=0;r<2;r++) {
         float sum=den[r];
-        sum+=__shfl_xor_sync(0xffffffff,sum,2);
-        sum+=__shfl_xor_sync(0xffffffff,sum,1);
+        if(!Efficient) {
+            sum+=__shfl_xor_sync(0xffffffff,sum,2);
+            sum+=__shfl_xor_sync(0xffffffff,sum,1);
+        }
         int row=first+g+8*r;
         if(row<rows) {
             float inv=sum>0.f ? 1.f/sum:0.f;
@@ -131,14 +150,15 @@ __device__ __forceinline__ void flash(
         }
     }
 }
-#define FLASH64(name,qk_half,pv_half) \
+#define FLASH64(name,qk_half,pv_half,efficient) \
 extern "C" __global__ void __launch_bounds__(128) name( \
     float *y,const float *q,const float *k,const float *v, \
     int rows,int keys,int heads,int window) { \
-    flash<qk_half,pv_half>(y,q,k,v,rows,keys,heads,window); \
+    flash<qk_half,pv_half,efficient>(y,q,k,v,rows,keys,heads,window); \
 }
-FLASH64(flash64,false,false)
-FLASH64(flash64_half,true,true)
-FLASH64(flash64_pv16,false,true)
+FLASH64(flash64,false,false,false)
+FLASH64(flash64_half,true,true,false)
+FLASH64(flash64_pv16,false,true,false)
+FLASH64(flash64_efficient,false,false,true)
 #endif
 

@@ -158,7 +158,12 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         f.insert(name, module.load_function(name)?);
     }
     if major >= 8 {
-        for name in ["flash64", "flash64_half", "flash64_pv16"] {
+        for name in [
+            "flash64",
+            "flash64_half",
+            "flash64_pv16",
+            "flash64_efficient",
+        ] {
             f.insert(name, module.load_function(name)?);
         }
     }
@@ -178,6 +183,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         flash: match std::env::var("IRO_CUDA_FLASH").as_deref() {
             Ok("1") => Some("flash64"),
             Ok("pv16") => Some("flash64_pv16"),
+            Ok("efficient") => Some("flash64_efficient"),
             _ => None,
         },
         conv7: match std::env::var("IRO_CUDA_CONV7").as_deref() {

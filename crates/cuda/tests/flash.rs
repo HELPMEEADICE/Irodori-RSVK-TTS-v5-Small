@@ -28,6 +28,7 @@ fn get(g: &mut dyn Backend, id: Id, n: usize) -> Result<Vec<f32>> {
 fn fused_and_flash() -> Result<()> {
     verify("1", false)?;
     verify("pv16", false)?;
+    verify("efficient", false)?;
     verify("1", true)
 }
 
