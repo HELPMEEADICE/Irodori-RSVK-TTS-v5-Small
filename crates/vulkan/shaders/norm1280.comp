@@ -4,16 +4,17 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 #include "common.glsl"
-// Four contiguous channels per lane, ten stripes per row. Preserve both
+// Four contiguous channels per lane, four or ten stripes per row. Preserve both
 // the reduction tree and the separate scale and epsilon rounding.
 layout(local_size_x=128) in;
 void main() {
     uint row=groupId()*4+gl_SubgroupID;
     if(row>=p[0]) return;
     uint lane=gl_SubgroupInvocationID;
-    uint base=row*1280+lane*4;
+    uint base=row*p[1]+lane*4;
+    uint stripes=p[1]/128;
     precise vec4 ss=vec4(0.);
-    [[unroll]] for(uint i=0;i<10;i++){
+    [[unroll]] for(uint i=0;i<stripes;i++){
         uint j=base+i*128;
         vec4 v=vec4(a[j],a[j+1],a[j+2],a[j+3]);
         ss+=v*v;
@@ -21,9 +22,9 @@ void main() {
     precise float sum=((ss.x+ss.y)+ss.z)+ss.w;
     [[unroll]] for(uint step=16;step>0;step>>=1)
         sum+=subgroupShuffleXor(sum,step);
-    precise float rms=sum*(1./1280.)+1e-5;
+    precise float rms=sum*(p[1]==512 ? 1./512. : 1./1280.)+1e-5;
     float inv=inversesqrt(rms);
-    [[unroll]] for(uint i=0;i<10;i++){
+    [[unroll]] for(uint i=0;i<stripes;i++){
         [[unroll]] for(uint j=0;j<4;j++){
             uint k=base+i*128+j;
             emitValue(k,(a[k]*inv)*b[lane*4+i*128+j]);

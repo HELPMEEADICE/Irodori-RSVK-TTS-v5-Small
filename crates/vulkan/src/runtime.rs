@@ -700,7 +700,7 @@ impl Backend for Vulkan {
         if self.pipelines[RMS1280] != vk::Pipeline::null() && self.round_linear && !self.fp16 {
             match op {
                 Op::Norm {
-                    d: 1280,
+                    d: 512 | 1280,
                     layer: false,
                     groups: 1,
                     ..
