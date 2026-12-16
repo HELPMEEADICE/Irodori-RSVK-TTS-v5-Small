@@ -6,3 +6,4 @@
 - Windows 使用稳定版 Rust x64 和 Cargo。双端构建运行 ./scripts/build.ps1 -Backend both。单端将 both 换为 cuda 或 vulkan。开发环境 CUDA 13.3、Vulkan glslangValidator。单端使用 --no-default-features --features cuda 或 vulkan，不要在单端检验时用 --workspace 引入另一个后端。
 - 先运行 cargo fmt --all -- --check、cargo-clippy clippy --workspace --all-targets --offline -- -D warnings 和 ./scripts/test.ps1 -CheckModels。GNU 工具链本机用 cargo-clippy 防止 rustup 子命令误切 MSVC。设置 IRODORI_MODELS 或在根目录准备 models。./scripts/test.ps1 -GPU 需要实卡并执行接缝回归。组件追踪及回放见 tools/golden/README.md。
 - 所有计时必须等待 GPU，追踪日志不用于性能数据。区分应用池、后端工作区、驱动查询及系统工作集，注明硬件、步数、精度、输入和代码版本。版本改动后用独立输出目录，保留旧结果。发布前运行 tools/smoke-package.ps1 和 tools/api/smoke.py 并校验 ZIP 内容。
+- 第二阶段恢复时补读 OPTIMIZATION.md、PROFILING.md、NUMERICAL_VALIDATION.md。正式长句用 benchmarks/stress.ps1 的 long 场景，诊断事件、时间戳及追踪均需关闭。

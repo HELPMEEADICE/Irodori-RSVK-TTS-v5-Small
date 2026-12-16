@@ -1,5 +1,7 @@
 # Irodori RSVK TTS v5 Small
 
+第二阶段复测见 [Profiling](PROFILING.md)、[优化记录](OPTIMIZATION.md) 和 [同噪声验证](NUMERICAL_VALIDATION.md)。NVIDIA 32 线程子组 Vulkan 已启用保序投影和分块解码改进。实验性注意力与归约开关只供开发验证。
+
 Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 Vulkan 构建的同一条推理路径。运行时无需 Python、PyTorch、网络或权重转换程序。Windows x64 为本次验证平台。当前性能与误差见 [PERFORMANCE.md](PERFORMANCE.md)，实现范围见 [PROGRESS.md](PROGRESS.md)。
 
 **精度提示**　同一个 seed 在不同设备上可能给出不同的音色细节和预测时长。短句回归通过，额外的三句测试有波形误差超限，详见 [passage.csv](benchmarks/passage.csv)。重视数值一致性时优先尝试 `--dtype fp32`，显存和耗时会增加。

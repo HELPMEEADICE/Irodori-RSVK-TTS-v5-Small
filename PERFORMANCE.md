@@ -1,5 +1,7 @@
 # 性能与精度实测
 
+第二阶段实测独立记录在 [PROFILING.md](PROFILING.md) 和 [OPTIMIZATION.md](OPTIMIZATION.md)。2026-12-17 重测 60 秒 Python、CUDA、Vulkan 中位分别为 1684.817、3362.029、8574.555 ms，首轮 Vulkan 优化为 5169.474 ms。以下保留先前阶段数据。
+
 测试日期为本机 2026-12-17，Windows x64，RTX 5080 Laptop 16 GB，WDDM 621.47，CUDA Toolkit 13.3，GNU Rust Stable 1.100 Release。Python 使用参考项目随附 PyTorch 2.10.0+cu128 和原始优化配置，已确认启用融合解码、图池、分块和长投影。三套程序串行测试。同一模型，BF16 主模型，FP32 DACVAE，40 步，48 kHz，固定时长不剪尾。PyTorch 性能路径沿用其 cuDNN 默认数学模式，逐层精度基准另关 TF32。Rust 默认未开 Flash。PyTorch 和自定义内核的中间舍入与累加次序有差异。
 
 ## 新版长句复测

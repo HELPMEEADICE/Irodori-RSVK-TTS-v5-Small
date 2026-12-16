@@ -1,5 +1,7 @@
 # 推理路径和边界
 
+第二阶段增加按设备选择的保序投影和解码路径。Backend::prefer_compact_tail 默认关闭，NVIDIA 子组 32 的 Vulkan 选择紧凑尾段。外层提供上下文，内层只解码与有效输出相交的子块。IRO_COMPACT_TAIL=0 可回退。可选的 CFG 批量投影仍为每个分支单独选择条件和位置，时间表缓存键包含实际分支行数。图诊断和同步计时见 [PROFILING.md](PROFILING.md)。
+
 实现固定面向 models-lock.json 指向的小模型。Rust 主包拥有前处理、模型编排、调度、音频封装、CLI 和服务。iro-weights、iro-gpu、iro-cuda、iro-vulkan 是独立 crate。入口为 src/engine.rs 中的 Engine::open 和 Engine::synth。没有启动 Python 或导出其他模型格式的过程。
 
 ## 文件与显存
