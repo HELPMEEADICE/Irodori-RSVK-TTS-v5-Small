@@ -158,6 +158,15 @@ pub fn prepare_reference(
     ensure_max: bool,
     seconds: f64,
 ) -> Result<Vec<f32>> {
+    prepare_reference_filtered(path, normalize_db, ensure_max, seconds, false)
+}
+pub(crate) fn prepare_reference_filtered(
+    path: &Path,
+    normalize_db: Option<f32>,
+    ensure_max: bool,
+    seconds: f64,
+    fused_fir: bool,
+) -> Result<Vec<f32>> {
     let (mut mono, rate) = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
@@ -174,7 +183,7 @@ pub fn prepare_reference(
     };
     if let Some(db) = normalize_db {
         ensure!(db.is_finite(), "invalid target loudness");
-        let gain = ((db - integrated_lufs(&x)) * (std::f32::consts::LN_10 / 20.)).exp();
+        let gain = ((db - integrated_lufs(&x, fused_fir)) * (std::f32::consts::LN_10 / 20.)).exp();
         for v in &mut x {
             *v *= gain;
         }
@@ -310,7 +319,7 @@ fn resample(x: &[f32], src: usize) -> Vec<f32> {
 /// 48 kHz K-weighting coefficients from the reference pyloudnorm Meter.
 /// Use torchaudio's single-precision direct-form I IIR, not the FIR
 /// approximation used when audiotools receives GPU tensors.
-fn integrated_lufs(x: &[f32]) -> f32 {
+fn integrated_lufs(x: &[f32], fused_fir: bool) -> f32 {
     const HOP: usize = RATE / 10;
     const BLOCK: usize = 4 * HOP;
     let mut y = x.to_vec();
@@ -322,7 +331,13 @@ fn integrated_lufs(x: &[f32]) -> f32 {
         let (mut x1, mut x2, mut y1, mut y2) = (0., 0., 0., 0.);
         for v in &mut y {
             let input = *v;
-            let fir = x2 * b[2] + x1 * b[1] + input * b[0];
+            // Match the ordered f32 FIR accumulation of the reference
+            // loudness filter. Feedback below uses separate operations.
+            let fir = if fused_fir {
+                input.mul_add(b[0], f32::mul_add(x1, b[1], x2 * b[2]))
+            } else {
+                x2 * b[2] + x1 * b[1] + input * b[0]
+            };
             *v = fir - y2 * a[1] - y1 * a[0];
             (x2, x1, y2, y1) = (x1, input, y1, *v);
         }
@@ -441,10 +456,12 @@ mod tests {
             (48000, -28.6464),
             (57123, -28.65773),
         ] {
-            let actual = integrated_lufs(&x[..n]);
-            assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
+            for fused in [false, true] {
+                let actual = integrated_lufs(&x[..n], fused);
+                assert!((actual - expected).abs() < 0.001, "{actual} vs {expected}");
+            }
         }
-        assert_eq!(integrated_lufs(&[0.; 800]), -70.);
+        assert_eq!(integrated_lufs(&[0.; 800], false), -70.);
     }
     #[test]
     #[ignore = "set IRODORI_GOLDEN to a tools/golden/capture.py output directory"]

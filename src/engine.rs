@@ -114,6 +114,14 @@ fn trim(z: &[f32], r: &Request) -> usize {
     n
 }
 impl Engine {
+    // Validate the whole reference path before changing arithmetic on another
+    // device. On Vulkan the FMA input still fails the continuation regression.
+    fn fused_fir(&self) -> bool {
+        std::env::var("IRO_LUFS_FMA").map_or_else(
+            |_| self.backend == "cuda" && self.d.reference_schedule(),
+            |s| s == "1",
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         main_dir: &Path,
@@ -194,7 +202,11 @@ impl Engine {
             .unwrap_or(120.)
             .min(120.);
         let cap = (limit * 25.).ceil() as usize;
-        let mut key = format!("{:?}:{}:{}", r.ref_normalize_db, r.ref_ensure_max, limit);
+        let fused = self.fused_fir();
+        let mut key = format!(
+            "{:?}:{}:{}:{fused}",
+            r.ref_normalize_db, r.ref_ensure_max, limit
+        );
         for p in paths {
             let m = fs::metadata(p)?;
             key += &format!("{:?}:{}:{:?}", p.canonicalize()?, m.len(), m.modified()?);
@@ -208,7 +220,13 @@ impl Engine {
         let mut frames = 0;
         for path in paths {
             let wav = self.d.measured("reference_preprocess", || {
-                audio::prepare_reference(path, r.ref_normalize_db, r.ref_ensure_max, limit)
+                audio::prepare_reference_filtered(
+                    path,
+                    r.ref_normalize_db,
+                    r.ref_ensure_max,
+                    limit,
+                    fused,
+                )
             })?;
             let mut z = self
                 .d
@@ -315,7 +333,13 @@ impl Engine {
         }
         let mut history = None;
         if let Some(path) = &r.continuation_wav {
-            let z = d.encode_audio(&audio::load_reference(path, Some(-16.))?)?;
+            let z = d.encode_audio(&audio::prepare_reference_filtered(
+                path,
+                Some(-16.),
+                true,
+                120.,
+                self.fused_fir(),
+            )?)?;
             c.offset = z.rows.min(1500 - frames);
             c.prefix =
                 Some(d.latent_encoder(&d.range(&z, z.rows - c.offset, c.offset)?, "prefix")?);
