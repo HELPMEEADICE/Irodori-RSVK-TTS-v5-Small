@@ -183,7 +183,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         recording: None,
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
-        fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() == Ok("1"),
+        fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() != Ok("0"),
     }))
 }
 
@@ -623,7 +623,7 @@ impl Backend for Cuda {
         self.free.push(id);
         Ok(())
     }
-    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+    fn upload_at(&mut self, id: Id, offset: usize, data: &[u8]) -> Result<()> {
         self.packed = None;
         // A host transfer in the middle of an eager pass (e.g. lazy weight
         // loading) cannot be represented by the Op list.
@@ -633,8 +633,12 @@ impl Backend for Cuda {
             .get_mut(id)
             .and_then(Option::as_mut)
             .context("unknown CUDA buffer")?;
-        ensure!(m.len() >= data.len(), "upload exceeds CUDA buffer");
-        self.stream.memcpy_htod(data, m)?;
+        ensure!(
+            offset <= m.len() && data.len() <= m.len() - offset,
+            "upload exceeds CUDA buffer"
+        );
+        self.stream
+            .memcpy_htod(data, &mut m.slice_mut(offset..offset + data.len()))?;
         self.sync()
     }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {

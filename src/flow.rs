@@ -374,7 +374,7 @@ impl Device {
             (self.time_table(&ts[..s.num_steps])?, None)
         };
         let current = packed.as_ref().map(|_| self.empty(72, 1280)).transpose()?;
-        let fused = std::env::var_os("IRO_NO_MODULATE").is_none();
+        let fused = self.prefer_modulate() && std::env::var_os("IRO_NO_MODULATE").is_none();
         let mut z = self.round(self.range(noise, 0, noise.rows)?)?;
         self.dump("noise", &z)?;
         if let Some(factor) = s.truncation_factor {

@@ -178,6 +178,47 @@ impl Device {
     pub fn stats(&self) -> Stats {
         self.pool.borrow().stats.clone()
     }
+    pub fn prefer_modulate(&self) -> bool {
+        self.pool.borrow().backend.prefer_modulate()
+    }
+    /// Use mmap offsets directly as DMA sources. Only the output of the
+    /// embedding lookup is resident. All rounding remains on the device.
+    pub fn embedding(&self, key: &str, ids: &[u32]) -> Result<T> {
+        let src = self.main.get(key)?;
+        ensure!(
+            src.dtype == DType::F32
+                && src.shape.len() == 2
+                && src.shape[1] == 768
+                && !ids.is_empty()
+                && ids.iter().all(|&id| (id as usize) < src.shape[0]),
+            "invalid token or embedding"
+        );
+        if std::env::var_os("IRO_FULL_VOCAB").is_some() {
+            return self.op(
+                ids.len(),
+                768,
+                Op::Gather {
+                    rows: ids.len(),
+                    d: 768,
+                },
+                &self.w(key)?,
+                Some(&self.put(ids, 1)?),
+                None,
+            );
+        }
+        let out = self.empty(ids.len(), 768)?;
+        const STRIDE: usize = 768 * 4;
+        {
+            let mut pool = self.pool.borrow_mut();
+            for (i, &id) in ids.iter().enumerate() {
+                let off = id as usize * STRIDE;
+                pool.backend
+                    .upload_at(out.id(), i * STRIDE, &src.data[off..off + STRIDE])?;
+                pool.stats.h2d += STRIDE;
+            }
+        }
+        self.round(out)
+    }
     pub fn begin_decode(&self, requested: usize) -> (usize, usize) {
         let mut p = self.pool.borrow_mut();
         let start = p.stats.active;

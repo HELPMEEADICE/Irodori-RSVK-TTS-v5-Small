@@ -24,12 +24,12 @@ Remove-Item Env:IRO_VULKAN_NO_MMA
 
 第二次回归适用于有两张 GPU 的机器。可用 `irodori devices` 查询编号。微基准固定使用设备 0，先预热一次，再记录七次独立提交并等待 fence 的中位耗时。它包含 CPU 录制和提交，不含管线初始化、上传和结果回读。输出校验和仅用于快速检查，误差断言在 `tests/compute.rs`。
 
-在设备 0 支持 BF16 协作矩阵的机器上，可单独验证短句投影。默认每个工作组负责 32×64 个输出，短句实验对 2 至 128 行的输入改用 16×16 分块，以便同时调度更多工作组。该选项不改变内积累加次序，也不分配额外全局工作区。短句微基准按每批 32 次算子调用计算单次平均时间，报告七批的中位数。
+在设备 0 支持 BF16 协作矩阵的机器上，可单独验证短句投影。一般每个工作组负责 32×64 个输出，对 2 至 128 行的输入默认改用 16×16 分块，以便同时调度更多工作组。IRO_VULKAN_SMALL_MMA=0 关闭短句优化。IRO_VULKAN_MODULATE=1 可试验直接读调制表，默认关闭。短句矩阵分块不改变内积累加次序，也不分配额外全局工作区。短句微基准按每批 32 次算子调用计算单次平均时间，报告七批的中位数。
 
 ```powershell
 cargo test -p iro-vulkan --lib compare_mma_tiles -- --ignored --nocapture
 cargo run --release -p iro-vulkan --example profile -- --short
-$env:IRO_VULKAN_SMALL_MMA = "1"
+$env:IRO_VULKAN_SMALL_MMA = "0"
 cargo run --release -p iro-vulkan --example profile -- --short
 Remove-Item Env:IRO_VULKAN_SMALL_MMA
 ```

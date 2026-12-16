@@ -67,12 +67,6 @@ impl Device {
         };
         let tower = if name == "text" { "text" } else { "caption" };
         let key = format!("pretrained_{tower}_backbone.backbone");
-        let w = self.w(&format!("{key}.embeddings.tok_embeddings.weight"))?;
-        ensure!(
-            w.d == 768 && ids.iter().all(|&i| i < w.rows as u32),
-            "embedding range"
-        );
-        let tokens = self.put(ids, 1)?;
         if self.trace.is_some() {
             let key = if kind == "text" {
                 "ids".to_owned()
@@ -84,17 +78,7 @@ impl Device {
                 &self.put(&ids.iter().map(|&x| x as f32).collect::<Vec<_>>(), 1)?,
             )?;
         }
-        let mut x = self.op(
-            ids.len(),
-            768,
-            Op::Gather {
-                rows: ids.len(),
-                d: 768,
-            },
-            &w,
-            Some(&tokens),
-            None,
-        )?;
+        let mut x = self.embedding(&format!("{key}.embeddings.tok_embeddings.weight"), ids)?;
         x = self.norm(&x, &format!("{key}.embeddings.norm"), true)?;
         self.dump(&format!("{kind}_embeddings"), &x)?;
         for i in 0..25 {

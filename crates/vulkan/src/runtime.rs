@@ -73,7 +73,7 @@ impl Drop for Vulkan {
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     Ok(open_device(
         index,
-        std::env::var_os("IRO_VULKAN_SMALL_MMA").is_some(),
+        std::env::var("IRO_VULKAN_SMALL_MMA").as_deref() != Ok("0"),
     )?)
 }
 fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
@@ -434,10 +434,16 @@ impl Backend for Vulkan {
         self.graph = None;
         self.arena.free(id)
     }
-    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+    fn prefer_modulate(&self) -> bool {
+        std::env::var("IRO_VULKAN_MODULATE").as_deref() == Ok("1")
+    }
+    fn upload_at(&mut self, id: Id, offset: usize, data: &[u8]) -> Result<()> {
         self.capture = None;
         let dst = self.arena.view(id)?;
-        ensure!(data.len() as u64 <= dst.range, "upload exceeds tensor");
+        ensure!(
+            offset as u64 <= dst.range && data.len() as u64 <= dst.range - offset as u64,
+            "upload exceeds tensor"
+        );
         for (i, chunk) in data.chunks(STAGE as usize).enumerate() {
             let size = chunk.len() as u64;
             if self.cursor + size > STAGE {
@@ -452,7 +458,7 @@ impl Backend for Vulkan {
                 );
                 let region = vk::BufferCopy::default()
                     .src_offset(self.cursor)
-                    .dst_offset(dst.offset + i as u64 * STAGE)
+                    .dst_offset(dst.offset + offset as u64 + i as u64 * STAGE)
                     .size(size);
                 self.dev.cmd_copy_buffer(
                     self.cmd,

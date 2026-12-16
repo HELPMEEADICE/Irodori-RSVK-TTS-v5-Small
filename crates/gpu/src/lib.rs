@@ -138,7 +138,13 @@ pub trait Backend {
     }
     fn alloc(&mut self, bytes: usize) -> Result<Id>;
     fn free(&mut self, id: Id) -> Result<()>;
-    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()>;
+    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        self.upload_at(id, 0, data)
+    }
+    fn upload_at(&mut self, id: Id, offset: usize, data: &[u8]) -> Result<()>;
+    fn prefer_modulate(&self) -> bool {
+        true
+    }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()>;
     fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()>;
     fn sync(&mut self) -> Result<()>;
