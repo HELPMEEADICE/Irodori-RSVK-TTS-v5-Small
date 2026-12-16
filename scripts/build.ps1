@@ -34,7 +34,7 @@ try {
                         'release-sensors','release-numerics','release-regression','experiments','cubin',
                         'encoder','shortlt','alternating','tf32-aba','tf32-sensors','tf32-numerics',
                         'tf32-matrix','tf32-seams','decoder','decoder-layers','tf32-http','tf32-checks',
-                        'tf32-all','tf32-auto','tf32-switch') {
+                        'tf32-all','tf32-auto','tf32-switch','tf32-passage') {
         $item="benchmarks/phase2-$report.csv"
         if(Test-Path -LiteralPath $item){$files+=$item}
     }

@@ -1,0 +1,4 @@
+variant,backend,case,codec_math,frames,predicted,pairs,first_step_diff,first_velocity_diff,text_l2,latent_l2,audio_snr,replay_snr,replay_max,replay_cosine,replay_lsd,replay_sha256,trace_replay_exact,trace_replay_max,errors
+default,cuda,short,tf32,50,,192,1,0,0.0,0.011092375938790465,33.355209321107154,33.35517523437468,0.035247802734375,0.9997690987531148,0.23845366349193434,aed1fc7261b5567fc9d524f00a4e782e33514b9c976ef81687ab863d5afbbc8b,True,0.0,
+default,cuda,passage,tf32,177,,192,,,0.0,0.0,67.91006591331511,68.1027639184898,0.001220703125,0.999999922804952,0.026156756487019428,09671bfbca078ad7fac303f4f771709833129ee9b1253f79137833769fdeda7d,False,0.0006103515625,
+default,cuda,duration,tf32,177,177.43342200099534,4,,,0.0,,,,,,,,,,
