@@ -246,7 +246,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
         fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() != Ok("0"),
-        fuse_adaln: std::env::var("IRO_CUDA_ADALN").as_deref() == Ok("1"),
+        fuse_adaln: std::env::var("IRO_CUDA_ADALN").map_or(
+            reference && (flash.is_err() || flash.as_deref() == Ok("k8")),
+            |v| v == "1",
+        ),
     }))
 }
 
