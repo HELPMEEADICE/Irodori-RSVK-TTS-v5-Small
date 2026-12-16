@@ -17,7 +17,8 @@ def main():
     import numpy as np
     from safetensors import safe_open
 
-    if json.loads((args.trace / "manifest.json").read_text("utf8"))["precision"] != "bf16":
+    manifest = json.loads((args.trace / "manifest.json").read_text("utf8"))
+    if manifest["precision"] != "bf16":
         p.error("expected BF16")
     args.out.mkdir(parents=True)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -83,16 +84,24 @@ def main():
                     x.float().cpu().numpy().tofile(args.out / f"cond_{2*i}.f32")
             return x
 
+        cfg = manifest.get("cfg_rows")
+        if cfg and (len(cfg) != 40 or not set(cfg) <= {1, 2}):
+            p.error("expected 40 steps with one or two rows")
+        time_outputs = {}
         for count in (1, 2, 40, 80):
             if count >= 40:
                 x = embed(times.repeat(count // 40, 1), count == 40)[:40]
             else:
                 x = torch.stack([embed(t.repeat(count, 1))[0] for t in times])
             report("time", f"m{count}", "time_table", x)
+            time_outputs[count] = x
+        if cfg:
+            report("time", "cfg", "time_table", torch.stack([time_outputs[n][i] for i, n in enumerate(cfg)]))
 
         # Feed the *same* reference table to every AdaLN variant to isolate
         # variation in the low-rank projections from the preceding time MLP.
         table = load(args.trace, "time_table").reshape(40, 3840)
+        mod_outputs = {}
         for count in (1, 2, 40):
             parts = []
             for i in range(12):
@@ -111,7 +120,11 @@ def main():
                             parts.append(mod(piece))
                         else:
                             parts.append(torch.stack([mod(t.repeat(count, 1))[0] for t in piece]))
-            report("mod", f"m{count}", "modulations", torch.stack(parts))
+            mod_outputs[count] = torch.stack(parts)
+            report("mod", f"m{count}", "modulations", mod_outputs[count])
+        if cfg:
+            report("mod", "cfg", "modulations", torch.stack(
+                [mod_outputs[n][:, i] for i, n in enumerate(cfg)], dim=1))
 
     with (args.out / "results.csv").open("x", encoding="utf8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
