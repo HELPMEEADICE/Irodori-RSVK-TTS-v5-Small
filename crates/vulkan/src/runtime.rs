@@ -51,6 +51,7 @@ struct Vulkan {
     text_split: bool,
     dit_rope: bool,
     dit_split: bool,
+    gemv_pair: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -159,6 +160,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
             dit_rope: std::env::var("IRO_VULKAN_ROPE").as_deref() == Ok("1"),
             dit_split: std::env::var("IRO_VULKAN_DIT_SPLIT").as_deref() == Ok("1"),
+            gemv_pair: std::env::var("IRO_VULKAN_GEMV_PAIR").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -752,6 +754,14 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
+            if self.gemv_pair
+                && self.round_linear
+                && !self.fp16
+                && m == 1
+                && matches!((n, k), (3840, 1280) | (1280, 192))
+            {
+                grid.constants[7] = 1;
+            }
             // The RF output projection may materialize BF16 before bias.
             // Other biased projections still add the bias to FP32 accumulators.
             let rf_output = c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280;
