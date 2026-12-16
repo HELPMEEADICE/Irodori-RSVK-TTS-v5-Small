@@ -1,0 +1,80 @@
+# Irodori RSVK TTS v5 Small
+
+Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 Vulkan 构建的同一条推理路径。运行时无需 Python、PyTorch、网络或权重转换程序。Windows x64 为本次验证平台。当前性能与误差见 [PERFORMANCE.md](PERFORMANCE.md)，实现范围见 [PROGRESS.md](PROGRESS.md)。
+
+## 从便携目录开始
+
+解压后在含有 irodori.exe 的目录运行。双后端包的 CUDA 路径需要能加载 CUDA 13.3 PTX 的驱动和随包的 cuBLAS、cuBLASLt。Vulkan 单后端包只需支持相关 Compute 特性的显卡驱动。请先运行 devices 确认编号。默认选择 CUDA，初始化失败时尝试 Vulkan。指定后端后不会切换到另一后端。
+
+~~~powershell
+.\irodori.exe devices
+.\irodori.exe synthesize --backend cuda --text "こんにちは。今日はいい天気ですね。" --seed 42 --output test.wav
+.\irodori.exe synthesize --backend vulkan --device 0 --text "また明日。" --seconds 2 --no-trim --output vk.wav
+.\irodori.exe synthesize --backend cuda --reference-audio test.wav --text "元気ですか。" --output clone.wav
+.\irodori.exe serve --backend auto
+~~~
+
+双击 start-auto.cmd、start-cuda.cmd 或 start-vulkan.cmd 启动本地服务。单后端包只带对应启动器。按 Ctrl+C 退出。启动器会切到程序目录。命令行的相对路径以当前工作目录为准。参考声音请使用有权使用的录音。
+
+### 原始模型目录
+
+压缩包不含模型。将下列文件原样放到程序旁，或用 `--models D:\models`、环境变量 `IRODORI_MODELS` 指定同样的根目录。程序只映射原始文件，运行时请勿替换它们。版本及 SHA-256 见 [models-lock.json](models-lock.json)。
+
+~~~text
+models/
+  Irodori-TTS-v5-Small/
+    model.safetensors
+    tokenizer/tokenizer.json
+    tokenizer/tokenizer_config.json
+  Semantic-DACVAE-Japanese-32dim/
+    weights.pth
+~~~
+
+也支持 config.yaml 中分别配置 model.path 和 model.codec_path 两个目录。命令行模型根目录优先级最高，其次是环境变量。服务默认监听 127.0.0.1:9880，无身份验证，请保持仅本机访问。
+
+## 推理选项
+
+- 默认 BF16 主模型、FP32 编解码、40 步 RF、独立 CFG、线性调度。可选 `--dtype fp32` 或 `--dtype fp16`。CUDA SM75 混合精度使用 FP16。统计输出的 dtype 表示实际精度。所有模型算子都在 GPU 上执行。
+- 不指定秒数时走时长预测。默认检测末尾平坦 latent。固定长度回归请同时使用 `--seconds 60 --no-trim`。每帧 1,920 点，每秒 25 帧，单段上限 60 秒。续写须同时提供 `--continuation-wav` 和 `--original-text`，保留至少 1 秒的历史位置预算。
+- 支持多次传入 `--reference-audio`、声音描述 `--voice-caption`、风格 `--style-caption`。优先使用单声道 WAV 或 FLAC。MP3、Ogg Vorbis、M4A/AAC 取决于容器及编码，AAC 可能保留编码延迟与尾部填充。
+- `--steps` 指定步数。`--params` 接收其他采样字段的 JSON，例如 `'{"cfg_scale_text":3.0,"duration_scale":1.1}'`。`--noise` 只接收与目标帧数匹配的小端 FP32 原始矩阵 [T,32]。同一整数种子不保证跨驱动逐位相同。
+- `--budget-mib 6144` 限制应用池的请求字节，不限制驱动、上下文及后端内部工作区。`--tile 4096` 是末两级前的分块宽度。`--tile 0` 禁用两级分块，仅用于短音频数值检查。长音频整段计算可能超出存储缓冲范围或显存。
+- `--trace DIR` 保存大量 FP32 中间结果，禁用采样图重放。不得用追踪耗时评价性能。建议仅在独立目录中检查短句。
+- 默认不开启 CUDA 实验性 Flash。环境变量 `IRO_CUDA_FLASH=1` 和 `IRO_CUDA_FLASH=pv16` 分别选择两种不同的注意力精度路径。`IRO_NO_GRAPH=1` 或 `IRO_NO_TABLE=1` 可单独关闭采样图或调制表。详细限制见 [CUDA](crates/cuda/README.md) 与 [Vulkan](crates/vulkan/README.md)。
+
+## HTTP 和实时输入
+
+~~~powershell
+$body = @{text="おはようございます。"; seed=42; num_steps=40} | ConvertTo-Json
+Invoke-WebRequest http://127.0.0.1:9880/v1/irodori/synthesize -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($body)) -OutFile api.wav
+Invoke-RestMethod http://127.0.0.1:9880/healthz
+~~~
+
+| 路径 | 用途 |
+| --- | --- |
+| GET /healthz、/stats、/devices | 队列、最近一次推理、显存统计、可用设备 |
+| POST /v1/irodori/synthesize、/ | text、seed、seconds、num_steps、reference_audio、voice_caption、style_caption 等，返回 48 kHz 单声道 WAV 或 PCM |
+| POST /v1/audio/speech | input 模式直接输出，兼容 text 模式的音频 ID 或 24 kHz NDJSON |
+| GET /v1/voices、POST /change_refer | 读 voices 子目录的 voice.json 及设置默认参考 |
+| WS /api-ws/v1/realtime | session.update、input_text_buffer.append、session.finish、response.cancel |
+| POST /control | 本机可发 `{"command":"exit"}` |
+
+流式模式按文本短语依次完成 40 步推理，再发送该段。原生接口使用 `stream:true`，可设 `response_format:"pcm"`。多段 WAV 只发送一次头，读取到 EOF。WebSocket 客户端需响应 ping。取消在单段推理完成后检查。当前不提供原项目所有音频封装、LoRA、离线声纹文件或多候选输出。HTTP 变速采用原生 WSOLA，与 FFmpeg atempo 的采样点有差异。服务启动时映射权重，首次使用各模块时按需上传，model.warmup 可启用预热。
+
+## 从源码构建
+
+使用 64 位 Rust Stable 和 Cargo。Windows 本机采用 MSYS2 UCRT64 GNU 工具链。Vulkan 构建需 glslangValidator，CUDA 开发构建运行时需 CUDA 13.3 NVRTC 和 cuBLAS。发行脚本在编译时嵌入 PTX 或 SPIR-V。
+
+~~~powershell
+cargo build --locked --release
+cargo build --locked --release --no-default-features --features vulkan
+cargo build --locked --release --no-default-features --features cuda
+.\scripts\build.ps1 -Backend both -Zip
+.\scripts\test.ps1 -CheckModels
+.\scripts\test.ps1 -GPU
+.\target\release\irodori.exe benchmark --backend cuda --seconds 1,5,10,20,30,45,60 --runs 3
+.\benchmarks\stress.ps1 -Backend vulkan -Case long
+~~~
+
+使用 `-ModelSource .\models` 可把原始模型复制到新建的便携目录，不写入 ZIP。只在本机保留测试音频和 Golden。开发期 Python 对照见 [数值测试](tools/golden/README.md)。源码的架构与缓冲复用说明见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+

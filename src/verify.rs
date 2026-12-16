@@ -78,7 +78,7 @@ fn decode_seams() -> Result<()> {
             let delta = (x - y).abs();
             peak = peak.max(delta);
             let j = i % (105 * 1920);
-            if !(32..105*1920-32).contains(&j) || !(32..65536-32).contains(&(j%65536)) {
+            if !(32..105 * 1920 - 32).contains(&j) || !(32..65536 - 32).contains(&(j % 65536)) {
                 seam = seam.max(delta)
             }
             mse += (delta as f64).powi(2);

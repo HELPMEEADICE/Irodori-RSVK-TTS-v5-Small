@@ -94,11 +94,20 @@ fn main() -> Result<()> {
         json!({})
     };
     let model = &cfg["model"];
-    let root = o.models.unwrap_or_else(|| {
-        std::env::var_os("IRODORI_MODELS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(model["directory"].as_str().unwrap_or("models")))
-    });
+    let root = o
+        .models
+        .or_else(|| std::env::var_os("IRODORI_MODELS").map(PathBuf::from));
+    let folder = |field: &str, default: &str| {
+        if let Some(root) = &root {
+            return root.join(default);
+        }
+        if let Some(dir) = model[field].as_str() {
+            return PathBuf::from(dir);
+        }
+        PathBuf::from(model["directory"].as_str().unwrap_or("models")).join(default)
+    };
+    let main_dir = folder("path", "Irodori-TTS-v5-Small");
+    let codec_dir = folder("codec_path", "Semantic-DACVAE-Japanese-32dim");
     let backend = o
         .backend
         .as_deref()
@@ -113,8 +122,15 @@ fn main() -> Result<()> {
         o.tile <= 65536 && (256..=131072).contains(&o.budget_mib),
         "invalid tile or budget"
     );
+    let dtype = match dtype {
+        "float32" => "fp32",
+        "bfloat16" => "bf16",
+        "float16" => "fp16",
+        d => d,
+    };
     let mut e = Engine::open(
-        &root,
+        &main_dir,
+        &codec_dir,
         backend,
         o.device,
         dtype,
@@ -211,7 +227,17 @@ fn main() -> Result<()> {
                     cfg["server"]["port"].as_u64().unwrap_or(9880)
                 )
             });
-            serve(e, &bind)?
+            if model["warmup"] == true {
+                e.synth(
+                    &Request {
+                        text: "こんにちは！".into(),
+                        seed: Some(42),
+                        ..Default::default()
+                    },
+                    None,
+                )?;
+            }
+            serve(e, &bind, &cfg)?
         }
     }
     Ok(())

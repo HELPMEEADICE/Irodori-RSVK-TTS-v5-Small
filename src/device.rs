@@ -118,16 +118,34 @@ pub struct Device {
     pub trace: Option<PathBuf>,
 }
 impl Device {
+    #[cfg(test)]
     pub fn open(
-        mut backend: Box<dyn Backend>,
+        backend: Box<dyn Backend>,
         path: &Path,
         bf: bool,
         mib: usize,
         trace: Option<PathBuf>,
     ) -> Result<Self> {
+        Self::from_dirs(
+            backend,
+            &path.join("Irodori-TTS-v5-Small"),
+            &path.join("Semantic-DACVAE-Japanese-32dim"),
+            bf,
+            mib,
+            trace,
+        )
+    }
+    pub fn from_dirs(
+        mut backend: Box<dyn Backend>,
+        main_dir: &Path,
+        codec_dir: &Path,
+        bf: bool,
+        mib: usize,
+        trace: Option<PathBuf>,
+    ) -> Result<Self> {
         backend.set_bf16(bf);
-        let main = Weights::open(path.join("Irodori-TTS-v5-Small/model.safetensors"))?;
-        let codec = Weights::open(path.join("Semantic-DACVAE-Japanese-32dim/weights.pth"))?;
+        let main = Weights::open(main_dir.join("model.safetensors"))?;
+        let codec = Weights::open(codec_dir.join("weights.pth"))?;
         ensure!(
             main.config["model_dim"] == 1280
                 && main.config["num_layers"] == 12

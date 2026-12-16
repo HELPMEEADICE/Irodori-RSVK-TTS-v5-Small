@@ -114,8 +114,10 @@ fn trim(z: &[f32], r: &Request) -> usize {
     n
 }
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
-        root: &Path,
+        main_dir: &Path,
+        codec_dir: &Path,
         name: &str,
         index: usize,
         dtype: &str,
@@ -135,12 +137,12 @@ impl Engine {
         } else {
             (name, backend(name, index)?)
         };
-        let tok = Tokenizer::open(root.join("Irodori-TTS-v5-Small/tokenizer/tokenizer.json"))?;
+        let tok = Tokenizer::open(main_dir.join("tokenizer/tokenizer.json"))?;
         ensure!(
             matches!(dtype, "fp16" | "bf16" | "fp32" | "auto"),
             "invalid dtype"
         );
-        let d = Device::open(gpu, root, dtype != "fp32", budget, trace)?;
+        let d = Device::from_dirs(gpu, main_dir, codec_dir, dtype != "fp32", budget, trace)?;
         if dtype == "fp16" {
             d.set_fp16()?
         }

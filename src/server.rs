@@ -49,6 +49,8 @@ struct Download {
 }
 
 struct State {
+    timeout: Duration,
+    defaults: Value,
     jobs: SyncSender<Job>,
     stop: AtomicBool,
     running: AtomicBool,
@@ -80,7 +82,7 @@ impl State {
             self.pending.fetch_sub(1, SeqCst);
             bail!("Inference queue full");
         }
-        match admission.recv_timeout(TIMEOUT) {
+        match admission.recv_timeout(self.timeout) {
             Ok(()) => rx.recv().context("Inference worker stopped")?,
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("Inference queue timeout"),
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Inference worker stopped"),
@@ -124,10 +126,21 @@ impl State {
     }
 }
 
-pub fn serve(mut e: Engine, bind: &str) -> Result<()> {
+pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
     let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
-    let (jobs, rx) = mpsc::sync_channel(MAX_QUEUE);
+    let limit = cfg["server"]["max_queue_size"]
+        .as_u64()
+        .unwrap_or(MAX_QUEUE as u64);
+    ensure!((1..=4096).contains(&limit), "invalid queue capacity");
+    let (jobs, rx) = mpsc::sync_channel(limit as usize);
+    let timeout = Duration::from_secs(
+        cfg["server"]["queue_timeout"]
+            .as_u64()
+            .unwrap_or(TIMEOUT.as_secs()),
+    );
     let state = Arc::new(State {
+        timeout,
+        defaults: cfg["inference"].clone(),
         jobs,
         stop: AtomicBool::new(false),
         running: AtomicBool::new(false),
@@ -136,7 +149,7 @@ pub fn serve(mut e: Engine, bind: &str) -> Result<()> {
         clients: AtomicUsize::new(0),
         info: Mutex::new(e.info()),
         devices: devices(),
-        voices: voices(),
+        voices: voices(cfg["voices"]["directory"].as_str().unwrap_or("voices")),
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
     });
@@ -331,9 +344,9 @@ fn refs(body: &Value, local: bool) -> Result<Option<Reference>> {
     Ok(None)
 }
 
-fn voices() -> BTreeMap<String, Value> {
+fn voices(dir: &str) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::from([("default".to_owned(), json!({}))]);
-    if let Ok(entries) = std::fs::read_dir("voices") {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for dir in entries.flatten().map(|e| e.path()) {
             let Ok(s) = std::fs::read_to_string(dir.join("voice.json")) else {
                 continue;
@@ -437,6 +450,16 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
     for key in ["seed", "num_steps", "steps"] {
         if map.get(key).is_some_and(Value::is_null) {
             map.remove(key);
+        }
+    }
+    if let Some(defaults) = state.defaults.as_object() {
+        for (k, v) in defaults {
+            if !v.is_null()
+                && !map.contains_key(k)
+                && !(k == "num_steps" && map.contains_key("steps"))
+            {
+                map.insert(k.clone(), v.clone());
+            }
         }
     }
     let mut request: Request = serde_json::from_value(body)?;
