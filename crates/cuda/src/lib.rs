@@ -21,6 +21,7 @@ use cudarc::{
 use iro_gpu::{Backend, Id, Op};
 use std::{collections::HashMap, sync::Arc};
 mod fuse;
+mod lt;
 mod profile;
 use profile::{Call, Profile};
 
@@ -183,8 +184,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
             std::env::var("IRO_CUDA_GEMM").as_deref(),
-            Ok("bf16out" | "bf16bias")
+            Ok("bf16out" | "bf16bias" | "bf16lt")
         ),
+        velocity: (std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16lt"))
+            .then(lt::Velocity::new)
+            .transpose()?,
         bf16_rf_bias: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16bias"),
         welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
         sm80: major >= 8,
@@ -214,6 +218,7 @@ struct Cuda {
     // A graph may reference every buffer, scratch and cuBLAS workspace. Drop
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
+    velocity: Option<lt::Velocity>,
     profile: Option<Box<Profile>>,
     recording: Option<Vec<Command>>,
     enable_graphs: bool,
@@ -810,18 +815,29 @@ impl Cuda {
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
                 // Only the final RF velocity projection has been validated
                 // with BF16 bias added *after* the GEMM epilogue rounds.
+                let rf_bias = bias != 0 && n == 32 && k == 1280;
                 let direct = self.bf16_output
                     && bf16
                     && self.mixed
                     && !self.fp16
-                    && (bias == 0 || (self.bf16_rf_bias && n == 32 && k == 1280));
+                    && (bias == 0 || (rf_bias && (self.bf16_rf_bias || self.velocity.is_some())));
+                let use_lt = direct && rf_bias && self.velocity.is_some();
+                let mut lt_bias = 0;
                 let mut dst = y;
                 let dt = if bf16 {
                     let tmp = if direct {
                         // Use the same scratch allocation as packed X, but
                         // disjoint storage so Q/K/V can still share that X.
                         let offset = (xlen * 2).next_multiple_of(256);
-                        let tmp = self.workspace(offset + len * 2)?;
+                        let used = offset + len * 2;
+                        let tmp = self.workspace(if use_lt {
+                            used.next_multiple_of(256) + 256 + lt::WORKSPACE
+                        } else {
+                            used
+                        })?;
+                        if use_lt {
+                            lt_bias = tmp + used.next_multiple_of(256) as u64;
+                        }
                         dst = tmp + offset as u64;
                         tmp
                     } else {
@@ -845,31 +861,56 @@ impl Cuda {
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
                 let kernel = if direct { "gemm_bf16out" } else { "gemm_ex" };
-                measure!(self, kernel, Call::Blas, unsafe {
-                    cublas::result::gemm_ex(
-                        *self.blas.handle(),
-                        T,
-                        N,
-                        n as i32,
-                        m as i32,
-                        k as i32,
-                        (&1f32 as *const f32).cast(),
-                        w as _,
-                        dt,
-                        k as i32,
-                        x as _,
-                        dt,
-                        k as i32,
-                        (&0f32 as *const f32).cast(),
-                        dst as _,
-                        if direct { CUDA_R_16BF } else { CUDA_R_32F },
-                        n as i32,
-                        CUBLAS_COMPUTE_32F,
-                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                    )?;
-                });
+                if use_lt {
+                    launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
+                    measure!(self, "lt_velocity", Call::Blas, unsafe {
+                        self.velocity.as_mut().unwrap().run(
+                            &self.stream,
+                            m,
+                            w,
+                            x,
+                            dst,
+                            lt_bias,
+                            lt_bias + 256,
+                        )?;
+                    });
+                } else {
+                    measure!(self, kernel, Call::Blas, unsafe {
+                        cublas::result::gemm_ex(
+                            *self.blas.handle(),
+                            T,
+                            N,
+                            n as i32,
+                            m as i32,
+                            k as i32,
+                            (&1f32 as *const f32).cast(),
+                            w as _,
+                            dt,
+                            k as i32,
+                            x as _,
+                            dt,
+                            k as i32,
+                            (&0f32 as *const f32).cast(),
+                            dst as _,
+                            if direct { CUDA_R_16BF } else { CUDA_R_32F },
+                            n as i32,
+                            CUBLAS_COMPUTE_32F,
+                            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                        )?;
+                    });
+                }
                 if direct {
-                    launch!(self, "expand_bf16", len, y, dst, bias, len as u32, n as u32);
+                    let post_bias = if use_lt { 0 } else { bias };
+                    launch!(
+                        self,
+                        "expand_bf16",
+                        len,
+                        y,
+                        dst,
+                        post_bias,
+                        len as u32,
+                        n as u32
+                    );
                 } else if self.mixed && bf16 {
                     launch!(
                         self,
