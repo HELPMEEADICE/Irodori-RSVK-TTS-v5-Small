@@ -159,6 +159,176 @@ struct Plan {
     algo: cublasLtMatmulAlgo_t,
 }
 
+/// A fixed TF32 reduction for tiled DACVAE. Changing the split count or
+/// the number of MMA accumulators at a tile boundary perturbs the inputs
+/// rounded by subsequent TF32 operations. Bind one implementation across
+/// all row counts, including the small halo-only tail.
+pub struct Decoder {
+    plans: std::collections::HashMap<[usize; 4], Plan>,
+    algo: cublasLtMatmulAlgo_t,
+    handle: Handle,
+}
+
+impl Decoder {
+    pub fn open() -> Result<Self> {
+        use cublasLtMatmulAlgoConfigAttributes_t::*;
+        use cudaDataType::CUDA_R_32F;
+        ensure!(
+            unsafe { is_culib_present() },
+            "TF32 decoder requires cuBLASLt"
+        );
+        let handle = Handle(lt::create_handle()?);
+        let mut algo = std::mem::MaybeUninit::uninit();
+        // CUDA 13.3 / SM120: common algorithm in the six measured
+        // shapes. Validate both arithmetic and layout before execution.
+        let algo = unsafe {
+            cublasLtMatmulAlgoInit(
+                handle.0,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+                CUDA_R_32F,
+                CUDA_R_32F,
+                CUDA_R_32F,
+                CUDA_R_32F,
+                CUDA_R_32F,
+                21,
+                algo.as_mut_ptr(),
+            )
+            .result()?;
+            let mut algo = algo.assume_init();
+            let mut flags = 0u64;
+            let mut size = 0;
+            cublasLtMatmulAlgoCapGetAttribute(
+                &algo,
+                cublasLtMatmulAlgoCapAttributes_t::CUBLASLT_ALGO_CAP_NUMERICAL_IMPL_FLAGS,
+                std::ptr::from_mut(&mut flags).cast(),
+                size_of_val(&flags),
+                &mut size,
+            )
+            .result()?;
+            // cublasLt.h: HMMA | ACCUMULATOR_32F | INPUT_TF32
+            ensure!(
+                size == size_of_val(&flags) && flags == 0x040202,
+                "incompatible decoder numerical implementation {flags:#x}"
+            );
+            for (attr, value) in [
+                (
+                    CUBLASLT_ALGO_CONFIG_TILE_ID,
+                    cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_64x64 as u32,
+                ),
+                (
+                    CUBLASLT_ALGO_CONFIG_STAGES_ID,
+                    cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_16x6 as u32,
+                ),
+                (CUBLASLT_ALGO_CONFIG_SPLITK_NUM, 1),
+            ] {
+                cublasLtMatmulAlgoConfigSetAttribute(
+                    &mut algo,
+                    attr,
+                    from_ref(&value).cast(),
+                    size_of_val(&value),
+                )
+                .result()?;
+            }
+            algo
+        };
+        Ok(Self {
+            handle,
+            algo,
+            plans: Default::default(),
+        })
+    }
+
+    fn prepare(&self, [rows, n, k, stride]: [usize; 4]) -> Result<Plan> {
+        use cudaDataType::CUDA_R_32F;
+        let make = |r: usize, c: usize, ld: usize| {
+            lt::create_matrix_layout(CUDA_R_32F, r as u64, c as u64, ld as i64).map(Layout)
+        };
+        let w = make(k, n, k)?;
+        let x = make(k, rows, k)?;
+        let y = make(n, rows, stride)?;
+        let desc = Desc(lt::create_matmul_desc(
+            cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+            CUDA_R_32F,
+        )?);
+        let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
+        unsafe {
+            lt::set_matmul_desc_attribute(
+                desc.0,
+                cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                from_ref(&op).cast(),
+                size_of_val(&op),
+            )?;
+            let mut check = std::mem::MaybeUninit::uninit();
+            cublasLtMatmulAlgoCheck(
+                self.handle.0,
+                desc.0,
+                w.0,
+                x.0,
+                y.0,
+                y.0,
+                &self.algo,
+                check.as_mut_ptr(),
+            )
+            .result()?;
+            let check = check.assume_init();
+            check.state.result()?;
+            ensure!(
+                check.workspaceSize == 0,
+                "unexpected TF32 decoder workspace"
+            );
+        }
+        Ok(Plan {
+            rows,
+            bias: 0,
+            desc,
+            w,
+            x,
+            y,
+            algo: self.algo,
+        })
+    }
+
+    /// The caller validates non-overlapping FP32 W[n,k], X[rows,k] and
+    /// Y[rows,n], with Y's row stride given in elements (n or 7*n).
+    pub unsafe fn run(
+        &mut self,
+        stream: &CudaStream,
+        shape: [usize; 4],
+        w: u64,
+        x: u64,
+        y: u64,
+    ) -> Result<()> {
+        if !self.plans.contains_key(&shape) {
+            let p = self.prepare(shape)?;
+            // Bound descriptor count across variable-length requests.
+            if self.plans.len() >= 256 {
+                self.plans.clear();
+            }
+            self.plans.insert(shape, p);
+        }
+        let p = &self.plans[&shape];
+        lt::matmul(
+            self.handle.0,
+            p.desc.0,
+            from_ref(&1f32).cast(),
+            from_ref(&0f32).cast(),
+            w as _,
+            p.w.0,
+            x as _,
+            p.x.0,
+            y as _,
+            p.y.0,
+            y as _,
+            p.y.0,
+            &p.algo,
+            std::ptr::null_mut(),
+            0,
+            stream.cu_stream() as _,
+        )?;
+        Ok(())
+    }
+}
+
 /// The FP32 DACVAE encoder runs before graph capture, usually only on a
 /// reference cache miss. Use temporary descriptors and no device workspace.
 pub struct Encoder {

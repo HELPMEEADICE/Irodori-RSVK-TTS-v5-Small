@@ -258,6 +258,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         sm80: major >= 8,
         sm120,
         decoder_tf32: DecoderTf32::Off,
+        tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -384,6 +385,7 @@ struct Cuda {
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
     encoder: Option<lt::Encoder>,
+    tf32_lt: Option<lt::Decoder>,
     profile: Option<Box<Profile>>,
     recording: Option<Recording>,
     enable_graphs: bool,
@@ -906,6 +908,18 @@ impl Cuda {
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
                 if self.decoder_tf32 != DecoderTf32::Off {
+                    if let Some(lt) = &mut self.tf32_lt {
+                        measure!(self, "conv7_tf32_lt", Call::Blas, unsafe {
+                            lt.run(
+                                &self.stream,
+                                [groups, channels, 7 * channels, 7 * channels],
+                                weights,
+                                packed + offset,
+                                temp + offset,
+                            )?;
+                        });
+                        continue;
+                    }
                     measure!(self, "conv7_tf32", Call::Blas, unsafe {
                         cublas::result::gemm_ex(
                             *self.blas.handle(),
@@ -1145,6 +1159,14 @@ impl Backend for Cuda {
         } else {
             DecoderTf32::Off
         };
+        if enabled {
+            let fixed = std::env::var("IRO_CUDA_TF32_FIXED").as_deref() == Ok("1");
+            if fixed != self.tf32_lt.is_some() {
+                let replacement = fixed.then(lt::Decoder::open).transpose()?;
+                self.graph_abort();
+                self.tf32_lt = replacement;
+            }
+        }
         if self.decoder_tf32 != mode {
             // Graph nodes capture the compute type. Never reuse a recording
             // made under a different mode or change handle-wide math state.
@@ -1263,29 +1285,45 @@ impl Backend for Cuda {
         } else {
             ("gemm_ex", CUBLAS_COMPUTE_32F)
         };
-        measure!(self, name, Call::Blas, unsafe {
-            cublas::result::gemm_ex(
-                *self.blas.handle(),
-                T,
-                N,
-                c,
-                rows as i32,
-                c,
-                (&1f32 as *const f32).cast(),
-                w as _,
-                CUDA_R_32F,
-                c,
-                h as _,
-                CUDA_R_32F,
-                c,
-                (&0f32 as *const f32).cast(),
-                dst as _,
-                CUDA_R_32F,
-                c,
-                compute,
-                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )?;
-        });
+        if let Some(lt) = self
+            .tf32_lt
+            .as_mut()
+            .filter(|_| self.decoder_tf32.pointwise())
+        {
+            measure!(self, "conv1_tf32_lt", Call::Blas, unsafe {
+                lt.run(
+                    &self.stream,
+                    [rows, channels, channels, channels],
+                    w,
+                    h,
+                    dst,
+                )?;
+            });
+        } else {
+            measure!(self, name, Call::Blas, unsafe {
+                cublas::result::gemm_ex(
+                    *self.blas.handle(),
+                    T,
+                    N,
+                    c,
+                    rows as i32,
+                    c,
+                    (&1f32 as *const f32).cast(),
+                    w as _,
+                    CUDA_R_32F,
+                    c,
+                    h as _,
+                    CUDA_R_32F,
+                    c,
+                    (&0f32 as *const f32).cast(),
+                    dst as _,
+                    CUDA_R_32F,
+                    c,
+                    compute,
+                    cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )?;
+            });
+        }
         launch!(
             self,
             "conv7_skip",
@@ -1925,6 +1963,14 @@ impl Cuda {
                             lt_bias + bias_bytes as u64,
                             capacity,
                         )?;
+                    });
+                } else if let Some(lt) = self
+                    .tf32_lt
+                    .as_mut()
+                    .filter(|_| compute == CUBLAS_COMPUTE_32F_FAST_TF32)
+                {
+                    measure!(self, "gemm_tf32_lt", Call::Blas, unsafe {
+                        lt.run(&self.stream, [m, n, k, n], w, x, dst)?;
                     });
                 } else {
                     measure!(self, kernel, Call::Blas, unsafe {
