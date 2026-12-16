@@ -52,6 +52,20 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## BF16 分块注意力实验
+
+`IRO_VULKAN_SDPA=efficient` 为 BF16 主模型启用 64×64 在线 softmax，要求 NVIDIA、32 线程子组 shuffle、16×16×16 BF16 协作矩阵和至少 41216 字节共享内存。QK 与 PV 采用 FP32 累积，按 log₂ 单位缩放分数，按两组 32 列归约分母，未归一化的概率舍入至 BF16。局部窗口和末块使用相同掩码逻辑。FP16、FP32 或不支持的设备沿用先前路径。
+
+该设备没有枚举 K=8 的 BF16 矩阵形状。`IRO_VULKAN_SDPA=efficient8` 将每个 16 项内积拆成前后各 8 项，另一半置零，试验与参考内核相同的累加边界。使用矩阵加载实际片段得到行和 K 位置，不假设寄存器分布。上述路径仅作实验。
+
+~~~powershell
+$env:BACKEND = "vulkan"
+$env:IRO_VULKAN_SDPA = "efficient8"
+cargo run --offline --release --example sdpa -- golden/phase2/rf-bf16
+cargo run --offline --release --example sdpa -- golden/phase2/long-rf
+Remove-Item Env:IRO_VULKAN_SDPA,Env:BACKEND
+~~~
+
 ## D=64 归一化实验
 
 设置 `IRO_VULKAN_NORM64=1` 在支持 32 线程子组与 shuffle 的 NVIDIA 设备试验每个子组处理一个 64 维向量的加权 RMSNorm。按原共享内存归约树从间隔 32 开始两两相加。保留图内舍入和两个输出，未满足能力要求时沿用原管线。使用 `cargo test --offline --release -p iro-vulkan --lib compare_norm64 -- --ignored --nocapture` 运行逐位对照与独立调度耗时测试。

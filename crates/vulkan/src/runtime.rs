@@ -44,6 +44,7 @@ struct Vulkan {
     norm64: bool,
     fma_mlp: bool,
     efficient: bool,
+    split_k: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -141,7 +142,11 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             norm64: std::env::var("IRO_VULKAN_NORM64").as_deref() == Ok("1"),
             fma_mlp: std::env::var("IRO_VULKAN_FMA_MLP").as_deref() == Ok("1"),
-            efficient: std::env::var("IRO_VULKAN_SDPA").as_deref() == Ok("efficient"),
+            efficient: matches!(
+                std::env::var("IRO_VULKAN_SDPA").as_deref(),
+                Ok("efficient" | "efficient8")
+            ),
+            split_k: std::env::var("IRO_VULKAN_SDPA").as_deref() == Ok("efficient8"),
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -268,7 +273,9 @@ impl Vulkan {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
-            match self.create_pipeline(bytes, i == SHADERS.len() && self.mma_tail) {
+            let specialize =
+                (i == SHADERS.len() && self.mma_tail) || (i == EFFICIENT && self.split_k);
+            match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
                     if matches!(i, SHUFFLE | NORM64 | FMA_MLP | EFFICIENT)
@@ -303,7 +310,7 @@ impl Vulkan {
         Ok(())
     }
 
-    unsafe fn create_pipeline(&self, bytes: &[u8], tail: bool) -> Result<vk::Pipeline> {
+    unsafe fn create_pipeline(&self, bytes: &[u8], specialize: bool) -> Result<vk::Pipeline> {
         let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
         let d = &self.dev;
         let module =
@@ -317,7 +324,7 @@ impl Vulkan {
         let spec = vk::SpecializationInfo::default()
             .map_entries(&entries)
             .data(&enabled);
-        if tail {
+        if specialize {
             stage = stage.specialization_info(&spec);
         }
         let info = vk::ComputePipelineCreateInfo::default()
