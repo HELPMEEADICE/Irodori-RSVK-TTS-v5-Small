@@ -18,12 +18,16 @@ def main():
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--no-tf32", action="store_true")
     p.add_argument("--seconds", type=float, default=60)
+    p.add_argument("--save-layer", type=Path,
+                   help="save first RF SDPA, active keys of the first eager conditional row")
     p.add_argument("--text-file", type=Path,
                    default=Path(__file__).resolve().parents[2] / "benchmarks/long.txt")
     args = p.parse_args()
     root = args.reference.resolve()
     if args.out.resolve().is_relative_to(root) or args.out.exists():
         p.error("choose a new output file outside the reference tree")
+    if args.save_layer and (args.save_layer.resolve().is_relative_to(root) or args.save_layer.exists()):
+        p.error("choose a new layer directory outside the reference tree")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(root))
@@ -44,6 +48,7 @@ def main():
     f = torch.nn.functional
     sdpa = f.scaled_dot_product_attention
     calls = []
+    first = {}
 
     def observe(query, key, value, attn_mask=None, *a, **kw):
         # No tensor reads, transfers or synchronizations inside capture.
@@ -52,7 +57,11 @@ def main():
                           mask=list(attn_mask.shape) if attn_mask is not None else None,
                           mask_dtype=str(attn_mask.dtype) if attn_mask is not None else None,
                           capturing=torch.cuda.is_current_stream_capturing()))
-        return sdpa(query, key, value, attn_mask, *a, **kw)
+        y = sdpa(query, key, value, attn_mask, *a, **kw)
+        if args.save_layer and not first and query.shape[1] == 20 and not calls[-1]["capturing"]:
+            for name, tensor in zip("qkvym", (query, key, value, y, attn_mask), strict=True):
+                first[name] = tensor[0].detach().cpu()
+        return y
 
     request = dict(text=args.text_file.read_text("utf8").strip(), seconds=args.seconds, seed=42,
                    trim_tail=False, num_steps=40)
@@ -76,6 +85,16 @@ def main():
                   graph_captures=stats["graph_captures"], seed=stats["seed"], operators=operators,
                   calls=[dict(json.loads(desc), count=n) for desc, n in groups.items()])
     args.out.write_text(json.dumps(result, indent=2, allow_nan=False), "utf8")
+    if args.save_layer:
+        if not first:
+            raise RuntimeError("no eager RF activation available for export")
+        args.save_layer.mkdir(parents=True)
+        keep = first["m"][0, 0] == 0
+        for name in "qkvy":
+            x = first[name].transpose(0, 1)
+            if name in "kv":
+                x = x[keep]
+            x.float().contiguous().numpy().tofile(args.save_layer / f"attn_{name}_0.f32")
     print(json.dumps(result))
 
 

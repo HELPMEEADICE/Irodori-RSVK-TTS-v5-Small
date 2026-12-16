@@ -82,3 +82,46 @@ $check = Join-Path 'golden/suite' $latest.Name
 | [benchmarks/replay.csv](../../benchmarks/replay.csv) | `replay.py` 的新旧构建复测记录。20 项 `exact` 均为 True，表示同后端新旧 WAV 的 SHA256 一致。检查时还应确认 `error` 为空。`total_ms` 是单次引擎合成时间，`wall_s` 包含进程启动和文件写入，`peak_bytes` 是应用池活跃峰值。 |
 
 本地完整套件目录中的 `results.csv` 若由 `results.py` 导出，对应仓库的 `accuracy.csv`。快速复测目录中自动生成的 `results.csv` 对应仓库的 `replay.csv`。两者均与性能基准表分开保存。
+
+## 第二阶段数值诊断
+
+以下示例沿用上文的开发解释器、参考工程和待测程序。只读原始权重和参考工程。先执行 `passage.py` 生成固定长度对照，保留其失败记录。各命令写入新目录，不覆盖旧实验。请在主维护者分配的 GPU 时段依次运行。
+
+~~~powershell
+$base = "golden/passage/bf16"
+$extra = "golden/phase2/rf-bf16"
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $base --out $extra --text-mlp
+& $py -B -X utf8 tools/golden/ablate.py --base $base --extra $extra --backend cuda --models "$ref/models" --exe $exe --out golden/phase2/ablate-cuda
+& $py -B -X utf8 tools/golden/audit_euler.py $base golden/phase2/ablate-cuda/baseline
+~~~
+
+`capture_rf.py` 只接受无参考、固定时长、默认 CFG 的 40 步文本样本。关闭 TF32，重新执行无图 Python 模型，与原始捕获的初始噪声、最终 latent、FP32 音频逐字节核对。三者任一不符时禁止拼接。输出含 40 行正余弦和时间嵌入、[72,40,1280] AdaLN 表、首步各块全部 CFG 行、条件 KV、文本与主分支注意力 Q/K/V/Y。RF K/V 只去掉完全掩蔽的键，布局为 [有效行,头数,64]。选择 `--text-mlp` 还会记录文本每层 MLP 的归一化、输入投影、门控乘积和输出投影。
+
+`ablate.py` 每次新建进程，使用 `--tile 0` 和无图追踪，不用于性能数据。报告比较的是各注入点**覆盖之前**的 Rust 值。脚本核对 SHA256、实际注入名称和执行参数，输出每组的 `report.json`、`spectral.json`、音频和汇总 CSV。任一等长波形未满足原短句波形报警值时退出 1。注入组只用于诊断，不能作为生产路径的验收。可通过 `--modes` 选择下表中的一个或多个模式。
+
+| 模式 | 注入位置 |
+|---|---|
+| baseline、embedding、text、text_layers | 不注入、初始嵌入、编码后文本、各层入口 |
+| text_qkv、text_y、attn_qkv | 每层文本 QKV、文本 SDPA 输出、RF 首步主分支 QKV |
+| timestep、time、mods、kv、kv_mods | 正余弦、时间嵌入、调制表、文本 KV、KV 和调制表 |
+| steps、step_inputs、velocity | 每步状态、再补齐 KV 和调制表、每步状态与原始速度 |
+| blocks、attention | 首步所有块输入及 KV 和调制表、首步注意力输入及 KV |
+| latent、decoder | 最终 latent、从 latent 到每级解码输出全部注入 |
+| duration、duration_text、duration_y | 自动时长、不同时长预测器之前的文本输入对齐、文本 SDPA 输出对齐 |
+| reference | 向参考音频编码器之后注入相同 latent，仅配合短句套件的 FP32 ref 使用 |
+
+时长模式要另传 `--base` 指向使用 `capture.py --predict` 的自动时长对照。仅比较词元、文本和时长，避免对不同长度的音频做逐点度量。若用 `duration_y`，请确保补充张量与自动时长对照来自相同的文本和精度。解码模式按层进行大文件复制，预留额外磁盘空间。参考模式不需要补充张量。
+
+`audit_euler.py` 只在 CPU 上复核既有追踪。适用默认纯文本、线性调度、独立 CFG、40 步、无重缩放的样本。每步均取该程序自己的输入状态和速度，统计步长差分保留 FP32 或先舍入 BF16 时，复算的下一状态与实测不一致的元素数。默认要求 BF16 步长逐位一致，`--precision fp32` 要求 FP32 步长逐位一致。旧版本的 BF16 追踪会返回非零。请用未注入的追踪做此检查。
+
+## Python SDPA 取证和单算子比较
+
+~~~powershell
+& $py -B -X utf8 tools/golden/probe_sdpa.py --reference $ref --out artifacts/phase2/probe-long.json --save-layer golden/phase2/long-rf
+& $py -B -X utf8 tools/golden/bench_sdpa.py --trace golden/phase2/long-rf --out artifacts/phase2/torch1500
+& $py -B -X utf8 tools/golden/bench_sdpa.py --trace $extra --out artifacts/phase2/torch177
+~~~
+
+`probe_sdpa.py` 以与 Python 压力基准相同的引擎配置运行首条长句。CPU ATen 记录给出实际选中的实现、参数形状和是否正在捕获图。包括预热和图捕获调用，不能用作图重放的内核总数或性能数据。数学模式字段记录框架设置，不说明某个卷积是否实际发出了 TF32 指令。`--save-layer` 导出首个无图预热的 RF 条件行，可与 CUDA 的 `sdpa` 示例共用。
+
+`bench_sdpa.py` 独立指定 PyTorch 的 Efficient、Flash、cuDNN 三种 SDPA 后端。不可用时记录原始错误。默认比较 RF 第 0 层，加 `--kind text` 测文本，无法作为无掩码运行的局部窗口会被拒绝。仅测试紧凑有效键，预热 5 次，首尾同步，报告 100 次无图调用的平均墙钟微秒。参考输出取自原有完整掩码调用。结果包含布局、分支合并方式及图调度变化以外的单算子差异，不能直接换算端到端加速比。
