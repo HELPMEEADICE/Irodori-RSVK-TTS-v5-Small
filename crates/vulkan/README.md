@@ -52,6 +52,12 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## 命令图依赖诊断
+
+`IRO_VULKAN_GRAPH_STATS=1` 打印原始算子数、融合后的调度数和实际内部屏障数。额外的 `critical whole` 与 `ranges` 为依赖图最长链对应的最少同步间隔，分别按整个缓冲区和复制子区间分析。两者都是录制时的 CPU 诊断，需遍历调度对，正式计时请关闭。
+
+`IRO_VULKAN_GRAPH_LEVELS=1` 按读写依赖分层重排。独立的 `IRO_VULKAN_GRAPH_RANGES=1` 只在两个操作均为复制时检查源和目标的有效区间，保留所有重叠的先读后写、先写后读及连续写入依赖。两项实验默认均关闭，且 `IRO_VULKAN_NO_FUSION` 会停用它们。
+
 ## 已验证内核的设备选择
 
 NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。改变累加顺序的 MMA 尾块、Welford LayerNorm 和 BF16 注意力仍为独立实验。
@@ -72,7 +78,7 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 `IRO_VULKAN_RMS1280=1` 在支持 32 线程 shuffle 子组的设备上试验 BF16 速度场的 RMSNorm 与 AdaLN 对齐。每个子组处理一行，每线程分四路累加，再按 16、8、4、2、1 的距离合并。AdaLN 仿射变换分开执行乘法和加法，保留中间 FP32 舍入。
 
-`IRO_VULKAN_ROPE=1` 在 BF16 相邻通道旋转且底数为 10000 时，使用 32 个预先舍入到 FP32 的数学常数作为逆频率，复数乘法分别舍入实数乘积与加减结果。其余底数和 ModernBERT 的拆半旋转仍走原路径。
+`IRO_VULKAN_ROPE=1` 在 BF16 相邻通道旋转且底数为 10000 时，使用参考设备 powf 对 32 个固定指数的 FP32 舍入值。索引 21 和 25 与高精度幂再舍入相差 1 ULP。三角函数按本工程 CUDA 13.3 编译结果的常规区间系数计算，复数乘法分别舍入实数乘积与加减结果。其余底数和 ModernBERT 的拆半旋转仍走原路径。
 
 `IRO_VULKAN_WELFORD=1` 在 NVIDIA 的 32 线程子组上为 BF16 文本塔的 768 维 LayerNorm 使用 Welford 方差计算。每个工作组的四个子组分别处理 256、256、128、128 个通道，按 0+2、1+3 后再合并的顺序计算整行的统计量。改变浮点运算顺序，需单独验证文本和时长。
 
