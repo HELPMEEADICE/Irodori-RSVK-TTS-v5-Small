@@ -27,7 +27,12 @@ try {
              "benchmarks/phase2-vk.csv","benchmarks/phase2-wide.csv","benchmarks/long.txt",
              "benchmarks/phase2-cu-mlp.csv","benchmarks/phase2-vk-rf.csv",
              "benchmarks/phase2-numeric.csv","benchmarks/phase2-python-ieee.csv",
-             "benchmarks/phase2-telemetry.csv")
+             "benchmarks/phase2-telemetry.csv","benchmarks/phase2-long.csv",
+             "benchmarks/phase2-validation.csv")
+    foreach($report in 'acceptance','sensors','memory','regression','http') {
+        $item="benchmarks/phase2-$report.csv"
+        if(Test-Path -LiteralPath $item){$files+=$item}
+    }
     foreach($item in $files) {
         New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
         Copy-Item -LiteralPath $item -Destination "$dest/$item"
