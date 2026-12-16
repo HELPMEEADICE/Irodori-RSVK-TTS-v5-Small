@@ -52,6 +52,12 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## TF32 协作矩阵可行性
+
+Vulkan 的 DACVAE 保持 FP32。第二阶段在 RTX 5080 Laptop、WDDM 621.47 上保存的 `IRO_VULKAN_CAPS=1` 日志中，驱动共列出 21 组 KHR 子组矩阵。按乘数 A、B 的类型统计，FP16 有 6 组，8 位整数有 10 组，BF16 有 1 组，FP8 有 4 组。没有一组以 FLOAT32 作为乘数。日志中的 `1000491002` 和 `1000491003` 对应 FP8 的 E4M3 和 E5M2。核查依据为本机 Vulkan 头文件版本 363 和 [VkComponentTypeKHR 枚举](https://docs.vulkan.org/refpages/latest/refpages/source/VkComponentTypeKHR.html)。
+
+[矩阵属性](https://docs.vulkan.org/refpages/latest/refpages/source/VkCooperativeMatrixPropertiesKHR.html)中 C 和结果的 FLOAT32 仅描述累加及输出。当前类型枚举也没有独立的 TF32 选项。驱动声明支持 `VK_NV_cooperative_matrix2`，已有日志未记录其[灵活维度属性](https://docs.vulkan.org/refpages/latest/refpages/source/VkCooperativeMatrixFlexibleDimensionsPropertiesNV.html)。该查询仍需逐组检查 A、B 的类型及厂商明确的乘法精度约定。手动截断 FP32 尾数后调用普通 FMA 无法据此确认使用了 Tensor Core，因此本次不启用或报告 Vulkan TF32 加速。
+
 ## 命令图依赖诊断
 
 `IRO_VULKAN_GRAPH_STATS=1` 打印原始算子数、融合后的调度数和实际内部屏障数。额外的 `critical whole` 与 `ranges` 为依赖图最长链对应的最少同步间隔，分别按整个缓冲区和复制子区间分析。两者都是录制时的 CPU 诊断，需遍历调度对，正式计时请关闭。
