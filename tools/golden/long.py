@@ -171,6 +171,9 @@ def replay(args):
         trace = Path(tmp)
         traced = candidates.synth(args, args.backend, common, dict(env, IRO_TRACE_FILTER=",".join(KEYS)),
                     out, "trace-stats", ["--output", trace / "audio.wav", "--trace", trace])
+        suite.codec_math(traced, suite.codec_math(stats))
+        if stats.get("decoder_tf32_scope") != traced.get("decoder_tf32_scope"):
+            raise ValueError("trace and replay used different TF32 scopes")
         for run in (stats, traced):
             if (run["last"]["frames"], run["last"]["samples"]) != (1500, SAMPLES):
                 raise ValueError("wrong output length")
@@ -179,7 +182,8 @@ def replay(args):
         compare("trace.wav", ref / "audio.wav", trace / "audio.wav")
         compare("replay.wav", ref / "audio.wav", wav)
         compare("trace_vs_replay.wav", trace / "audio.wav", wav)
-    suite.write(out / "report.json", dict(pairs=pairs, limits=limits, errors=errors, codec_math=suite.codec_math(stats)))
+    suite.write(out / "report.json", dict(pairs=pairs, limits=limits, errors=errors, codec_math=suite.codec_math(stats),
+                                         decoder_tf32_scope=stats.get("decoder_tf32_scope")))
     x, y = audio.read(ref / "audio.wav"), audio.read(wav)
     step = stats["last"]["tile"]
     compact = flags.get("IRO_COMPACT_TAIL")

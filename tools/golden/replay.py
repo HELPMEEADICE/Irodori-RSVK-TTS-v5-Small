@@ -18,7 +18,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import suite
 
-FIELDS = ("case", "exact", "baseline_sha256", "actual_sha256", "noise_sha256", "codec_math",
+FIELDS = ("case", "exact", "baseline_sha256", "actual_sha256", "noise_sha256", "codec_math", "decoder_tf32_scope",
           "dtype", "samples", "steps", "seed", "total_ms", "peak_bytes", "wall_s", "error")
 
 
@@ -36,6 +36,8 @@ def jobs(args):
     with redirect_stdout(sys.stderr):
         prepared = suite.captures(cached, None)
     summary = read(args.baseline / "summary.json")
+    plan = args.baseline / "run.json"
+    flags = read(plan).get("flags", {}) if plan.is_file() else {}
     for case, (ref, command, _) in prepared.items():
         if case not in args.cases:
             continue
@@ -52,10 +54,14 @@ def jobs(args):
                     or pairs["replay.wav"]["reference"]["sha256"] != suite.digest(ref / "audio.wav")
                     or pairs["noise.f32"]["actual"]["sha256"] != noise):
                 raise ValueError(f"{key}: prior report, replay or cache mismatch")
-            math_mode = suite.codec_math(read(old / "replay-stats.json"), report.get("codec_math"))
-            if not args.check_existing and math_mode != suite.requested_math(os.environ, backend):
+            stats = read(old / "replay-stats.json")
+            math_mode = suite.codec_math(stats, report.get("codec_math"))
+            if not args.check_existing and suite.requested_math(os.environ, backend) not in ("auto", math_mode):
                 raise ValueError(f"{key}: decoder math must match the baseline ({math_mode})")
-            yield key, [*command, "--backend", backend], expected, noise, math_mode
+            scope = stats.get("decoder_tf32_scope", flags.get("IRO_CUDA_TF32_OPS", "all")) if math_mode == "tf32" else "off"
+            if not args.check_existing and math_mode == "tf32" and os.environ.get("IRO_CUDA_TF32_OPS", scope) != scope:
+                raise ValueError(f"{key}: TF32 scope must match the baseline ({scope})")
+            yield key, [*command, "--backend", backend], expected, noise, math_mode, scope
 
 
 def check(path, row):
@@ -63,6 +69,8 @@ def check(path, row):
     row["exact"] = row["actual_sha256"] == row["baseline_sha256"]
     stats = read(path / "replay-stats.json")
     suite.codec_math(stats, row["codec_math"])
+    if stats.get("decoder_tf32_scope", row["decoder_tf32_scope"]) != row["decoder_tf32_scope"]:
+        raise ValueError("TF32 scope changed")
     last = stats["last"]
     row.update(dtype=stats["dtype"], samples=last["samples"], steps=last["steps"],
                seed=last["seed"], total_ms=last["total_ms"], peak_bytes=stats["memory"]["peak"])
@@ -95,7 +103,8 @@ def main():
     tasks = list(jobs(args))
     parent = (args.out or args.baseline.parent).resolve()
     if args.plan:
-        for key, cmd, _, _, _ in tasks:
+        for key, cmd, _, _, mode, scope in tasks:
+            print(f"{key} replay decoder math {mode}, scope {scope}")
             suite.run([*cmd, "--output", parent / "PLAN" / key / "replay.wav"], plan=True)
         print(f"{len(tasks)} validated jobs. No GPU work submitted.")
         return 0
@@ -105,19 +114,25 @@ def main():
         parent.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("replay-%Y%m%d-%H%M%S-"), dir=parent))
         suite.write(directory / "run.json", dict(baseline=str(args.baseline), exe=str(args.exe),
-                                                sha256=suite.digest(args.exe), jobs=[r[0] for r in tasks]))
+                                                sha256=suite.digest(args.exe), jobs=[r[0] for r in tasks],
+                                                baseline_codec_math={r[0]: r[4] for r in tasks}))
         out = (directory / "results.csv").open("x", encoding="utf8", newline="")
     writer = csv.DictWriter(out, fieldnames=FIELDS, lineterminator="\n")
     writer.writeheader()
     failed = 0
-    for key, cmd, expected, noise, math_mode in tasks:
-        row = dict(case=key, exact=False, baseline_sha256=expected, noise_sha256=noise, codec_math=math_mode)
+    for key, cmd, expected, noise, math_mode, scope in tasks:
+        row = dict(case=key, exact=False, baseline_sha256=expected, noise_sha256=noise,
+                   codec_math=math_mode, decoder_tf32_scope=scope)
         path = directory / key
         try:
             if not args.check_existing:
                 path.mkdir()
                 start = time.perf_counter()
-                suite.run([*cmd, "--output", path / "replay.wav"], log=path / "replay-stats.json")
+                # Pin the baseline even when the new executable defaults to auto.
+                env = dict(os.environ, IRO_CUDA_TF32="1" if math_mode == "tf32" else "0")
+                if math_mode == "tf32":
+                    env["IRO_CUDA_TF32_OPS"] = scope
+                suite.run([*cmd, "--output", path / "replay.wav"], log=path / "replay-stats.json", env=env)
                 row["wall_s"] = round(time.perf_counter() - start, 3)
             check(path, row)
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:

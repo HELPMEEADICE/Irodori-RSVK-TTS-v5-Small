@@ -53,7 +53,9 @@ def digest(path):
 def requested_math(env, backend):
     if backend == "vulkan":
         return "fp32"
-    flag = env.get("IRO_CUDA_TF32", "0")
+    flag = env.get("IRO_CUDA_TF32")
+    if flag is None:
+        return "auto"
     if flag not in ("0", "1"):
         raise ValueError("IRO_CUDA_TF32 must be 0 or 1")
     return "tf32" if flag == "1" else "fp32"
@@ -63,8 +65,19 @@ def codec_math(stats, expected=None):
     # Legacy binaries only supported strict FP32. A missing field must
     # never validate a requested TF32 run, even with FP32 storage.
     actual = stats.get("codec_math", "fp32")
+    backend = stats["backend"]
+    supported = stats.get("decoder_tf32_supported")
+    if "decoder_tf32_supported" in stats and (type(supported) is not bool or "codec_math" not in stats):
+        raise ValueError("expected decoder_tf32_supported bool and explicit codec_math")
+    scope = stats.get("decoder_tf32_scope")
+    if scope is not None and (not scope or (scope == "off") != (actual == "fp32")):
+        raise ValueError("inconsistent decoder TF32 scope")
+    if expected == "auto":
+        # Before capability reporting, the binary selected strict FP32
+        # unless TF32 was requested. Use its recorded effective policy.
+        expected = actual if supported is None else ("tf32" if backend == "cuda" and supported else "fp32")
     if (stats["codec"] != "fp32" or actual not in ("tf32", "fp32")
-            or actual == "tf32" and stats["backend"] != "cuda"
+            or actual == "tf32" and (backend != "cuda" or supported is False)
             or expected is not None and actual != expected):
         raise ValueError(f"unexpected codec storage/math {stats['codec']}/{actual}, expected fp32/{expected}")
     return actual
@@ -99,15 +112,15 @@ def run_metadata(args, backends, jobs):
                           python=platform.python_version()), references=references)
 
 
-def run(cmd, plan=False, log=None):
+def run(cmd, plan=False, log=None, *, env=None):
     cmd = list(map(str, cmd))
     print(subprocess.list2cmdline(cmd), flush=True)
     if not plan:
         if log:
             with log.open("wb") as f:
-                subprocess.run(cmd, check=True, stdout=f)
+                subprocess.run(cmd, check=True, stdout=f, env=env)
         else:
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, env=env)
 
 
 def group(name, n):
@@ -149,11 +162,15 @@ def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None
     files.append((ref / "audio.wav", dst / "audio.wav"))
     if replay:
         files.append((ref / "audio.wav", dst / "replay.wav"))
-    actual_math = None
+    actual_math = actual_scope = None
     if backend:
         for name in (["stats.json", "replay-stats.json"] if replay else ["stats.json"]):
             stats = json.loads((dst / name).read_text("utf8"))
-            actual_math = codec_math(stats, expected_math)
+            current = codec_math(stats, expected_math)
+            if actual_math is not None and (actual_math != current or actual_scope != stats.get("decoder_tf32_scope")):
+                raise ValueError("trace and replay used different decoder math or scope")
+            actual_math = current
+            actual_scope = stats.get("decoder_tf32_scope")
             if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
                 stats["last"]["steps"], stats["last"]["seed"]) != (backend, dtype, "fp32", 48000, STEPS, SEED):
                 errors.append(name + ": backend, dtype, codec, sample rate, steps or seed mismatch")
@@ -176,7 +193,8 @@ def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None
         if key in {"audio.f32", "audio.wav", "replay.wav"}:
             if metrics["max_abs"] > limits["audio_abs"] or metrics["cosine"] < limits["audio_cosine"]:
                 errors.append(key + ": max_abs or cosine")
-    report = dict(case=case, limits=limits, errors=errors, pairs=pairs, codec_math=actual_math)
+    report = dict(case=case, limits=limits, errors=errors, pairs=pairs,
+                  codec_math=actual_math, decoder_tf32_scope=actual_scope)
     write(dst / "report.json", report)
     print(f"{case}: {len(pairs)} pairs, {len(errors)} errors. {dst / 'report.json'}")
     for error in errors:
