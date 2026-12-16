@@ -174,9 +174,9 @@ impl Device {
     }
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
         if x.d == 1280
-            && (1024..=3000).contains(&x.rows)
+            && (289..=3000).contains(&x.rows)
             && self.dtype() == "bf16"
-            && self.prefer_packed_mlp()
+            && self.prefer_packed_mlp(x.rows)
         {
             if let Some(y) = self.packed_mlp(x, p)? {
                 return Ok(y);

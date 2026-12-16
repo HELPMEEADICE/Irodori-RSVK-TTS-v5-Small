@@ -72,6 +72,8 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 运行 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 检查 1024、1500、3000 行的逐位输出与重放，并在 fence 同步后交替计时。
 
+`IRO_VULKAN_MLP_SHORT=1` 将打包门控投影扩展至 289–1023 行。更短的几种尺寸需要保留分段求和与中间舍入。短投影仍按首次调用分配同样大小的工作区。设置该变量后，上述测试额外检查较短尺寸，并改为每组预热三次、同步计时九次图重放。
+
 设置 `IRO_VULKAN_MLP_PACK=1` 可试验在门控投影前将输入按 BF16 打包到输出缓冲的前半段，最后一次投影覆盖整个输出，不新增工作区。沿用上述测试验证读写顺序。
 
 ## 转置卷积前的 FP32 投影

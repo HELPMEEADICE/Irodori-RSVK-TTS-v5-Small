@@ -602,8 +602,9 @@ impl Device {
         )?;
         Ok(used.then_some(y))
     }
-    pub(crate) fn prefer_packed_mlp(&self) -> bool {
-        self.pool.borrow().backend.prefer_packed_mlp()
+    pub(crate) fn prefer_packed_mlp(&self, rows: usize) -> bool {
+        let p = self.pool.borrow();
+        p.backend.prefer_packed_mlp() && (rows >= 1024 || p.backend.prefer_short_mlp())
     }
     pub(crate) fn packed_attention(
         &self,

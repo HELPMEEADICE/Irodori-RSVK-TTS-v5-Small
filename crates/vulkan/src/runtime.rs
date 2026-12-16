@@ -51,6 +51,7 @@ struct Vulkan {
     small_mma: bool,
     reference_rf: bool,
     pack_gate: bool,
+    short_mlp: bool,
     mlp_scratch: Option<Id>,
     residual_scratch: Option<Id>,
     mma_tail: bool,
@@ -202,6 +203,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             small_mma,
             reference_rf,
             pack_gate: option("IRO_VULKAN_MLP_PACK", false),
+            short_mlp: option("IRO_VULKAN_MLP_SHORT", false),
             mlp_scratch: None,
             residual_scratch: None,
             mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
@@ -721,6 +723,9 @@ impl Backend for Vulkan {
         )?;
         Ok(true)
     }
+    fn prefer_short_mlp(&self) -> bool {
+        self.short_mlp && self.prefer_packed_mlp()
+    }
     fn prefer_packed_mlp(&self) -> bool {
         self.reference_schedule()
             && (!self.pack_gate || self.pipelines[PACK_ROWS] != vk::Pipeline::null())
@@ -728,7 +733,10 @@ impl Backend for Vulkan {
             && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
-        if !self.prefer_packed_mlp() || !(1024..=3000).contains(&rows) {
+        // Short DiT projections through M=288 may need split-K and
+        // intermediate rounding. Both packed stages use a single sum.
+        let min_rows = if self.short_mlp { 289 } else { 1024 };
+        if !self.prefer_packed_mlp() || !(min_rows..=3000).contains(&rows) {
             return Ok(false);
         }
         ensure!(out != x && !weights.contains(&out), "MLP output alias");

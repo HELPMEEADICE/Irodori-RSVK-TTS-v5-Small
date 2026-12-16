@@ -20,13 +20,26 @@ fn packed_mlp() -> Result<()> {
         g.run(Op::Pack { len: count }, *w, tmp, 0, 0)?;
     }
     g.free(tmp)?;
-    for m in [1024, 1500, 3000] {
+    let short = std::env::var("IRO_VULKAN_MLP_SHORT").as_deref() == Ok("1");
+    assert_eq!(g.prefer_short_mlp(), short);
+    let cases: &[usize] = if short {
+        &[
+            289, 300, 354, 400, 500, 625, 750, 1000, 1023, 1024, 1500, 3000,
+        ]
+    } else {
+        &[1024, 1500, 3000]
+    };
+    for &m in cases {
         let len = m * 3680;
         let x = g.alloc(m * 1280 * 4)?;
         let a = g.alloc(len * 4)?;
         let b = g.alloc(len * 4)?;
         let z = g.alloc(len * 4)?;
         let out = g.alloc(m * 1280 * 4)?;
+        assert!(!g.packed_mlp(out, x, weights, 288)?);
+        if !short {
+            assert!(!g.packed_mlp(out, x, weights, 1023)?);
+        }
         g.normal(x, m * 1280, 43, 0)?;
         let linear = |n, k| Op::Linear {
             m,
@@ -71,14 +84,26 @@ fn packed_mlp() -> Result<()> {
             assert_eq!(diff, 0);
         }
         for fast in [false, true, true, false] {
+            if short {
+                g.graph_begin();
+                run(g.as_mut(), fast)?;
+                g.graph_end()?;
+                for _ in 0..3 {
+                    assert!(g.graph_replay()?);
+                }
+            }
             g.sync()?;
             let start = Instant::now();
             for _ in 0..9 {
-                run(g.as_mut(), fast)?;
+                if short {
+                    assert!(g.graph_replay()?);
+                } else {
+                    run(g.as_mut(), fast)?;
+                }
             }
             g.sync()?;
             println!(
-                "rows={m} packed={fast} {:.3} ms",
+                "rows={m} packed={fast} {:.3} ms graph={short}",
                 start.elapsed().as_secs_f64() * 1000. / 9.
             );
         }

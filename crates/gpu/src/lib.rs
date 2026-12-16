@@ -181,6 +181,9 @@ pub trait Backend {
     fn prefer_packed_mlp(&self) -> bool {
         false
     }
+    fn prefer_short_mlp(&self) -> bool {
+        false
+    }
     fn prefer_joint_attention(&self) -> bool {
         false
     }
