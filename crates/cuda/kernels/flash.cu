@@ -16,6 +16,37 @@ __device__ __forceinline__ unsigned load_pair(const float *x) {
     return pair_bits<Half>(v.x,v.y);
 }
 template<bool Half>
+__device__ __forceinline__ unsigned load_pair(const unsigned short *x) {
+    return *(const unsigned*)x;
+}
+
+// One CFG branch. Read the projected rows at the branch offset, sharing
+// the same FP32 trigonometry for Q and K. Packing is the RoPE BF16 round.
+extern "C" __global__ void joint_pack(unsigned *q,unsigned *k,unsigned *v,
+        const float2 *src_q,const float2 *src_k,const float2 *src_v,
+        int length,float theta,float start) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=length) return;
+    float2 a=src_q[i], b=src_k[i], z=src_v[i];
+    if(i/32%20<10) {
+        float angle=(start+i/640)*powf(theta,-(i%32)/32.f);
+        float c=cosf(angle), s=sinf(angle);
+        a=make_float2(a.x*c-a.y*s,a.x*s+a.y*c);
+        b=make_float2(b.x*c-b.y*s,b.x*s+b.y*c);
+    }
+    q[i]=pair_bits<false>(a.x,a.y);
+    k[i]=pair_bits<false>(b.x,b.y);
+    v[i]=pair_bits<false>(z.x,z.y);
+}
+extern "C" __global__ void joint_context(unsigned *k,unsigned *v,
+        const float2 *src_k,const float2 *src_v,int length) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=length) return;
+    float2 b=src_k[i], z=src_v[i];
+    k[i]=pair_bits<false>(b.x,b.y);
+    v[i]=pair_bits<false>(z.x,z.y);
+}
+template<bool Half>
 __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsigned b1) {
     if(Half) asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
@@ -38,9 +69,9 @@ __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsi
             : "r"(a[2*i]),"r"(a[2*i+1]),"r"(i ? b1 : b0));
 }
 
-template<bool HalfQK,bool HalfPV,bool Efficient,bool K8>
+template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,typename Input>
 __device__ __forceinline__ void flash(
-    float *y,const float *q,const float *k,const float *v,
+    float *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
@@ -160,6 +191,10 @@ __device__ __forceinline__ void flash(
             #pragma unroll
             for(int j=0;j<8;j++){
                 float2 value={acc[j][2*r]*inv,acc[j][2*r+1]*inv};
+                if(sizeof(Input)==2) {
+                    value.x=round_mixed(0,value.x);
+                    value.y=round_mixed(0,value.y);
+                }
                 *(float2*)(y+row*stride+8*j+2*c)=value;
             }
         }
@@ -176,5 +211,10 @@ FLASH64(flash64_half,true,true,false,false)
 FLASH64(flash64_pv16,false,true,false,false)
 FLASH64(flash64_efficient,false,false,true,false)
 FLASH64(flash64_k8,false,false,true,true)
+extern "C" __global__ void __launch_bounds__(128) joint_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys) {
+    flash<false,false,true,true>(y,q,k,v,rows,keys,20,0);
+}
 #endif
 

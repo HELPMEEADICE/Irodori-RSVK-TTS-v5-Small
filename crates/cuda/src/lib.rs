@@ -172,6 +172,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "flash64_pv16",
             "flash64_efficient",
             "flash64_k8",
+            "joint_pack",
+            "joint_context",
+            "joint_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -254,11 +257,28 @@ struct PackedMlp {
     rows: usize,
 }
 
+struct Joint {
+    out: Id,
+    q: Id,
+    k: Id,
+    v: Id,
+    ctx: Vec<(Id, Id, usize)>,
+    rows: usize,
+    offset: usize,
+    start: usize,
+    keys: usize,
+}
+
+enum Fused {
+    Mlp(PackedMlp),
+    Attention(Joint),
+}
+
 #[derive(Default)]
 struct Recording {
-    // A packed MLP owns its scratch region until it has produced the
-    // FP32 output. Keep peephole passes local to each ordinary span.
-    groups: Vec<(Vec<Command>, PackedMlp)>,
+    // Keep peephole passes local to each ordinary span. A fused operation
+    // can read any live input and owns the scratch until its final write.
+    groups: Vec<(Vec<Command>, Fused)>,
     commands: Vec<Command>,
 }
 struct Cuda {
@@ -333,6 +353,76 @@ macro_rules! launch {
 }
 
 impl Cuda {
+    fn run_joint(&mut self, op: &Joint) -> Result<()> {
+        const D: usize = 1280;
+        self.stream.context().bind_to_thread()?;
+        let end = op
+            .offset
+            .checked_add(op.rows)
+            .context("branch rows overflow")?;
+        let used = size(&[end, D])?;
+        let offset = (op.offset * D * 4) as u64;
+        let q = self.fp(op.q, used)? + offset;
+        let k = self.fp(op.k, used)? + offset;
+        let v = self.fp(op.v, used)? + offset;
+        let y = self.fp(op.out, used)? + offset;
+        let pairs = op.rows * D / 2;
+        self.packed = None;
+        let pq = self.workspace((op.rows + 2 * op.keys) * D * 2)?;
+        let pk = pq + (op.rows * D * 2) as u64;
+        let pv = pk + (op.keys * D * 2) as u64;
+        if let Some(p) = &mut self.profile {
+            p.tag("JointAttention", [op.rows, op.keys, 20]);
+        }
+        launch!(
+            self,
+            "joint_pack",
+            pairs,
+            pq,
+            pk,
+            pv,
+            q,
+            k,
+            v,
+            pairs as u32,
+            10000f32,
+            op.start as f32
+        );
+        let mut dst = (op.rows * D * 2) as u64;
+        for &(key, value, n) in &op.ctx {
+            let len = n * D;
+            let src_k = self.fp(key, len)?;
+            let src_v = self.fp(value, len)?;
+            launch!(
+                self,
+                "joint_context",
+                len / 2,
+                pk + dst,
+                pv + dst,
+                src_k,
+                src_v,
+                (len / 2) as u32
+            );
+            dst += (len * 2) as u64;
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (op.rows.div_ceil(64) as u32, 20, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        measure!(self, "joint_k8", Call::Kernel, unsafe {
+            self.stream
+                .launch_builder(&self.f["joint_k8"])
+                .arg(&y)
+                .arg(&pq)
+                .arg(&pk)
+                .arg(&pv)
+                .arg(&(op.rows as u32))
+                .arg(&(op.keys as u32))
+                .launch(cfg)?;
+        });
+        Ok(())
+    }
     fn run_mlp(&mut self, op: PackedMlp) -> Result<()> {
         const D: usize = 1280;
         const H: usize = 3680;
@@ -850,7 +940,62 @@ impl Backend for Cuda {
         if let Some(record) = &mut self.recording {
             record
                 .groups
-                .push((std::mem::take(&mut record.commands), op));
+                .push((std::mem::take(&mut record.commands), Fused::Mlp(op)));
+        }
+        Ok(true)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn joint_attention(
+        &mut self,
+        out: Id,
+        q: Id,
+        k: Id,
+        v: Id,
+        ctx: &[(Id, Id, usize)],
+        rows: usize,
+        row_offset: usize,
+        start: usize,
+    ) -> Result<bool> {
+        if !(self.sm120
+            && self.mixed
+            && !self.fp16
+            && (self.reference_flash || self.flash == Some("flash64_k8")))
+        {
+            return Ok(false);
+        }
+        ensure!(
+            rows > 0 && ![q, k, v].contains(&out),
+            "invalid joint attention branch"
+        );
+        let mut keys = rows;
+        for &(key, value, n) in ctx {
+            ensure!(
+                n > 0 && key != out && value != out,
+                "invalid joint attention context"
+            );
+            keys = keys.checked_add(n).context("joint keys overflow")?;
+        }
+        // BF16 scratch is [Q,K,V] with K,V including all context rows.
+        // Fall back before writing if the bounded scratch cannot fit.
+        if keys > (64 << 20) / (2 * 1280 * 2) || (rows + 2 * keys) * 1280 * 2 > (64 << 20) {
+            return Ok(false);
+        }
+        let op = Joint {
+            out,
+            q,
+            k,
+            v,
+            ctx: ctx.to_vec(),
+            rows,
+            offset: row_offset,
+            start,
+            keys,
+        };
+        self.run_joint(&op)?;
+        if let Some(record) = &mut self.recording {
+            record
+                .groups
+                .push((std::mem::take(&mut record.commands), Fused::Attention(op)));
         }
         Ok(true)
     }
@@ -921,9 +1066,12 @@ impl Backend for Cuda {
             return Ok(());
         }
         let submitted = (|| {
-            for (span, mlp) in &cmds.groups {
+            for (span, op) in &cmds.groups {
                 self.capture(span)?;
-                self.run_mlp(*mlp)?;
+                match op {
+                    Fused::Mlp(mlp) => self.run_mlp(*mlp)?,
+                    Fused::Attention(attention) => self.run_joint(attention)?,
+                }
             }
             self.capture(&cmds.commands)
         })();

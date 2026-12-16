@@ -486,6 +486,8 @@ impl Device {
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg = bf16_flag("IRO_BATCH_CFG");
+        let direct_branch =
+            self.trace.is_none() && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1");
         let trace_step = if self.trace.is_some() {
             Some(std::env::var("IRO_TRACE_STEP").map_or(Ok(0), |value| value.parse::<usize>())?)
         } else {
@@ -571,7 +573,7 @@ impl Device {
                     })
                     .collect();
                 let trace_layer = detail.then_some(i);
-                let att = if batch_cfg && count > 1 {
+                let att = if batch_cfg && (count > 1 || direct_branch) {
                     let att = self.cfg_joint(
                         &h,
                         &format!("{key}.attention"),
