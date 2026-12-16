@@ -251,6 +251,7 @@ impl Engine {
         let start = Instant::now();
         self.d.take_profile();
         let stats_before = self.d.stats();
+        self.d.age_idle_buffers()?;
         ensure!(
             !r.text.trim().is_empty() && r.text.len() <= 65536,
             "invalid text"

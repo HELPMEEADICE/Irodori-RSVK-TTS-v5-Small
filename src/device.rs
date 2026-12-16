@@ -20,22 +20,53 @@ pub struct Stats {
     pub d2h: usize,
     pub dispatches: usize,
     pub retries: usize,
+    pub evictions: usize,
     pub decode_scratch_peak: usize,
     #[serde(skip)]
     pub stage_peak: usize,
 }
 struct Pool {
     backend: Box<dyn Backend>,
-    idle: Vec<(Id, usize)>,
+    idle: Vec<(Id, usize, u64)>,
+    request: u64,
     stats: Stats,
     budget: usize,
 }
 impl Pool {
     fn purge(&mut self) -> Result<()> {
         self.backend.sync()?;
-        while let Some((id, n)) = self.idle.pop() {
+        while let Some((id, n, _)) = self.idle.pop() {
             self.backend.free(id)?;
             self.stats.reserved -= n
+        }
+        Ok(())
+    }
+    // Destroying a buffer can invalidate an executable graph. Only age out
+    // idle allocations at a request boundary, after the preceding readback.
+    fn next_request(&mut self) -> Result<()> {
+        const MIB: usize = 1024 * 1024;
+        self.request += 1;
+        if self.stats.reserved <= 2304 * MIB || self.request < 3 {
+            return Ok(());
+        }
+        self.idle
+            .sort_unstable_by_key(|&(_, n, last)| (std::cmp::Reverse(last), n));
+        let mut synced = false;
+        while self.stats.reserved > 2100 * MIB {
+            let Some(&(id, n, last)) = self.idle.last() else {
+                break;
+            };
+            if last >= self.request - 1 {
+                break;
+            }
+            if !synced {
+                self.backend.sync()?;
+                synced = true;
+            }
+            self.backend.free(id)?;
+            self.idle.pop();
+            self.stats.reserved -= n;
+            self.stats.evictions += 1;
         }
         Ok(())
     }
@@ -44,11 +75,12 @@ impl Pool {
             .idle
             .iter()
             .enumerate()
-            .filter(|(_, (_, s))| *s >= n && *s <= if persistent { n } else { n + n / 3 })
-            .min_by_key(|(_, (_, s))| *s)
+            .filter(|(_, (_, s, _))| *s >= n && *s <= if persistent { n } else { n + n / 3 })
+            .min_by_key(|(_, (_, s, _))| *s)
             .map(|(i, _)| i);
         let (id, bytes) = if let Some(i) = reuse {
-            self.idle.swap_remove(i)
+            let (id, bytes, _) = self.idle.swap_remove(i);
+            (id, bytes)
         } else {
             if self.stats.reserved + n > self.budget {
                 self.purge()?
@@ -88,7 +120,8 @@ impl Drop for Storage {
     fn drop(&mut self) {
         let mut p = self.pool.borrow_mut();
         p.stats.active -= self.bytes;
-        p.idle.push((self.id, self.bytes))
+        let request = p.request;
+        p.idle.push((self.id, self.bytes, request))
     }
 }
 #[derive(Clone)]
@@ -197,6 +230,7 @@ impl Device {
             pool: Rc::new(RefCell::new(Pool {
                 backend,
                 idle: vec![],
+                request: 0,
                 stats: Stats::default(),
                 budget: mib * 1048576,
             })),
@@ -210,6 +244,12 @@ impl Device {
     }
     pub fn stats(&self) -> Stats {
         self.pool.borrow().stats.clone()
+    }
+    pub fn age_idle_buffers(&self) -> Result<()> {
+        if std::env::var("IRO_POOL_TRIM").as_deref() == Ok("1") {
+            self.pool.borrow_mut().next_request()?;
+        }
+        Ok(())
     }
     pub(crate) fn profiling(&self) -> bool {
         self.stages.is_some()
