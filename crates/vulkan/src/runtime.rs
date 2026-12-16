@@ -101,11 +101,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     )?)
 }
 fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
-    open_config(
-        index,
-        small_mma,
-        std::env::var("IRO_VULKAN_RF").as_deref() == Ok("1"),
-    )
+    open_config(index, small_mma, option("IRO_VULKAN_RF", true))
 }
 
 fn option(key: &str, default: bool) -> bool {

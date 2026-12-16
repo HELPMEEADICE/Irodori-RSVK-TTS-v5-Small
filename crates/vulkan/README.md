@@ -60,7 +60,7 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 ## 已验证内核的设备选择
 
-NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。改变累加顺序的 MMA 尾块、Welford LayerNorm 和 BF16 注意力仍为独立实验。
+NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。启用 BF16 参考调度时优先使用 MMA 尾块，保留 FMA 投影回退。
 
 ## FP32 残差卷积
 
@@ -72,9 +72,9 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 `IRO_MONO7=1` 对 DACVAE 最后的 96→1 声道七点 FP32 卷积启用直接计算。四个相邻输出共享十行输入，累加顺序和 32 线程归约树均与 im2col 加 GEMV 一致，原始时间维边缘补零，不分配展开张量。运行 `cargo test --offline --release -p iro-vulkan --test conv7 mono -- --ignored --nocapture` 进行逐位核验和交替计时。
 
-## 数值对齐实验
+## BF16 参考调度
 
-设置 `IRO_VULKAN_RF=1` 可在 RTX 5080 Laptop（PCI 10de:2c19）试用 BF16 参考调度。要求 32 线程 shuffle 子组、BF16 协作矩阵、16×16 矩阵管线和至少 41216 字节共享内存。初始化所需管线失败时自动重试原配置。其他设备及未启用时保持原默认设置。
+RTX 5080 Laptop（PCI 10de:2c19）默认使用 BF16 参考调度，设置 `IRO_VULKAN_RF=0` 可退回原配置。要求 32 线程 shuffle 子组、BF16 协作矩阵、16×16 矩阵管线和至少 41216 字节共享内存。初始化所需管线失败时自动重试原配置。其他设备以及 FP32 与 FP16 推理保持原调度。
 
 该组合将 `IRO_VULKAN_SDPA` 设为 `efficient8`，并对 `IRO_VULKAN_` 前缀下的 ROPE、RMS1280、MMA_TAIL、RF_SPLIT、TEXT_SPLIT、TIME、WELFORD、GEMV_PAIR、DIT_SPLIT 使用默认值 1。每个单项的显式设置优先。后端通过 `reference_schedule()` 通知共享层使用匹配的时间、分支和采样调度。
 
@@ -114,7 +114,7 @@ Remove-Item Env:IRO_VULKAN_SDPA,Env:BACKEND
 
 `IRO_VULKAN_FMA_MLP=1` 为 BF16 速度场 3680×1280 权重使用向量加载，保留原有 FP32 FMA 累加顺序。NVIDIA 且子组宽度为 32 时默认使用 64×128 分块，末块覆盖 96 列，设 `IRO_VULKAN_FMA_WIDE=0` 恢复 64×64 分块。其他设备显式开启 FMA_MLP 后默认使用 64×64 分块。使用 `cargo test --offline --release -p iro-vulkan --lib fma_mlp -- --ignored --nocapture` 对照普通 GEMM 的偏置和舍入两种情况。与 MMA 尾块实验独立验证，若同时开启则优先选择可用的 MMA 管线。
 
-速度场 MLP 的 w1 和 w3 输出宽度为 3680，末块有 32 列。设置 `IRO_VULKAN_MMA_TAIL=1` 在支持 BF16 MMA 的设备上将可选列宽放宽至 16 的倍数。普通管线仍按 32×64 分块，在最后一块对每个 16 列权重片、偏置及输出做边界保护，不分配填充张量。短句的 16×16 管线按实际列数分发。MMA 累加顺序不同于通用着色器，逐层与波形回归前保持显式开启。
+速度场 MLP 的 w1 和 w3 输出宽度为 3680，末块有 32 列。设置 `IRO_VULKAN_MMA_TAIL=1` 在支持 BF16 MMA 的设备上将可选列宽放宽至 16 的倍数。普通管线仍按 32×64 分块，在最后一块对每个 16 列权重片、偏置及输出做边界保护，不分配填充张量。短句的 16×16 管线按实际列数分发。
 
 ~~~powershell
 cargo run --offline --release -p iro-vulkan --example profile -- --mlp

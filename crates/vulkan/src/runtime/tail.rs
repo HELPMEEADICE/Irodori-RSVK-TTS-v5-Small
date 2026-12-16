@@ -85,7 +85,8 @@ fn mma_tail() -> Result<()> {
 #[test]
 #[ignore = "scheduled Vulkan GPU required"]
 fn fma_mlp() -> Result<()> {
-    let mut gpu = super::open_device(0, true)?;
+    // Exercise the FMA fallback even on a device that defaults to RF.
+    let mut gpu = super::open_config(0, true, false)?;
     if !gpu.fma_mlp || gpu.mma_tail {
         eprintln!("skip fma_mlp: requires enabled FMA_MLP without MMA_TAIL");
         return Ok(());
