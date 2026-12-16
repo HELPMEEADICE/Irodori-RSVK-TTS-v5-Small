@@ -43,6 +43,7 @@ MODES = {
     "velocity": STEPS + layers("velocity", 40),
     "blocks": KV + MOD + ["in_proj"] + BLOCKS,
     "attention": KV + layers("attention_in"), "attn_qkv": sdpa("attn", 12),
+    "out_norm": ["block_all_11"], "out_proj": ["rf_out_norm"],
     "latent": ["latent"], "decoder": ["latent", "out_proj", *layers("decoder", 25)],
     "duration": [], "duration_text": ["text"], "duration_y": layers("text_y", 25),
     "reference": ["reference_latent"],
@@ -70,9 +71,17 @@ def watched(mode, inject):
 def run(args, mode, dst, base, extra, options):
     inject = MODES[mode]
     keys = watched(mode, inject)
+    detail = extra.get("step", 0)
+    if "latent" in keys and "time_table" in keys:
+        keys.add("time")
+        names = extra.get("tensors", {})
+        keys.update(name for name in (*BLOCKS, "rf_out_norm", "rf_out_proj") if name in names)
     inputs = {}
+    selected = {"time", "in_proj", *layers("attention"), *layers("block")} if detail else set()
     for name in keys | {"audio"}:
-        directory, manifest = (args.base, base) if name in base["tensors"] else (args.extra, extra)
+        # At a nonzero step these snapshots supersede the original step-0 files.
+        directory, manifest = ((args.extra, extra) if name in selected or name not in base["tensors"]
+                               else (args.base, base))
         src = directory / (name + ".f32")
         if digest(src) != manifest["tensors"][name]["sha256"]:
             raise RuntimeError(f"corrupt input {src}")
@@ -92,6 +101,7 @@ def run(args, mode, dst, base, extra, options):
         cmd += ["--reference-audio", options["ref_wav"]]
     env = os.environ.copy()
     env.pop("IRO_INJECT_DIR", None)
+    env["IRO_TRACE_STEP"] = str(detail)
     env["IRO_TRACE_FILTER"] = ",".join(sorted(keys))
     with TemporaryDirectory(dir=dst) as scratch:
         if inject:
@@ -132,7 +142,7 @@ def run(args, mode, dst, base, extra, options):
                    wav_snr_db=m["snr_db"], wav_cosine=m["cosine"], lsd_db=spec[1]["log_spectral_distance_db"],
                    wav_within_limits=m["max_abs"] <= limits["audio_abs"] and m["cosine"] >= limits["audio_cosine"]
                    and float(m["relative_l2"]) <= limits["relative_l2"])
-    write(dst / "report.json", dict(injected=injected, pairs=pairs))
+    write(dst / "report.json", dict(step=detail, injected=injected, pairs=pairs))
     return row
 
 
@@ -159,16 +169,20 @@ def main():
     extra = {}
     if args.extra:
         extra = json.loads((args.extra / "manifest.json").read_text("utf8"))
-        if extra.get("step", 0) or int(os.environ.get("IRO_TRACE_STEP", "0")):
-            p.error("multi-stage ablation requires step 0 traces")
+        if not 0 <= extra.get("step", 0) < 40:
+            p.error("expected trace step 0 through 39")
         for name in ("noise", "latent", "audio"):
             if base["tensors"][name]["sha256"] != extra["tensors"][name]["sha256"]:
                 p.error("inconsistent base and extra captures")
     elif any(set(watched(m, MODES[m])) - set(base["tensors"]) for m in args.modes):
         p.error("missing --extra for these modes")
+    if "out_proj" in args.modes and "rf_out_norm" not in extra.get("tensors", {}):
+        p.error("out_proj requires capture_rf.py with rf_out_norm")
     args.out.mkdir(parents=True)
     write(args.out / "run.json", dict(exe=digest(args.exe), backend=args.backend, dtype=opts["precision"],
-          modes=args.modes, flags={k: v for k, v in os.environ.items() if k.startswith("IRO_")}))
+          modes=args.modes, step=extra.get("step", 0),
+          flags={k: v for k, v in os.environ.items() if k.startswith("IRO_")
+                 and k not in {"IRO_TRACE_STEP", "IRO_INJECT_DIR", "IRO_TRACE_FILTER"}}))
     failed = False
     with (args.out / "results.csv").open("w", encoding="utf8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["mode", "frames", "predicted_frames", "text_l2",

@@ -25,7 +25,7 @@ def variant(raw):
     for part in params.split(",") if params else []:
         key, sep, value = part.partition("=")
         if (not sep or not re.fullmatch("IRO_[A-Z0-9_]+", key) or key in flags or
-                key in {"IRO_INJECT_DIR", "IRO_TRACE_FILTER", "IRO_NO_GRAPH"}):
+                key in {"IRO_INJECT_DIR", "IRO_TRACE_FILTER", "IRO_TRACE_STEP", "IRO_NO_GRAPH"}):
             raise argparse.ArgumentTypeError(f"invalid or duplicate flag {part}")
         flags[key] = value
     return label, flags
@@ -62,6 +62,11 @@ def synth(args, backend, common, env, work, name, extra):
     return stats
 
 
+def first_mismatch(pairs, kind, count):
+    return next((i for i in range(count)
+                 if not pairs[f"{kind}_{i}.f32"]["bitwise_file"]), None)
+
+
 def fixed(args, backend, env, ref, spec, work):
     common = ["--text", spec["text"], "--noise", ref / "noise.f32", "--seconds", str(spec["seconds"])]
     stats = synth(args, backend, common, env, work, "replay-stats", ["--output", work / "replay.wav"])
@@ -79,6 +84,8 @@ def fixed(args, backend, env, ref, spec, work):
     delta = suite.measure(work / "audio.wav", work / "replay.wav")
     suite.write(work / "trace_vs_replay.json", delta)
     return dict(frames=stats["last"]["frames"], pairs=len(pairs),
+                first_step_diff=first_mismatch(pairs, "step", suite.STEPS + 1),
+                first_velocity_diff=first_mismatch(pairs, "velocity", suite.STEPS),
                 text_l2=pairs["text.f32"]["relative_l2"], latent_l2=pairs["latent.f32"]["relative_l2"],
                 audio_snr=pairs["audio.f32"]["snr_db"], replay_snr=replay["snr_db"],
                 replay_max=replay["max_abs"], replay_cosine=replay["cosine"],
@@ -134,7 +141,8 @@ def main():
         return 0
     args.out.mkdir(parents=True)
     suite.write(args.out / "run.json", plan)
-    fields = ["variant", "backend", "case", "frames", "predicted", "pairs", "text_l2", "latent_l2",
+    fields = ["variant", "backend", "case", "frames", "predicted", "pairs",
+              "first_step_diff", "first_velocity_diff", "text_l2", "latent_l2",
               "audio_snr", "replay_snr", "replay_max", "replay_cosine", "replay_lsd", "replay_sha256",
               "trace_replay_exact", "trace_replay_max", "errors"]
     failed = False

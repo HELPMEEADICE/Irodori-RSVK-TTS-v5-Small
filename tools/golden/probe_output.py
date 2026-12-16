@@ -22,10 +22,15 @@ def main():
     args = p.parse_args()
     name = "block_all_11.f32"
     manifest = json.loads((args.extra / "manifest.json").read_text("utf8"))
-    if manifest["precision"] != "bf16" or manifest.get("step", 0):
-        p.error("expected a BF16 step 0 trace")
+    step = manifest.get("step", 0)
+    if manifest["precision"] != "bf16" or not 0 <= step < 40:
+        p.error("expected a BF16 trace of step 0 through 39")
     if not measure(args.extra / name, args.rust / name)["bitwise_file"]:
-        p.error("different block inputs, inject block_all_11 before comparison")
+        p.error("different block outputs, isolate with ablate.py --modes out_norm out_proj")
+    velocity = f"velocity_{step}.f32"
+    if "rf_out_proj" in manifest["tensors"]:
+        if not measure(args.extra / "rf_out_proj.f32", args.base / velocity)["bitwise_file"]:
+            p.error("base and extra captures disagree on selected velocity")
     if args.profile_rows and min(args.profile_rows) <= 0:
         p.error("row counts must be positive")
     args.out.mkdir(parents=True)
@@ -45,7 +50,7 @@ def main():
         output = args.out / (key + ".f32")
         x.float().cpu().contiguous().numpy().tofile(output)
         for tag, path in (("python", args.base), ("rust", args.rust)):
-            m = measure(path / "velocity_0.f32", output)
+            m = measure(path / velocity, output)
             row = dict(op=key, target=tag, different=m["different_values"],
                        max_abs=m["max_abs"], relative_l2=m["relative_l2"])
             print(row)
@@ -56,7 +61,7 @@ def main():
         def w(key):
             return model.get_tensor(key).to("cuda").bfloat16()
 
-        data = np.fromfile(args.extra / name, "<f4").reshape(2, -1, 1280)
+        data = np.fromfile(args.extra / name, "<f4").reshape(manifest["tensors"]["block_all_11"]["shape"])
         x = torch.from_numpy(data).cuda()
         norm = (x * torch.rsqrt((x * x).mean(dim=-1, keepdim=True) + 1e-5) * w("out_norm.weight")).bfloat16()
         norm.float().cpu().numpy().tofile(args.out / "rf_out_norm.f32")
