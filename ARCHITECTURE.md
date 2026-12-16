@@ -38,3 +38,9 @@ FP32 解码器按 12、10、8、2 上采样，每帧输出 1920 点，25 帧每�
 ## 9109bdc 变长缓存
 
 每次合成前推进请求序号，归还张量时记下最后使用的请求。只有应用池预留超过 2304 MiB，才尝试将至少隔一条完整请求未使用的空闲块按代次回收至 2100 MiB。同一代优先释放大块。整个过程位于前一条请求回读之后、新图捕获之前。仍有引用的缓存、上一轮仍在复用的内存不参与。2304 MiB 是启动回收的阈值，并非硬性上限。可设 IRO_POOL_TRIM=0 对照。
+
+## 参考音频的精度诊断路径
+
+9109bdc 之后的候选保持默认关闭。参考编码器的 FP32 卷积在 im2col 后、或 1×1 卷积直接投影时，经 Backend::prefer_encoder_linear 查询是否尝试 encoder_linear。只有 encoder.* 与 quantizer.in_proj 可以调用它。CUDA Lt 使用不可分段的 FP32 点积和独立偏置加法，要求零工作区。无可用计划时回到原 GPU GEMM。解码反卷积、残差链、输出卷积均不经过该接口。
+
+prefix 和 speaker 使用 12 头注意力。参考实现显式传入单条语音的全有效掩码，两后端可通过 prefer_encoder_attention 选择空 gaps 的 masked_attention，K16 分块独立于 RF 的 K8 和实际有洞的掩码。说话人摘要仅在 BF16 主模型且 IRO_SPEAKER_MEAN=1 时走 SpeakerMean，分别舍入分子、分母和商。普通 Mean 不变。IRO_HISTORY_DTYPE=1 将续写使用的最多 25 帧历史在拼接前舍入到采样张量类型，解码仍用 FP32。

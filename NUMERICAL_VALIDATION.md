@@ -72,3 +72,12 @@ a5f847c 的 tools/golden/probe_prefix.py 使用实际 13×768 单条有效 patch
 ### 9109bdc 全套重跑
 
 用 SHA256 为 `fcb64239b125be817b423e759aaeb9b80d2c28d0902277b3be984f2fda428965` 的双端发行程序另起输出目录。20 项套件、10 项额外 BF16 和 2 项长句的 run.json 均与该程序一致。20 项由 fce8c58 在每次合成前后复核。32 项共 5012 对，原阈值全部通过，未跳过。由实际结果独立生成的 [发行回归表](benchmarks/phase2-release-regression.csv) 与 [15f7524 回归表](benchmarks/phase2-regression.csv) 逐字节相同，包括相对 Python 的误差、个别追踪与生产差异以及生产 WAV 的 SHA256。两次均保留上述瞬态候选。
+
+## 参考输入和续写的后续对照
+
+[10 项逐例记录](benchmarks/phase2-encoder.csv) 基于同一批 BF16 参考输入与初始噪声，不含注入。各实验的生产及追踪 WAV 哈希均相同。以下为开发版数据，不替换发行版的 32 项验收。
+
+1. 41b7f77 的前缀专用 K16 路径。单独取证时只回灌 reference_latent，8 层前缀 79872 项、首步 12 个 block_all 共 1474560 项、40 组速度场和 41 组状态全部与 Python 逐位一致。无注入的 k16vk 同时设 IRO_VULKAN_ENCODER_K16、IRO_VULKAN_PREFIX、IRO_VULKAN_MASKED、IRO_LUFS_FMA 为 1，续写的最大误差 0.209106 超限，PCM 23.84 dB。
+2. k16wnvk 再设 IRO_VULKAN_WEIGHT=1 和 IRO_VULKAN_SNAKE=1。参考编码和续写潜变量逐位对齐，PCM 95.35 dB。ref 中剩余差异首见 speaker 的摘要行，其余 13 行相同。参考项目 model.py 的 _prepend_masked_mean_token 对分子和分母分别做 BF16 舍入。按此复算首行 768 项全同。续写的 out_proj 仅左侧 25 帧不同。参考 inference_runtime.py 的 history.to(latents) 在拼接前转换历史精度，复算 25600 项均吻合。
+3. e2e0689 的 spk2 加 IRO_SPEAKER_MEAN=1、IRO_HISTORY_DTYPE=1。Vulkan 续写最终潜变量逐位一致，PCM 104.24 dB。ref 为 38.67 dB，潜变量相对 L2 仍有 0.00950。两项通过，需更多说话人和长度覆盖。CUDA 同时启用 IRO_CUDA_ENCODER_LT、IRO_CUDA_WEIGHT_NORM、IRO_CUDA_ENCODER_K16、IRO_CUDA_PREFIX_LT、IRO_CUDA_MASKED、IRO_LUFS_FMA 及以上两个共享开关，ref 36.98 dB，续写 27.11 dB。nospan 仅关闭 IRO_CUDA_MASKED，分别 39.24 和 28.65 dB。两种组合续写均比发行版 35.23 dB 低，不能默认启用。
+4. CUDA 追踪显示续写的参考编码、前缀、静态 KV、时间表和 attention_in_0 全同。首个动态投影 Q/K/V 分别有 11、20、11 项不同，注意力原始输出相差 139 项，输出投影扩大到 3519 项。对首层 wv 的 61440 个值做独立复算，K16 单累加复现参考结果，两组交错累加复现 CUDA 结果。

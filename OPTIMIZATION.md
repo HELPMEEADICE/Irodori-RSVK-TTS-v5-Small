@@ -62,3 +62,5 @@ CUDA 指针数组 SgemmBatched 实验在复测中淘汰。五次预热、30 次�
 - C13。e5a7adf，crates/cuda。SM120 原生模块预编译见 [空缓存对照](benchmarks/phase2-cubin.csv)。首次加载约节约 1.29 秒，不计入热推理。未独立记录显存变化，默认构建不增加此镜像。
 - N04。72c05c3、e432fb6、ac855be，crates/cuda 和 crates/vulkan 的编码器权重归一化及 Vulkan Snake 舍入。算子过关，端到端有时长和速度场误差，未启用。参见 [失败明细](benchmarks/phase2-experiments.csv)。无同条件测速。
 - C14。基于 R01 的独立 BF16 GEMM 探针。M=1500/3000，N×K=1280×1280 时 cuBLAS 76.94/146.41 µs，八种零工作区 Lt 候选中最快 78.84/149.20 µs。3680×1280 为 218.83/433.87 与 218.69/429.50 µs，1280×3680 为 219.26/399.36 与 209.90/400.07 µs。A/B/A 三轮各七次，输出逐位相同，仅一组有约 4% 优势，无端到端结论，未引入 Lt 依赖。
+
+- N05。41b7f77、0cb0bae、6fb4228、b1973cf、e2e0689。修改公共 Backend、src/codec.rs、src/model.rs、src/engine.rs 及双端内核。独立区分参考编码器、有效掩码、说话人均值和左侧上下文舍入。续写 Vulkan 从 26.19 到 104.24 dB，CUDA 组合降至 27.11 dB。详见 [验证](NUMERICAL_VALIDATION.md)。默认关闭。未进行独立性能验收，零 Lt 工作区不代表进程显存无增量。
