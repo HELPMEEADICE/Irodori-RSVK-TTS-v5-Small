@@ -535,6 +535,24 @@ impl Device {
     pub(crate) fn prefer_packed_mlp(&self) -> bool {
         self.pool.borrow().backend.prefer_packed_mlp()
     }
+    pub(crate) fn packed_adaln(&self, x: &T, table: &T, index: usize) -> Result<Option<T>> {
+        if !self.pool.borrow().backend.prefer_packed_adaln() {
+            return Ok(None);
+        }
+        ensure!(
+            x.d == 1280 && index + 2 <= table.len() / 1280,
+            "invalid modulation table"
+        );
+        let y = self.empty(x.rows, x.d)?;
+        let used = self.pool.borrow_mut().backend.packed_adaln(
+            y.id(),
+            x.id(),
+            table.id(),
+            x.rows,
+            index,
+        )?;
+        Ok(used.then_some(y))
+    }
     pub(crate) fn packed_mlp(&self, x: &T, block: &str) -> Result<Option<T>> {
         let load = |suffix: &str, rows: usize, cols: usize| -> Result<T> {
             let name = format!("{block}.mlp.{suffix}");

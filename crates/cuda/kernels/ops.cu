@@ -195,6 +195,34 @@ KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int g
     }
 }
 
+// [rows,1280], one warp per row. Keep the same ten float4 reductions
+// per lane as row_norm. Only the affine result is rounded to BF16.
+__device__ __forceinline__ float affine(float x, float inv, float scale, float shift) {
+    return round_mixed(0,__fadd_rn(__fmul_rn(x*inv,scale),shift));
+}
+KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows) {
+    int row=(blockIdx.x*blockDim.x+threadIdx.x)/32, lane=threadIdx.x%32;
+    if (row>=rows) return;
+    float4 tile[10], sum={};
+    #pragma unroll
+    for(int j=0;j<10;j++) {
+        float4 v=tile[j]=x[320*row+32*j+lane];
+        sum.x+=v.x*v.x;
+        sum.y+=v.y*v.y;
+        sum.z+=v.z*v.z;
+        sum.w+=v.w*v.w;
+    }
+    float inv=rsqrtf(warp_sum(sum.x+sum.y+sum.z+sum.w)*(1.f/1280)+1e-5f);
+    #pragma unroll
+    for(int j=0;j<10;j++) {
+        int col=32*j+lane;
+        float4 s=table[320+col], t=table[col], v=tile[j];
+        y[320*row+col]=make_float4(
+            affine(v.x,inv,s.x,t.x), affine(v.y,inv,s.y,t.y),
+            affine(v.z,inv,s.z,t.z), affine(v.w,inv,s.w,t.w));
+    }
+}
+
 // ModernBERT's 768-wide LayerNorm. The first two warps each reduce
 // 256 values and the next two reduce 128, preserving ATen's row order.
 KERNEL layer768(float *y,const float *x,const float *w,int rounding) {

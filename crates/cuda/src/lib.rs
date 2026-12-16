@@ -142,6 +142,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "expand_bf16",
         "bias_round",
         "modulate",
+        "packed_adaln",
         "point",
         "gather",
         "slice_rows",
@@ -245,6 +246,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
         fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() != Ok("0"),
+        fuse_adaln: std::env::var("IRO_CUDA_ADALN").as_deref() == Ok("1"),
     }))
 }
 
@@ -255,6 +257,15 @@ struct PackedMlp {
     x: Id,
     weights: [Id; 3],
     rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PackedAdaLn {
+    out: Id,
+    x: Id,
+    table: Id,
+    rows: usize,
+    index: usize,
 }
 
 struct Joint {
@@ -270,6 +281,7 @@ struct Joint {
 }
 
 enum Fused {
+    AdaLn(PackedAdaLn),
     Mlp(PackedMlp),
     Attention(Joint),
 }
@@ -290,6 +302,7 @@ struct Cuda {
     recording: Option<Recording>,
     enable_graphs: bool,
     fold_rounds: bool,
+    fuse_adaln: bool,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     f: HashMap<&'static str, CudaFunction>,
@@ -353,6 +366,31 @@ macro_rules! launch {
 }
 
 impl Cuda {
+    fn run_adaln(&mut self, op: PackedAdaLn) -> Result<()> {
+        self.stream.context().bind_to_thread()?;
+        let PackedAdaLn {
+            out,
+            x,
+            table,
+            rows,
+            index,
+        } = op;
+        ensure!(index < 72 && index.is_multiple_of(3), "invalid AdaLN index");
+        ensure!(out != x && out != table, "overlapping AdaLN buffers");
+        let len = size(&[rows, 1280])?;
+        let y = self.fp(out, len)?;
+        let a = self.fp(x, len)?;
+        let w = self.fp(table, 72 * 1280)? + (index * 1280 * 4) as u64;
+        if self.packed.is_some_and(|(id, _)| id == out) {
+            self.packed = None;
+        }
+        if let Some(p) = &mut self.profile {
+            p.tag("AdaLN", [rows, 1280, 0]);
+        }
+        launch!(self, "packed_adaln", rows * 32, y, a, w, rows as u32);
+        Ok(())
+    }
+
     fn supports_joint_k8(&self) -> bool {
         self.sm120
             && self.mixed
@@ -950,6 +988,35 @@ impl Backend for Cuda {
         }
         Ok(true)
     }
+    fn prefer_packed_adaln(&self) -> bool {
+        self.sm120 && self.mixed && !self.fp16 && self.fuse_adaln
+    }
+    fn packed_adaln(
+        &mut self,
+        out: Id,
+        x: Id,
+        table: Id,
+        rows: usize,
+        index: usize,
+    ) -> Result<bool> {
+        if !self.prefer_packed_adaln() {
+            return Ok(false);
+        }
+        let op = PackedAdaLn {
+            out,
+            x,
+            table,
+            rows,
+            index,
+        };
+        self.run_adaln(op)?;
+        if let Some(record) = &mut self.recording {
+            record
+                .groups
+                .push((std::mem::take(&mut record.commands), Fused::AdaLn(op)));
+        }
+        Ok(true)
+    }
     fn prefer_joint_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1")
     }
@@ -1074,6 +1141,7 @@ impl Backend for Cuda {
             for (span, op) in &cmds.groups {
                 self.capture(span)?;
                 match op {
+                    Fused::AdaLn(ada) => self.run_adaln(*ada)?,
                     Fused::Mlp(mlp) => self.run_mlp(*mlp)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
                 }

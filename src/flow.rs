@@ -267,6 +267,11 @@ impl Device {
         }
     }
     fn adaln(&self, x: &T, m: &BlockMod<'_>) -> Result<T> {
+        if let BlockMod::Packed(table, index) = m {
+            if let Some(y) = self.packed_adaln(x, table, *index)? {
+                return Ok(y);
+            }
+        }
         let w = self.cached("ones", || self.put(&[1f32; 1280], 1280))?;
         let h = self.op(
             x.rows,
