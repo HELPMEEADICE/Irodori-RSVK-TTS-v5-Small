@@ -1,0 +1,2 @@
+"engine","scenario","sec","n","warmups","mean_ms","min_ms","max_ms","std_ms","first_ms","p50_ms","p95_ms","p99_ms","rf_ms","decode_ms","rtf","active_mib","reserved_mib","driver_mib","cuda_reserved_mib","rss_mib","peak_working_set_mib","retries"
+"vulkan","long","60","10","3","3608.768","3579.6179","3643.529","20.965","4743.0434000000005","3604.189","3643.529","3643.529","2783.073","821.775","0.06","1601.24","2235.76","2445.73","","267.65","2632.89","0"
