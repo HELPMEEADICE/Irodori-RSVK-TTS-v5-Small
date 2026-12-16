@@ -82,7 +82,7 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## 转置卷积前的 FP32 投影
 
-`IRO_VULKAN_UP96=1` 试验在本机 BF16 参考调度的 FP32 解码中复用 64×96 残差投影分块，仅用于四种无偏置投影。使用 `cargo test --release --offline -p iro-vulkan --lib upsample_tiles -- --ignored --nocapture` 校验原始 FP32 GEMM、特化管线和命令重放是否逐位相同。
+本机 BF16 参考调度的 FP32 解码默认复用 64×96 残差投影分块，仅用于四种无偏置投影。可用 `IRO_VULKAN_UP96=0` 禁用。使用 `cargo test --release --offline -p iro-vulkan --lib upsample_tiles -- --ignored --nocapture` 校验原始 FP32 GEMM、特化管线和命令重放是否逐位相同。
 
 ## CFG 分支注意力
 

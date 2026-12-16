@@ -125,3 +125,7 @@ nvidia-smi 每秒采样，含启动和预热。CUDA 26 样本中 57.66–80.22 �
 ## 便携版 HTTP
 
 使用 15f7524 双端包，去掉开发工具 PATH 和 IRO 环境变量，指定外部模型。tools/api/smoke.py 对每个后端启动独立本地进程，3 次预热后 10 次正式请求。2 秒固定音频，40 步，48 kHz，计时包括完整 WAV 响应接收。CUDA 首次 2007.80 ms，P50 120.33 ms，P95 121.73 ms。Vulkan 首次 1438.42 ms，P50 292.43 ms，P95 298.73 ms。详见 [HTTP 指标](benchmarks/phase2-http.csv)。每端另通过 15 个请求组合，WebSocket 验证结束、空闲、取消和超长输入，服务正常关闭。单端与双端便携包按后端比较 2 秒合成，WAV SHA256 分别一致。
+
+## Python 对照边界
+
+benchmark.py 和 probe_sdpa.py 设 IRODORI_SDPA_CUDNN=0，文本基准中观测到的 Efficient Attention 调用不外推至语音、带掩码条件或续写的 API 路径。原配置指该对照脚本保留 cuDNN 的 TF32 许可，与双 TF32 关闭的 Golden 捕获区分。Golden 使用无图推理；性能测试使用生产图。
