@@ -7,12 +7,14 @@
 // One subgroup per 16x16 output. On short sequences the wider 32x64
 // kernel launches too few subgroups to keep the GPU occupied.
 layout(local_size_x=32) in;
+layout(constant_id=0) const bool narrowTail=false;
 layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
 layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 shared uint X[128];
+shared uint W[128];
 shared float T[256];
 void main(){
     uint m=p[0],n=p[1],k=p[2];
@@ -29,13 +31,23 @@ void main(){
         // Consuming it at the end changes every MMA rounding boundary.
         // Mask the unused A half and keep the B load inside the row.
         uint stop=p[7]!=0?min(boundary,k):k;
-        uint start=min(t,k-16);
-        uint next=t+(((stop-t)&8u)!=0 ? 8u : 16u);
-        coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
+        uint start=narrowTail?t:min(t,k-16);
+        uint next=narrowTail?min(t+16,stop):t+(((stop-t)&8u)!=0 ? 8u : 16u);
+        if(!narrowTail) coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for(uint i=0;i<2;i++){
             uint r=row+i*8+lane/4;
             uint addr=i*64+lane*2;
             uint colA=start+4*(lane%4);
+            if(narrowTail) {
+                // The prefix and speaker FFNs use 1996 channels. Their
+                // final 12 columns and short K row stride require staging
+                // B instead of reading a full aligned fragment directly.
+                uint colB=col+i*8+lane/4;
+                uint idx=(colB*k+colA)/2;
+                bool valid=colB<n && colA<next;
+                W[addr]=valid?b[idx]:0u;
+                W[addr+1]=valid?b[idx+1]:0u;
+            }
             vec4 inputVal=r<m && colA>=t && colA<next?a[(r*k+colA)/4]:vec4(0.);
             uvec4 bits=floatBitsToUint(inputVal);
             uvec4 rounded=bits+0x7fffu+((bits>>16)&1u);
@@ -44,6 +56,7 @@ void main(){
             X[addr+1]=(rounded.z>>16)|(rounded.w&0xffff0000u);
         }
         subgroupBarrier();
+        if(narrowTail) coopMatLoad(w,W,0,8,gl_CooperativeMatrixLayoutColumnMajor);
         coopMatLoad(x,X,0,8,gl_CooperativeMatrixLayoutRowMajor);
         accum=coopMatMulAdd(x,w,accum);
         // Simulate split-K with on-chip partial sums. The last interval
@@ -65,7 +78,7 @@ void main(){
     coopMatStore(accum,T,0,16,gl_CooperativeMatrixLayoutRowMajor);
     subgroupBarrier();
     uint j=col+lane%16;
-    float bias=p[4]!=0?c[j]:0.;
+    float bias=p[4]!=0 && (!narrowTail || j<n)?c[j]:0.;
     [[unroll]] for(uint i=0;i<8;i++) {
         uint r=row+i*2+lane/16;
         float v=T[i*32+lane];
@@ -76,6 +89,6 @@ void main(){
         float z=v+bias;
         uint bits=floatBitsToUint(z);
         if(p[5]!=0 && !isnan(z)) z=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
-        if(r<m) y[r*n+j]=z;
+        if(r<m && (!narrowTail || j<n)) y[r*n+j]=z;
     }
 }

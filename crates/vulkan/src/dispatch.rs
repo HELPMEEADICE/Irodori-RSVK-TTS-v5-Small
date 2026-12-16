@@ -19,7 +19,8 @@ pub const JOINT: usize = 20;
 pub const ADALN: usize = 21;
 pub const UP96: usize = 22;
 pub const MASKED: usize = 23;
-pub const SHADERS: [&[u8]; 24] = [
+pub const PREFIX: usize = 24;
+pub const SHADERS: [&[u8]; 25] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -44,6 +45,7 @@ pub const SHADERS: [&[u8]; 24] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/adaln.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/residual1.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/mma16.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -98,6 +100,20 @@ fn elements(dims: &[usize]) -> Result<usize> {
 }
 
 impl Grid {
+    pub fn specialize_prefix(&mut self) -> bool {
+        let [m, n, k, mixed, bias, ..] = self.constants;
+        if self.shader != 2 || mixed != 1 || bias != 0 {
+            return false;
+        }
+        self.constants[7] = match (m, n, k) {
+            (2..=160, 1996, 768) => 0,
+            (2..=16, 768, 1996) => 256,
+            _ => return false,
+        };
+        self.shader = PREFIX;
+        self.groups = [n.div_ceil(16), m.div_ceil(16), 1];
+        true
+    }
     // Slots 4..10 carry (compact offset, omitted rows) in 16-bit halves.
     // Slot 10 remains zero for graph alias analysis.
     pub fn masked(&mut self, spans: &[(usize, usize)]) -> bool {
@@ -433,6 +449,28 @@ fn dit_interval_boundaries() {
     assert_eq!(dit_interval(177, 32, 1280), 0);
 }
 
+#[test]
+fn prefix_rows() {
+    for (m, n, k, expected) in [
+        (1, 768, 1996, None),
+        (13, 1996, 768, Some(0)),
+        (16, 768, 1996, Some(256)),
+        (13, 1995, 768, None),
+        (161, 1996, 768, None),
+    ] {
+        let mut g = Grid::for_op(
+            Op::Linear {
+                m,
+                n,
+                k,
+                bf16: true,
+            },
+            [m * n * 4, m * k * 4, n * k * 2, 0],
+        )
+        .unwrap();
+        assert_eq!(g.specialize_prefix().then_some(g.constants[7]), expected);
+    }
+}
 #[test]
 fn mask_offsets() {
     let make = || {

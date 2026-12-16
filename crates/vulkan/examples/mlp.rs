@@ -11,9 +11,14 @@ fn upload(g: &mut dyn Backend, values: &[u8]) -> Result<Id> {
     Ok(id)
 }
 
-fn compare(g: &mut dyn Backend, dir: &Path, name: &str) -> Result<usize> {
+fn compare(g: &mut dyn Backend, dir: &Path, name: &str, prefix: bool) -> Result<usize> {
     let read = |key: &str| -> Result<Vec<u8>> {
-        let path = dir.join(format!("mlp_{key}.f32"));
+        let path = if prefix {
+            let op = if key == "input" { "mlp_norm" } else { key };
+            dir.join(format!("prefix_{op}_0.f32"))
+        } else {
+            dir.join(format!("mlp_{key}.f32"))
+        };
         let bytes = fs::read(&path).with_context(|| path.display().to_string())?;
         ensure!(
             bytes.len().is_multiple_of(4)
@@ -27,10 +32,11 @@ fn compare(g: &mut dyn Backend, dir: &Path, name: &str) -> Result<usize> {
         Ok(bytes)
     };
     let gate = name == "swiglu";
+    let (width, hidden) = if prefix { (768, 1996) } else { (1280, 3680) };
     let (n, k) = match name {
-        "w2" => (1280, 3680),
-        "swiglu" => (3680, 3680),
-        _ => (3680, 1280),
+        "w2" => (width, hidden),
+        "swiglu" => (hidden, hidden),
+        _ => (hidden, width),
     };
     let x = read(match name {
         "swiglu" => "w1",
@@ -135,13 +141,14 @@ fn compare(g: &mut dyn Backend, dir: &Path, name: &str) -> Result<usize> {
 fn main() -> Result<()> {
     let arg = std::env::args_os()
         .nth(1)
-        .context("usage: mlp CAPTURE_DIR [--exact]")?;
+        .context("usage: mlp CAPTURE_DIR [--prefix] [--exact]")?;
+    let prefix = std::env::args().any(|s| s == "--prefix");
     let mut g = iro_vulkan::open(0)?;
     g.set_bf16(true);
     let mut differences = 0;
     println!("op,m,n,k,values,different,max_abs,relative_l2,median_us");
     for name in ["w1", "w3", "swiglu", "w2"] {
-        differences += compare(g.as_mut(), Path::new(&arg), name)?;
+        differences += compare(g.as_mut(), Path::new(&arg), name, prefix)?;
     }
     if std::env::args().any(|s| s == "--exact") {
         ensure!(differences == 0, "{differences} differing MLP outputs");

@@ -2,7 +2,7 @@ use super::{
     device::{Adapter, Instance},
     dispatch::{
         Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO,
-        NORM64, PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        NORM64, PACK_ROWS, PREFIX, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -349,6 +349,10 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
+                || (i == PREFIX
+                    && (!self.reference_rf
+                        || bytes.is_empty()
+                        || !option("IRO_VULKAN_PREFIX", false)))
                 || (i == MASKED
                     && (!self.reference_rf
                         || !self.efficient
@@ -388,7 +392,7 @@ impl Vulkan {
                 || (i == MLP_GATE && self.pack_gate)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
-                || matches!(i, RES7 | PROJECTION | UP96);
+                || matches!(i, RES7 | PROJECTION | UP96 | PREFIX);
             let mode = match i {
                 JOINT => 2,
                 MASKED => 4,
@@ -407,6 +411,7 @@ impl Vulkan {
                             | ADALN
                             | UP96
                             | MASKED
+                            | PREFIX
                             | MONO
                             | CONV96
                             | LAYER768
@@ -426,7 +431,7 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | PREFIX => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -1119,6 +1124,12 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
+            if self.reference_schedule()
+                && self.pipelines[PREFIX] != vk::Pipeline::null()
+                && grid.specialize_prefix()
+            {
+                return self.enqueue(grid, buffers);
+            }
             if self.reference_schedule()
                 && n == 1280
                 && k == 1280
