@@ -1,0 +1,98 @@
+use anyhow::Result;
+pub type Id = usize; // 0 means absent
+#[derive(Clone, Copy, Debug)]
+pub enum Op {
+    // activations f32, linear W [n,k] packed bf16 iff bf16=true. bias optional f32
+    Linear {
+        m: usize,
+        n: usize,
+        k: usize,
+        bf16: bool,
+    }, // x,w,bias -> y
+    Pack {
+        len: usize,
+    }, // fp32 -> packed bf16
+    Gather {
+        rows: usize,
+        d: usize,
+    }, // f32 table, u32 ids
+    Slice {
+        rows: usize,
+        stride: usize,
+        start: usize,
+        d: usize,
+    }, // contiguous d per row
+    Copy {
+        src: usize,
+        dst: usize,
+        len: usize,
+    }, // float offsets, partial output
+    Norm {
+        rows: usize,
+        d: usize,
+        groups: usize,
+        layer: bool,
+    }, // x,w: row width d, weight index i%(groups*d), eps=1e-5, layer=false RMS
+    Rope {
+        rows: usize,
+        heads: usize,
+        rot: usize,
+        theta: f32,
+        split: bool,
+        start: f32,
+        step: f32,
+    }, // x [rows,heads,64] first rot heads, pos=start+i*step, split true ModernBERT
+    Attn {
+        rows: usize,
+        keys: usize,
+        heads: usize,
+        window: usize,
+    }, // q,k,v [T,H,64] window=0 all else abs(i-j)<=window
+    Map {
+        len: usize,
+        d: usize,
+        kind: u32,
+        scale: f32,
+    }, // see below
+    Mean {
+        rows: usize,
+        d: usize,
+    }, // x [rows,d] -> [d]
+    WeightNorm {
+        rows: usize,
+        d: usize,
+    }, // v,g -> v*g/norm(v) per row
+    Im2col {
+        rows: usize,
+        input: usize,
+        channels: usize,
+        k: usize,
+        stride: usize,
+        pad: usize,
+        dilation: usize,
+    }, // x [input,C] -> [rows,C,k]
+    Col2im {
+        rows: usize,
+        input: usize,
+        channels: usize,
+        k: usize,
+        stride: usize,
+        pad: usize,
+    }, // x [input,C,k] -> [rows,C], sum over input for transpose conv
+    Transpose {
+        rows: usize,
+        d: usize,
+    }, // [rows,d] -> [d,rows]
+}
+// Map inputs a[i], b[i%d], c[i%d]. d=len for elementwise.
+// 0 a+b*scale, 1 a*b, 2 silu(a), 3 silu(a)*b, 4 gelu_exact(a)*b,
+// 5 a*sigmoid(b), 6 tanh(a), 7 a+sin(a*b)^2/(b+1e-9),
+// 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
+pub trait Backend {
+    fn alloc(&mut self, bytes: usize) -> Result<Id>;
+    fn free(&mut self, id: Id) -> Result<()>;
+    fn upload(&mut self, id: Id, data: &[u8]) -> Result<()>;
+    fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()>;
+    fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()>;
+    fn sync(&mut self) -> Result<()>;
+}

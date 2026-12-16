@@ -1,0 +1,10 @@
+[workspace]
+members = ["crates/gpu"]
+resolver = "2"
+[package]
+name = "irodori"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+iro-gpu={path="crates/gpu"}
+anyhow="1"
