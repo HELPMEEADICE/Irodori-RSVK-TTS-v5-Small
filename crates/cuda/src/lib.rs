@@ -175,7 +175,13 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             f.insert(name, module.load_function(name)?);
         }
     }
+    let reference = (major, minor) == (12, 0) && std::env::var("IRO_CUDA_RF").as_deref() == Ok("1");
     let gemm = std::env::var("IRO_CUDA_GEMM");
+    let gemm = gemm
+        .as_deref()
+        .ok()
+        .or_else(|| reference.then_some("bf16text"));
+    let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
         stream,
@@ -187,25 +193,26 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
-            gemm.as_deref(),
-            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
+            gemm,
+            Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
-        velocity: match gemm.as_deref() {
-            Ok(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => Some(lt::Velocity::new(
-                (major, minor) == (12, 0) && mode != "bf16lt",
-                mode,
-            )?),
+        velocity: match gemm {
+            Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => Some(
+                lt::Velocity::new((major, minor) == (12, 0) && mode != "bf16lt", mode)?,
+            ),
             _ => None,
         },
-        bf16_rf_bias: gemm.as_deref() == Ok("bf16bias"),
-        welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
-        legacy_gelu: std::env::var("IRO_CUDA_GELU").as_deref() == Ok("legacy"),
+        bf16_rf_bias: gemm == Some("bf16bias"),
+        reference,
+        welford: std::env::var("IRO_CUDA_WELFORD").ok().map(|v| v == "1"),
+        legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         fast_decode: (major, minor) == (12, 0)
             && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
-        flash: match std::env::var("IRO_CUDA_FLASH").as_deref() {
+        reference_flash: reference && flash.is_err(),
+        flash: match flash.as_deref() {
             Ok("1") => Some("flash64"),
             Ok("pv16") => Some("flash64_pv16"),
             Ok("efficient") => Some("flash64_efficient"),
@@ -246,7 +253,9 @@ struct Cuda {
     reuse_input: bool,
     bf16_output: bool,
     bf16_rf_bias: bool,
-    welford: bool,
+    reference: bool,
+    reference_flash: bool,
+    welford: Option<bool>,
     legacy_gelu: bool,
     sm80: bool,
     fast_decode: bool,
@@ -482,6 +491,7 @@ impl Cuda {
     ) -> Result<()> {
         if let Some(name) = self
             .flash
+            .or_else(|| (self.reference_flash && !self.fp16).then_some("flash64_k8"))
             .filter(|_| self.mixed && self.sm80 && heads <= 65535)
         {
             let name = if self.fp16 { "flash64_half" } else { name };
@@ -699,6 +709,9 @@ impl Backend for Cuda {
     }
     fn prefer_residual7(&self) -> bool {
         self.fast_decode
+    }
+    fn reference_schedule(&self) -> bool {
+        self.reference && self.mixed && !self.fp16
     }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         let enabled = match std::env::var("IRO_MONO7") {
@@ -1144,7 +1157,12 @@ impl Cuda {
                 } else {
                     self.fp(b, size(&[groups, d])?)?
                 };
-                if self.welford && layer && d == 768 && groups == 1 && w != 0 {
+                if self.welford.unwrap_or_else(|| self.reference_schedule())
+                    && layer
+                    && d == 768
+                    && groups == 1
+                    && w != 0
+                {
                     launch!(self, "layer768", rows * 256, y, x, w, rounding);
                 } else {
                     launch!(
