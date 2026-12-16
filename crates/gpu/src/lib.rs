@@ -126,6 +126,23 @@ pub trait Backend {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// FP32 Snake -> dilated 7-tap convolution -> Snake -> pointwise convolution
+    /// plus skip. Weights are [alpha0, w1, b1, alpha2, w3, b3]. Both scratch
+    /// buffers are distinct [rows,channels]. Return false before any writes
+    /// if the specialization cannot run.
+    #[allow(clippy::too_many_arguments, unused_variables)]
+    fn residual7(
+        &mut self,
+        out: Id,
+        temp: Id,
+        x: Id,
+        weights: [Id; 6],
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn driver_memory(&self) -> Option<(usize, usize)> {
         None
     }

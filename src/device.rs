@@ -649,6 +649,27 @@ impl Device {
                 .conv7_mono(out.id(), x.id(), w.id(), b.id(), x.rows)?;
         Ok(used.then_some(out))
     }
+    pub fn residual7(&self, x: &T, weights: &[T; 6], dilation: usize) -> Result<Option<T>> {
+        let [a, w, b, a2, w2, b2] = weights;
+        ensure!(
+            [a, b, a2, b2].iter().all(|v| v.len() == x.d)
+                && (w.rows, w.d) == (x.d, 7 * x.d)
+                && (w2.rows, w2.d) == (x.d, x.d),
+            "invalid residual weight shape"
+        );
+        let out = self.empty(x.rows, x.d)?;
+        let temp = self.empty(x.rows, x.d)?;
+        let used = self.pool.borrow_mut().backend.residual7(
+            out.id(),
+            temp.id(),
+            x.id(),
+            weights.each_ref().map(T::id),
+            x.rows,
+            x.d,
+            dilation,
+        )?;
+        Ok(used.then_some(out))
+    }
     pub fn conv7(&self, x: &T, w: &T, b: &T, dilation: usize) -> Result<Option<T>> {
         let out = self.empty(x.rows, x.d)?;
         let success = self.pool.borrow_mut().backend.conv7(
