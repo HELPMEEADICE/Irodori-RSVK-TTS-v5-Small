@@ -81,3 +81,13 @@ a5f847c 的 tools/golden/probe_prefix.py 使用实际 13×768 单条有效 patch
 2. k16wnvk 再设 IRO_VULKAN_WEIGHT=1 和 IRO_VULKAN_SNAKE=1。参考编码和续写潜变量逐位对齐，PCM 95.35 dB。ref 中剩余差异首见 speaker 的摘要行，其余 13 行相同。参考项目 model.py 的 _prepend_masked_mean_token 对分子和分母分别做 BF16 舍入。按此复算首行 768 项全同。续写的 out_proj 仅左侧 25 帧不同。参考 inference_runtime.py 的 history.to(latents) 在拼接前转换历史精度，复算 25600 项均吻合。
 3. e2e0689 的 spk2 加 IRO_SPEAKER_MEAN=1、IRO_HISTORY_DTYPE=1。Vulkan 续写最终潜变量逐位一致，PCM 104.24 dB。ref 为 38.67 dB，潜变量相对 L2 仍有 0.00950。两项通过，需更多说话人和长度覆盖。CUDA 同时启用 IRO_CUDA_ENCODER_LT、IRO_CUDA_WEIGHT_NORM、IRO_CUDA_ENCODER_K16、IRO_CUDA_PREFIX_LT、IRO_CUDA_MASKED、IRO_LUFS_FMA 及以上两个共享开关，ref 36.98 dB，续写 27.11 dB。nospan 仅关闭 IRO_CUDA_MASKED，分别 39.24 和 28.65 dB。两种组合续写均比发行版 35.23 dB 低，不能默认启用。
 4. CUDA 追踪显示续写的参考编码、前缀、静态 KV、时间表和 attention_in_0 全同。首个动态投影 Q/K/V 分别有 11、20、11 项不同，注意力原始输出相差 139 项，输出投影扩大到 3519 项。对首层 wv 的 61440 个值做独立复算，K16 单累加复现参考结果，两组交错累加复现 CUDA 结果。
+
+## TF32 启用前验收（2026-12-17）
+
+[首次 32 项](benchmarks/phase2-tf32-all.csv)使用允许全部卷积 TF32 的候选版。CUDA FP32 主模型的 tag 与 continuation 的 PCM 最大误差分别为 0.00192261、0.00140381，kv 的 decoder_10 相对 L2 为 0.001215885，均高于原有 0.001 门槛。记录保留，未修改阈值。
+
+[分层复测表](benchmarks/phase2-tf32-checks.csv)含 32 项、5012 对、8,567,040 个音频样本。保留首批的 Vulkan 16 项与未改动的 CUDA BF16 扩展及 60 秒 6 项，替换整组 CUDA 基础 10 项为新二进制复测。各行标明二进制 SHA，首批无 scope 字段，按实际开关补记 all / off。CUDA 显式 IRO_CUDA_TF32=1，尚未切换默认模式。32/32 通过，追踪和生产 PCM 逐位相同，不表示与 Python 逐位相同。
+
+9 项 FP32 主模型仅允许后两级残差卷积 TF32，tag、continuation 最大误差降至 0.00030518、0.00012207，kv 的 decoder_10 相对 L2 降至 0.00009862。10 项复测共 2025 个非解码张量与首次候选及严格版 SHA 一致。tag 保留 Python 同位置的正满刻度。BF16 长句对照 Python 同噪声，最终潜变量逐位相同，PCM SNR 66.883 dB、最大误差 0.002716、LSD1024 0.03532，严格 FP32 解码 SNR 98.387 dB。TF32 有清晰可测的误差，不能当作逐位兼容模式。
+
+实际抽听覆盖 TF32 长句开头、中段和末尾、参考音色、风格、交替 CFG、标签、续写及 KV 短句。对照 Python 与严格版选段，没有听到明显新增的爆音、断裂或音色变化。长句末尾听感偏短，在严格版本也存在。抽听为非盲选段，未做 MOS 或全语料听评。
