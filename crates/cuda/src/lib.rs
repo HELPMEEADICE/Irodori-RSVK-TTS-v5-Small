@@ -1261,7 +1261,7 @@ impl Cuda {
                 // with BF16 bias added *after* the GEMM epilogue rounds.
                 let rf_bias = bias != 0 && n == 32 && k == 1280;
                 let projector = bias != 0
-                    && matches!((n, k), (512, 768 | 1024) | (1024, 768))
+                    && matches!((n, k), (512, 768 | 1024) | (1024, 768) | (1280, 32))
                     && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
                 let direct = self.bf16_output
                     && bf16

@@ -23,6 +23,9 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
     // this range use the original direct BF16 projection path.
     let (tile, stages, splits) = match (n, k, rows) {
+        // Latent input projection. Even for K=32, adding two separately
+        // rounded K16 accumulators changes the subsequent bias addition.
+        (1280, 32, 2..=160) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
         // Conditioning keys and values are separate linear projections.
         // Use a single K accumulator as for the text tower projections.
         (1280, 512, 2..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
@@ -69,6 +72,17 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
         (768, 3072, 33..=64) => (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
         (768, 3072, 65..=128) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
         (768, 3072, 129..=160) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 3),
+        // Small DiT projections also need an explicit accumulator order,
+        // even when cuBLASLt does not partition K across thread blocks.
+        (1280, 1280 | 3680, 2..=16) | (3680, 1280, 2..=16) => {
+            (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0)
+        }
+        (1280, 1280 | 3680, 17..=96) | (3680, 1280, 17..=32) => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0)
+        }
+        (1280, 1280, 97..=160) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0),
+        (3680, 1280, 33..=64) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (3680, 1280, 97..=128) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
         (1280, 1280 | 3680, 161..=256) => {
             (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
         }
