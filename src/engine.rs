@@ -183,9 +183,17 @@ impl Engine {
     pub fn backend_name(&self) -> &str {
         &self.backend
     }
+    pub fn decoder_math(&self) -> &'static str {
+        self.d.decoder_math()
+    }
+    pub fn supports_decoder_tf32(&self) -> bool {
+        self.d.supports_decoder_tf32()
+    }
     pub fn info(&self) -> Value {
         let mut info = json!({"host":rss(),"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":self.d.dtype(),"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
         info["codec_math"] = json!(self.d.decoder_math());
+        info["decoder_tf32_supported"] = json!(self.supports_decoder_tf32());
+        info["decoder_tf32_scope"] = json!(self.d.decoder_scope());
         #[cfg(feature = "cuda")]
         if self.backend == "cuda" {
             if let Ok(m) = iro_cuda::memory(self.index) {
@@ -435,6 +443,8 @@ impl Engine {
         self.last = json!({"tile":tile,"decode_extra":decode_extra,"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
         let window = self.d.decoder_window(tile);
         self.last["decoder_window"] = json!(window);
+        self.last["codec_math"] = json!(self.d.decoder_math());
+        self.last["decoder_tf32_scope"] = json!(self.d.decoder_scope());
         let limit = if window > 0 {
             window
         } else {

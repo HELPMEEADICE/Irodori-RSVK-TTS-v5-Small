@@ -18,7 +18,7 @@ struct Opt {
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
     /// Decoder GEMM math. TF32 is CUDA only, with FP32 accumulation and storage.
-    #[arg(long, global = true, value_parser = ["fp32", "tf32"])]
+    #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32"])]
     decoder_math: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
     budget_mib: usize,
@@ -144,18 +144,30 @@ fn main() -> Result<()> {
         o.tile,
         o.trace,
     )?;
-    let decoder = match o.decoder_math.as_deref() {
+    let config_math = || match model.get("decoder_math") {
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("model.decoder_math must be a string")),
+        None => Ok("fp32"),
+    };
+    let requested = match o.decoder_math.as_deref() {
         Some(mode) => mode,
-        None if e.backend_name() != "cuda" => model["decoder_math"].as_str().unwrap_or("fp32"),
+        None if e.backend_name() != "cuda" => config_math()?,
         None => match std::env::var("IRO_CUDA_TF32").as_deref() {
             Ok("1") => "tf32",
             Ok("0") => "fp32",
-            Err(std::env::VarError::NotPresent) => model["decoder_math"].as_str().unwrap_or("fp32"),
+            Err(std::env::VarError::NotPresent) => config_math()?,
             _ => anyhow::bail!("IRO_CUDA_TF32 must be 0 or 1"),
         },
     };
-    ensure!(matches!(decoder, "tf32" | "fp32"), "invalid decoder_math");
-    e.set_decoder_tf32(decoder == "tf32")?;
+    let enabled = match requested {
+        "auto" => e.supports_decoder_tf32(),
+        "tf32" => true,
+        "fp32" => false,
+        _ => anyhow::bail!("invalid model.decoder_math"),
+    };
+    e.set_decoder_tf32(enabled)?;
+    let decoder = e.decoder_math();
     eprintln!(
         "setup {:.2} ms (weights loaded on demand), decoder math {decoder}",
         e.setup_ms

@@ -298,6 +298,12 @@ pub trait Backend {
     fn supports_decoder_tf32(&self) -> bool {
         false
     }
+    fn set_decoder_tf32_scope(&mut self, _scope: &'static str) -> Result<()> {
+        anyhow::bail!("TF32 decoder is not supported on this backend")
+    }
+    fn decoder_tf32_scope(&self) -> &'static str {
+        "off"
+    }
     /// Change only the decoder's eligible FP32 matrix multiplications.
     /// Implementations must not change stored data or the RF math mode.
     fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {

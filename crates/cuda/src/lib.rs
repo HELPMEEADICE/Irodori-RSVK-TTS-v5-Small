@@ -258,6 +258,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         sm80: major >= 8,
         sm120,
         decoder_tf32: DecoderTf32::Off,
+        default_tf32: DecoderTf32::All,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
@@ -369,6 +370,32 @@ enum DecoderTf32 {
 }
 
 impl DecoderTf32 {
+    fn parse(scope: &str) -> Result<Self> {
+        Ok(match scope {
+            "7" => Self::Conv7,
+            "71" => Self::Residual,
+            "71u" => Self::Upsample,
+            "late" => Self::Late,
+            "late7" => Self::Late7,
+            "late96" => Self::Late96,
+            "all" => Self::All,
+            _ => anyhow::bail!(
+                "TF32 scope (IRO_CUDA_TF32_OPS) must be 7, 71, 71u, late, late7, late96 or all"
+            ),
+        })
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Conv7 => "7",
+            Self::Residual => "71",
+            Self::Upsample => "71u",
+            Self::Late => "late",
+            Self::Late7 => "late7",
+            Self::Late96 => "late96",
+            Self::All => "all",
+        }
+    }
     fn conv7(self, channels: usize) -> bool {
         match self {
             Self::Off => false,
@@ -449,6 +476,7 @@ struct Cuda {
     sm80: bool,
     sm120: bool,
     decoder_tf32: DecoderTf32,
+    default_tf32: DecoderTf32,
     fast_decode: bool,
     mixed: bool,
     fp16: bool,
@@ -1177,6 +1205,15 @@ impl Backend for Cuda {
     fn supports_decoder_tf32(&self) -> bool {
         self.sm80 && std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() != Ok("0")
     }
+    fn set_decoder_tf32_scope(&mut self, scope: &'static str) -> Result<()> {
+        // Choose the default for the next enable without mutating any
+        // active dispatches or a graph already captured in this scope.
+        self.default_tf32 = DecoderTf32::parse(scope)?;
+        Ok(())
+    }
+    fn decoder_tf32_scope(&self) -> &'static str {
+        self.decoder_tf32.name()
+    }
     fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             ensure!(
@@ -1190,16 +1227,9 @@ impl Backend for Cuda {
         }
         let mode = if enabled {
             match std::env::var("IRO_CUDA_TF32_OPS").as_deref() {
-                Ok("7") => DecoderTf32::Conv7,
-                Ok("71") => DecoderTf32::Residual,
-                Ok("71u") => DecoderTf32::Upsample,
-                Ok("late") => DecoderTf32::Late,
-                Ok("late7") => DecoderTf32::Late7,
-                Ok("late96") => DecoderTf32::Late96,
-                Ok("all") | Err(std::env::VarError::NotPresent) => DecoderTf32::All,
-                _ => anyhow::bail!(
-                    "IRO_CUDA_TF32_OPS must be 7, 71, 71u, late, late7, late96 or all"
-                ),
+                Ok(scope) => DecoderTf32::parse(scope)?,
+                Err(std::env::VarError::NotPresent) => self.default_tf32,
+                Err(_) => anyhow::bail!("invalid IRO_CUDA_TF32_OPS"),
             }
         } else {
             DecoderTf32::Off

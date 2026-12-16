@@ -157,6 +157,7 @@ pub(crate) struct ScheduleCache {
 }
 pub struct Device {
     decoder_tf32: bool,
+    decoder_scope: &'static str,
     pub(crate) early_release: bool,
     stages: Option<RefCell<BTreeMap<&'static str, (usize, f64)>>>,
     pool: Rc<RefCell<Pool>>,
@@ -221,6 +222,7 @@ impl Device {
         }
         Ok(Self {
             decoder_tf32: false,
+            decoder_scope: "off",
             early_release: std::env::var("IRO_EARLY_RELEASE")
                 .map_or_else(|_| bf && backend.reference_schedule(), |v| v == "1"),
             stages: (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1"))
@@ -301,15 +303,28 @@ impl Device {
         self.dtype() == "bf16" && self.pool.borrow().backend.reference_schedule()
     }
     pub fn configure_decoder(&mut self, tf32: bool) -> Result<()> {
-        if tf32 {
+        self.decoder_scope = if tf32 {
             let mut pool = self.pool.borrow_mut();
+            // The FP32 main-model contract has tighter waveform limits.
+            pool.backend
+                .set_decoder_tf32_scope(if self.bf { "all" } else { "late" })?;
             pool.backend.set_decoder_tf32(true)?;
             let supported = pool.backend.decoder_tf32();
+            let scope = pool.backend.decoder_tf32_scope();
             pool.backend.set_decoder_tf32(false)?;
             ensure!(supported, "TF32 decoder unavailable");
-        }
+            scope
+        } else {
+            "off"
+        };
         self.decoder_tf32 = tf32;
         Ok(())
+    }
+    pub fn decoder_scope(&self) -> &'static str {
+        self.decoder_scope
+    }
+    pub fn supports_decoder_tf32(&self) -> bool {
+        self.pool.borrow().backend.supports_decoder_tf32()
     }
     pub fn decoder_math(&self) -> &'static str {
         if self.decoder_tf32 {
