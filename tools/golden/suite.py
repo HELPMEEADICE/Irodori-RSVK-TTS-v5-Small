@@ -1,10 +1,12 @@
 """Run with compare-suite.ps1. Dev-only subprocesses, always one GPU client at a time."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import re
 import subprocess
 import sys
 from tempfile import mkdtemp
@@ -46,6 +48,34 @@ def write(path, obj):
 def digest(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def run_metadata(args, backends, jobs):
+    # Keep local paths and unrelated environment variables out of run.json.
+    # Only record project switches named in the runtime source, not user secrets.
+    root = HERE.parents[1]
+    keys = {"CUDA_VISIBLE_DEVICES", "CUDA_MODULE_LOADING", "CUDA_FORCE_PTX_JIT",
+            "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE", "IRODORI_SDPA_CUDNN",
+            "IRODORI_SDPA_BUCKETS", "IRODORI_ATTENTION_BACKEND"}
+    for directory in ("src", "crates/cuda/src", "crates/vulkan/src"):
+        for source in (root / directory).rglob("*.rs"):
+            keys.update(re.findall(r'"(IRO_[A-Z0-9_]+)"', source.read_text("utf8")))
+    flags = {key: os.environ[key] for key in sorted(keys) if key in os.environ}
+    if "IRO_INJECT_DIR" in flags:
+        flags["IRO_INJECT_DIR"] = "<set>"
+    references = {}
+    for case in args.cases:
+        manifest = jobs[case][0] / "manifest.json"
+        m = json.loads(manifest.read_text("utf8"))
+        references[case] = dict(manifest_sha256=digest(manifest), torch=m.get("torch"),
+                                dtype=m["args"]["precision"], noise_sha256=m["tensors"]["noise"]["sha256"],
+                                wav_sha256=m["wav_sha256"], matmul_tf32=m["matmul_tf32"],
+                                cudnn_tf32=m["cudnn_tf32"])
+    return dict(started_utc=datetime.now(timezone.utc).isoformat(), exe_sha256=digest(args.exe),
+                suite_sha256=digest(HERE / "suite.py"), backends=backends, cases=list(references),
+                steps=STEPS, seed=SEED, replay=args.replay, limits=LIMITS, flags=flags,
+                host=dict(system=platform.system(), version=platform.version(), machine=platform.machine(),
+                          python=platform.python_version()), references=references)
 
 
 def run(cmd, plan=False, log=None):
@@ -251,8 +281,21 @@ def main():
         directory = Path(mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=args.out))
     else:
         directory = args.out / "plan"
+    jobs = captures(args, directory)
+    if not args.plan:
+        metadata = run_metadata(args, backends, jobs)
+        write(directory / "run.json", metadata)
+
+    def synth(command, log):
+        # A release rebuild during a long suite must not mix results from two binaries.
+        if not args.plan and digest(args.exe) != metadata["exe_sha256"]:
+            raise ValueError("executable SHA256 changed during suite")
+        run(command, args.plan, log)
+        if not args.plan and digest(args.exe) != metadata["exe_sha256"]:
+            raise ValueError("executable SHA256 changed during synthesis")
+
     results = {}
-    for case, (ref, rust, _) in captures(args, directory).items():
+    for case, (ref, rust, _) in jobs.items():
         if case not in args.cases:
             continue
         for backend in backends:
@@ -262,10 +305,9 @@ def main():
                 dst.mkdir()
             cmd = [*rust, "--backend", backend]
             try:
-                run([*cmd, "--tile", 0, "--trace", dst, "--output", dst / "audio.wav"],
-                    args.plan, dst / "stats.json")
+                synth([*cmd, "--tile", 0, "--trace", dst, "--output", dst / "audio.wav"], dst / "stats.json")
                 if args.replay:
-                    run([*cmd, "--output", dst / "replay.wav"], args.plan, dst / "replay-stats.json")
+                    synth([*cmd, "--output", dst / "replay.wav"], dst / "replay-stats.json")
                 if not args.plan:
                     results[key] = compare(case, ref, dst, args.replay, backend)
                 run([sys.executable, "-B", HERE / "audio.py", ref / "audio.wav", dst / "audio.wav",
