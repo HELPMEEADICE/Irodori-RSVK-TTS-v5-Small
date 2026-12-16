@@ -14,7 +14,13 @@ def main():
     parser.add_argument("--base", required=True, type=Path, help="existing capture.py output")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
+    parser.add_argument("--step", type=int, default=0, help="zero-based RF step for block and SDPA traces")
+    parser.add_argument("--rf-mlp", type=int, help="export inputs, weights and outputs for one RF MLP block")
     args = parser.parse_args()
+    if not 0 <= args.step < 40:
+        parser.error("--step must be between 0 and 39")
+    if args.rf_mlp is not None and not 0 <= args.rf_mlp < 12:
+        parser.error("--rf-mlp must be between 0 and 11")
     root = args.reference.resolve()
     if args.out.resolve().is_relative_to(root) or args.out.exists():
         parser.error("choose a new output directory outside the reference tree")
@@ -61,7 +67,7 @@ def main():
     def trace_sdpa(query, key, value, attn_mask=None, *a, **kw):
         nonlocal text_layers, rf_layers
         y = sdpa(query, key, value, attn_mask, *a, **kw)
-        if query.shape[1] == 20 and rf_layers < 12:
+        if query.shape[1] == 20 and len(times) == args.step + 1 and rf_layers < 12:
             # RF uses an additive mask with inactive placeholder conditions.
             # Compact only the fully masked keys, preserving the active order.
             valid = attn_mask[0, 0, 0] == 0
@@ -80,12 +86,12 @@ def main():
 
     def trace_block(i):
         def before(_, inputs):
-            if len(times) == 1:
+            if len(times) == args.step + 1:
                 save(f"attention_in_{i}", inputs[0])
                 for name, t in zip("kv", inputs[3][:2], strict=True):
                     save(f"kv_{i}_text_{name}", t[0])
         def after(_, inputs, output):
-            if len(times) == 1:
+            if len(times) == args.step + 1:
                 save(f"block_all_{i}", output)
         return before, after
 
@@ -126,6 +132,28 @@ def main():
         timesteps.append(inputs[0][0])
         times.append(output[0])
 
+    def trace_output(module, inputs, output):
+        if len(times) == args.step + 1:
+            save("rf_out_norm" if module is model.out_norm else "rf_out_proj", output)
+
+    model.out_norm.register_forward_hook(trace_output)
+    model.out_proj.register_forward_hook(trace_output)
+    if args.rf_mlp is not None:
+        mlp = model.blocks[args.rf_mlp].mlp
+
+        def trace_mlp(module, inputs, output):
+            if len(times) != args.step + 1:
+                return
+            if module is mlp.w1:
+                save("mlp_input", inputs[0])
+            if module is mlp.w2:
+                save("mlp_swiglu", inputs[0])
+            name = "w1" if module is mlp.w1 else "w2" if module is mlp.w2 else "w3"
+            save("mlp_" + name + "_weight", module.weight)
+            save("mlp_" + name, output)
+
+        for layer in (mlp.w1, mlp.w2, mlp.w3):
+            layer.register_forward_hook(trace_mlp)
     model.cond_module.register_forward_hook(trace_time)
     sample = generation.sample_euler_rf_cfg
 
@@ -147,7 +175,7 @@ def main():
     save("modulations", torch.stack(mods).view(40, 72, 1280).transpose(0, 1))
     (args.out / "manifest.json").write_text(json.dumps(dict(tensors=tensors,
         cfg_rows=[base["tensors"][f"t_{i}"]["shape"][0] for i in range(40)],
-        torch=torch.__version__, precision=opts["precision"]), indent=2), "utf8")
+        step=args.step, rf_mlp=args.rf_mlp, torch=torch.__version__, precision=opts["precision"]), indent=2), "utf8")
     print(f"Verified base noise, latent, audio. Wrote {len(tensors)-3} additional tensors to {args.out}")
 
 

@@ -103,6 +103,7 @@ $extra = "golden/phase2/rf-bf16"
 |---|---|
 | baseline、embedding、text、text_layers | 不注入、初始嵌入、编码后文本、各层入口 |
 | text_qkv、text_y、attn_qkv | 每层文本 QKV、文本 SDPA 输出、RF 首步主分支 QKV |
+| text_norm、text_norm_y | 文本每层两处 LayerNorm，再加文本 SDPA 输出。需要带 `--text-mlp` 的补充追踪 |
 | timestep、time、mods、kv、kv_mods | 正余弦、时间嵌入、调制表、文本 KV、KV 和调制表 |
 | steps、step_inputs、velocity | 每步状态、再补齐 KV 和调制表、每步状态与原始速度 |
 | blocks、attention | 首步所有块输入及 KV 和调制表、首步注意力输入及 KV |
@@ -151,3 +152,24 @@ $extra = "golden/phase2/rf-bf16"
 | 时间嵌入及 AdaLN 表 | 按原每步 CFG 行数重组 | 0 / 153600 和 0 / 3686400 |
 
 最后一行按 Python 捕获的 `t_i` 张量形状选取各步结果，本组前 20 步各 2 行、后 20 步各 1 行。新捕获在 `manifest.json` 的 `cfg_rows` 中保留实际行数，投影脚本据此输出 `cfg` 行。该结果只证明这台机器和这批输入的逐位一致性，切换设备、库版本或投影形状后需重新核验。Rust 的 `bf16out` 候选用相同的首层输入得到 V 投影 69 个不同值，时间嵌入 49 个，调制表 3416 个，行数以外仍有库算法、偏置处理和舍入差异待分离。
+
+### 首处偏差定位
+
+`compare.py` 在比较相同长度的有限值时，额外记录逐位不同的值数 `different_values` 和第一处偏差 `first_difference`，索引从零开始。PCM 以解码后的 FP32 值比较，文件 SHA256 另报。对三句 BF16 的文字分支，先用相同 QKV 对照，再比较邻接层的前后输出。以下是上述同卡样本的不同阶段追踪。
+
+1. CUDA Efficient 归约将第一层 SDPA 的 3166 个差异降至零，随后首个差异出现在 MLP 输出投影，10752 个元素中有 3450 个不同。改用直接 BF16 输出后，该层的 10752 个值逐位一致。
+2. K8 注意力和直接 BF16 输出同时启用时，编号 0–3 的文本块均逐位一致。第 4 层注意力前的 LayerNorm 仅索引 6675 不同，Python 为 −0.236328125，Rust 为 −0.2353515625。随后 QKV 有 59 个偏差，SDPA 输出有 85 个，MLP 输入投影有 8448 个。只注入 Python 文本编码输出后，两端三个时长块、token logits 和总时长均逐位一致。
+3. [PyTorch 2.10 的 CUDA LayerNorm](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L172-L229) 采用向量化 Welford 归约。e70251c 实验把首个偏差推迟到第 10 层的 MLP 归一化，仅索引 8399 不同。首步联合 CFG 投影的主分支动态 Q/K/V 各 226560 个值均逐位相同，条件 KV 仍受上游文本差异影响。
+4. e41efad 修正跨 warp 合并时的乘加顺序。4f85a54 阶段启用 K8、直接 BF16 输出、Welford、联合 CFG、按 CFG 行数计算的时间表与 BF16 步长后，25 个文本块输出、两处时间表、首步所有 RF 块输出均逐位一致。GeGLU 仍有 7 个内部差异，未传播到块输出。自动时长与 Python 一致，为 177.433422 帧。最终速度投影仍差 3791 / 11328，该组生产 WAV 仅 8.19 dB，保留超限。
+
+### 偏置先后与指定步追踪
+
+~~~powershell
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $base --out golden/phase2/ffn-bf16 --rf-mlp 0
+& $py -B -X utf8 tools/golden/probe_projection.py --models "$ref/models" --trace golden/phase2/ffn-bf16 --out golden/phase2/bias --bias
+& $py -B -X utf8 tools/golden/probe_output.py --models "$ref/models" --base $base --extra golden/phase2/ffn-bf16 --rust $rustTrace --out golden/phase2/outproj
+~~~
+
+最后一条命令要求 `$rustTrace` 指向首步 `block_all_11` 与 Python 逐位一致的追踪目录。若需隔离上游影响，先注入相同的前级输入并确认块输出一致。`capture_rf.py --step N` 支持选择第 0 至 39 步的 RF 注意力和整块追踪，仍执行全部 40 步。默认第 0 步。另存 `rf_out_norm` 和 `rf_out_proj` 供定位。可选 `--rf-mlp N` 导出指定块的三组线性权重、输入、输出和 SwiGLU 结果，按 FP32 展开原 BF16 值。该选项生成的权重仅作本机开发诊断，禁止提交或分发。
+
+相同 BF16 三句输入的实测结果显示，不同层的偏置处理无法共用一种规则。AdaLN 升维按原 CFG 行数、FP32 加偏置后再转 BF16，与参考 3686400 个值全部一致。若在偏置前先转 BF16，则差 265410 个。首步 RF 输出的矩阵则为 354 × 1280 乘 1280 × 32。在 PyTorch 开启 BF16 低精度归约许可时，`F.linear`、带向量偏置的 `addmm`、直接 BF16 输出的 `mm` 再加 BF16 偏置都与参考速度逐位一致。保留 FP32 输出再加偏置与当时的 Rust 结果逐位一致。将 FP32 输出先转 BF16 再加偏置仍差 2164 个值。投影脚本记录归约许可和实测结果，不能据此断定 cuBLAS 选择了哪种内部算法。

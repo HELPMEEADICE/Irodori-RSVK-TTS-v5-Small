@@ -159,6 +159,8 @@ def main():
     extra = {}
     if args.extra:
         extra = json.loads((args.extra / "manifest.json").read_text("utf8"))
+        if extra.get("step", 0) or int(os.environ.get("IRO_TRACE_STEP", "0")):
+            p.error("multi-stage ablation requires step 0 traces")
         for name in ("noise", "latent", "audio"):
             if base["tensors"][name]["sha256"] != extra["tensors"][name]["sha256"]:
                 p.error("inconsistent base and extra captures")

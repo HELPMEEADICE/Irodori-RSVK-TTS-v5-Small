@@ -11,6 +11,8 @@ def main():
     p.add_argument("--trace", required=True, type=Path, help="BF16 capture_rf.py directory")
     p.add_argument("--rust", type=Path, help="optional matching Rust trace for additional comparisons")
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--bias", action="store_true",
+                   help="also compare separate FP32/BF16 bias against the reference projection")
     args = p.parse_args()
     import torch
     import torch.nn.functional as F
@@ -18,8 +20,8 @@ def main():
     from safetensors import safe_open
 
     manifest = json.loads((args.trace / "manifest.json").read_text("utf8"))
-    if manifest["precision"] != "bf16":
-        p.error("expected BF16")
+    if manifest["precision"] != "bf16" or manifest.get("step", 0):
+        p.error("expected a BF16 step 0 trace")
     args.out.mkdir(parents=True)
     torch.backends.cuda.matmul.allow_tf32 = False
     rows = []
@@ -125,6 +127,35 @@ def main():
         if cfg:
             report("mod", "cfg", "modulations", torch.stack(
                 [mod_outputs[n][:, i] for i, n in enumerate(cfg)], dim=1))
+        if args.bias:
+            if not cfg:
+                p.error("bias experiments require a trace with cfg_rows")
+            for packed in (False, True):
+                parts = {"fp32": [], "bf16": []}
+                for i in range(12):
+                    for branch in ("attention", "mlp"):
+                        for name, piece in zip(("shift", "scale", "gate"), table.chunk(3, dim=1), strict=True):
+                            prefix = f"blocks.{i}.{branch}_adaln.{name}"
+                            down = weights(prefix + "_down.weight")
+                            up = weights(prefix + "_up.weight")
+                            bias = weights(prefix + "_up.bias")
+
+                            def separated(x):
+                                z = F.linear(F.silu(x), down)
+                                hi = torch.mm(z, up.t(), out_dtype=torch.float32)
+                                return (hi + bias.float()).bfloat16(), hi.bfloat16() + bias
+
+                            if packed:
+                                values = separated(piece)
+                            else:
+                                outputs = [separated(t.repeat(n, 1)) for n, t in zip(cfg, piece, strict=True)]
+                                values = [torch.stack([v[j][0] for v in outputs]) for j in range(2)]
+                            for key, residual in zip(parts, values, strict=True):
+                                z = residual + piece
+                                parts[key].append(1 + z if name == "scale" else z.tanh() if name == "gate" else z)
+                for key, outputs in parts.items():
+                    shape = "m40" if packed else "cfg"
+                    report("mod", f"{shape}-bias-{key}", "modulations", torch.stack(outputs))
 
     with (args.out / "results.csv").open("x", encoding="utf8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))

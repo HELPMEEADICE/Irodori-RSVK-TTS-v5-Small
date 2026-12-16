@@ -470,8 +470,14 @@ impl Device {
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg =
             self.dtype() == "bf16" && std::env::var("IRO_BATCH_CFG").as_deref() == Ok("1");
+        let trace_step = if self.trace.is_some() {
+            Some(std::env::var("IRO_TRACE_STEP").map_or(Ok(0), |value| value.parse::<usize>())?)
+        } else {
+            None
+        };
         let mut recorded = None;
         for (step, pair) in ts.windows(2).enumerate() {
+            let detail = trace_step == Some(step);
             if step > 0 && !s.context_kv_cache && s.speaker_kv_scale.is_none() {
                 kv = self.contexts(c, speaker_noise.as_ref())?
             }
@@ -504,7 +510,7 @@ impl Device {
                 self.graph_begin()
             }
             let projected = self.linear(&z, "in_proj")?;
-            if step == 0 {
+            if detail {
                 self.dump("time", &time)?;
                 self.dump("in_proj", &projected)?
             }
@@ -523,7 +529,7 @@ impl Device {
                     fused,
                 )?;
                 let h = self.adaln(&x, &m)?;
-                if step == 0 && self.trace.is_some() {
+                if detail {
                     self.dump(&format!("attention_in_{i}"), &h)?;
                 }
                 let parts: Vec<_> = (0..count)
@@ -548,7 +554,7 @@ impl Device {
                             .collect::<Vec<_>>()
                     })
                     .collect();
-                let trace_layer = (step == 0 && self.trace.is_some()).then_some(i);
+                let trace_layer = detail.then_some(i);
                 let att = if batch_cfg && count > 1 {
                     let att = self.cfg_joint(
                         &h,
@@ -579,7 +585,7 @@ impl Device {
                             trace_layer.filter(|_| j == 0),
                         )?);
                     }
-                    if step == 0 {
+                    if detail {
                         self.dump(&format!("attention_{i}"), &a[0])?
                     }
                     if count == 1 {
@@ -597,12 +603,20 @@ impl Device {
                     fused,
                 )?;
                 x = self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))?;
-                if step == 0 && self.trace.is_some() {
+                if detail {
                     self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?;
                     self.dump(&format!("block_all_{i}"), &x)?;
                 }
             }
-            let all = self.linear(&self.norm(&x, "out_norm", false)?, "out_proj")?;
+            let normalized = self.norm(&x, "out_norm", false)?;
+            if detail {
+                self.dump("rf_out_norm", &normalized)?;
+            }
+            let all = self.linear(&normalized, "out_proj")?;
+            drop(normalized);
+            if detail {
+                self.dump("rf_out_proj", &all)?;
+            }
             self.dump(&format!("velocity_{step}"), &all)?;
             let full = if count == 1 {
                 all.clone()
