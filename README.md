@@ -1,6 +1,10 @@
 # Irodori RSVK TTS v5 Small
 
-**第二阶段实测**　在 RTX 5080 Laptop 上，Windows x64 发行版 `9109bdc` 生成固定 60 秒长句的中位耗时为 CUDA 1.766 秒、Vulkan 2.992 秒。BF16 主模型、FP32 DACVAE、40 步、48 kHz，不剪尾。各预热 3 次测 10 次，计至完整波形回读。八档长度和百次混合测试使用前一冻结版 `15f7524`。见 [性能与显存](PROFILING.md)、[优化记录](OPTIMIZATION.md) 和 [同噪声验证](NUMERICAL_VALIDATION.md)。其他设备按能力选择原生 GPU 路径，速度和误差可能不同。
+**默认解码**　`model.decoder_math` 默认是 `auto`。支持 TF32 的 NVIDIA CUDA 设备会自动使用 TF32 乘法，保留 FP32 累加和存储。Vulkan、较早 CUDA 设备和设置了 `NVIDIA_TF32_OVERRIDE=0` 的环境使用严格 FP32。旧配置若写了 `fp32` 会继续生效，改成 `auto` 即可启用自动选择。
+
+**切换方式**　给合成、服务或基准命令加 `--decoder-math fp32` 可恢复严格解码，加 `--decoder-math auto` 可覆盖旧配置。显式 `--decoder-math tf32` 在不支持时返回错误。优先顺序为命令行、CUDA 环境变量 `IRO_CUDA_TF32=0/1`、配置文件。通过启动日志、`/healthz` 或推理统计的 `codec_math` 和 `decoder_tf32_scope` 核查实际选择。主模型 BF16 允许全部适用的解码卷积使用 TF32，主模型 FP32 只对后两级残差卷积启用。若要两者都用严格 FP32，请同时指定 `--dtype fp32 --decoder-math fp32`。
+
+**第二阶段实测**　Windows x64、RTX 5080 Laptop、BF16、40 步、48 kHz、不剪尾，固定 60 秒长句，预热 3 次测 10 次，计至完整波形回读。[发行代码 `01420b1`](benchmarks/phase2-tf32-auto.csv) 的 CUDA 自动 TF32 中位 1.475 秒，Vulkan 严格 FP32 中位 2.952 秒。此前严格 FP32 解码版 `9109bdc` 的 CUDA 为 1.766 秒。TF32 对照 Python 同噪声长句的 PCM SNR 为 66.88 dB，存在可测的波形差异。见[性能与显存](PROFILING.md)、[优化记录](OPTIMIZATION.md)和[同噪声验证](NUMERICAL_VALIDATION.md)。
 
 Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 Vulkan 构建的同一条推理路径。运行时无需 Python、PyTorch、网络或权重转换程序。Windows x64 为本次验证平台。当前性能与误差见 [PERFORMANCE.md](PERFORMANCE.md)，实现范围见 [PROGRESS.md](PROGRESS.md)。
 
@@ -38,7 +42,7 @@ models/
 
 ## 推理选项
 
-- 默认 BF16 主模型、FP32 编解码、40 步 RF、独立 CFG、线性调度。可选 `--dtype fp32` 或 `--dtype fp16`。CUDA SM75 混合精度使用 FP16。统计输出的 dtype 表示实际精度。所有模型算子都在 GPU 上执行。
+- 默认 BF16 主模型、FP32 编码、自动选择解码乘法精度、40 步 RF、独立 CFG、线性调度。可选 `--dtype fp32` 或 `--dtype fp16`。CUDA SM75 混合精度使用 FP16。统计输出的 dtype 表示实际精度。所有模型算子都在 GPU 上执行。
 - 不指定秒数时走时长预测。默认检测末尾平坦 latent。固定长度回归请同时使用 `--seconds 60 --no-trim`。每帧 1,920 点，每秒 25 帧，单段上限 60 秒。续写须同时提供 `--continuation-wav` 和 `--original-text`，保留至少 1 秒的历史位置预算。
 - 支持多次传入 `--reference-audio`、声音描述 `--voice-caption`、风格 `--style-caption`。优先使用单声道 WAV 或 FLAC。MP3、Ogg Vorbis、M4A/AAC 取决于容器及编码，AAC 可能保留编码延迟与尾部填充。
 - `--steps` 指定步数。`--params` 接收其他采样字段的 JSON，例如 `'{"cfg_scale_text":3.0,"duration_scale":1.1}'`。`--noise` 只接收与目标帧数匹配的小端 FP32 原始矩阵 [T,32]。同一整数种子不保证跨驱动逐位相同。

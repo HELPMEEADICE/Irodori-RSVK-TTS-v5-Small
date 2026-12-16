@@ -124,3 +124,7 @@ Intel RaptorLake-S Mobile 使用通用着色器、tile 2048 和外部噪声，�
 两轮 A 比 B 总时间低 18.2% 和 16.6%，解码用时低 46.3% 和 45.4%。相对同机 Python 允许 cuDNN TF32 的 1684.817 ms，分别少 13.2% 和 11.6%，Python 与 Rust 并非交错同轮。两次中位数均低于 1.5 秒，A2 的 P95 超出 0.889 ms。应用池活跃增加 3.08 MiB、预留减少 3.45 MiB。CUDA 默认池预留均为 2048 MiB，不与应用池或驱动值相加。GPU 峰温依次为 75.75、81.72 和 83.72 °C。详见 [A/B/A](benchmarks/phase2-tf32-aba.csv)、[温度和频率](benchmarks/phase2-tf32-sensors.csv) 和 [同噪声结果](benchmarks/phase2-tf32-numerics.csv)。
 
 另用标准短文本进行八档独立长度计时，1、2、5、10、20、30、45、60 秒对应中位数为 78.677、100.826、166.817、274.920、500.162、716.033、1096.552、1484.515 ms。混合 100 次与 31 至 60 秒逐秒递增的 30 次均无重试，应用池预留峰值 2155.12 / 2351.05 MiB。详见[矩阵](benchmarks/phase2-tf32-matrix.csv)。6 GiB 限制为应用软件预算，未在物理 6 GiB 显卡复测。
+
+## 自动选择模式发行复测
+
+01420b1 双后端 Windows 包未传精度开关，在 RTX 5080 Laptop 上报告 codec_math=tf32、decoder_tf32_scope=all。60 秒长句中位 1475.414 ms，P95 1479.473 ms，RF 1118.001 ms，解码 356.888 ms。相对本次重跑的 71b3ee8 CUDA 3362.029 ms 缩短 56.1%，相对同机 Python 默认 1684.817 ms 缩短 12.4%。预热前首轮 3553.890 ms，设备初始化另计。应用池活跃 / 预留 1512.19 / 1960.66 MiB，驱动查询 3326.75 MiB。见[自动模式](benchmarks/phase2-tf32-auto.csv)。

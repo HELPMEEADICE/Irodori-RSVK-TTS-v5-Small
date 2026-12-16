@@ -10,3 +10,5 @@
 - 版本 15f7524 的完整矩阵用 benchmarks/acceptance.ps1 串行生成。固定可执行文件和新输出目录，不在测量期间覆盖该文件。long 使用 benchmarks/long.txt，standard 使用短文本，二者分别比较。每次升级核对生产回放及追踪，特别检查 BF16 标签、续写和三句时长。
 
 - 15f7524 为全矩阵对照，9109bdc 起在验证通过的设备默认启用跨请求回收。修改缓存或地址时运行 ./benchmarks/check-reuse.ps1 -Out <新目录>，核对发生实际回收及两种 SHA256。--verify-hashes 的记录属于诊断，勿纳入正式计时。初始模型检查与双端单独构建规则不变。
+
+- 用户已授权 CUDA 解码默认按能力启用 TF32 乘法，保留 FP32 存储和累加。严格基线显式指定 --decoder-math fp32，不能只设 --dtype fp32。对比必须同时标明 codec_math 和 decoder_tf32_scope。验收包括原阈值回归、接缝、生产回放与实际试听。

@@ -1,6 +1,10 @@
 # 开发进度
 
-## 第二阶段恢复入口（2026-12-17）
+## TF32 自动选择发行版（2026-12-17）
+
+代码 `01420b1`，构建标识 `phase2-tf32-win64`。先看[自动选择实测](benchmarks/phase2-tf32-auto.csv)、[九项模式切换](benchmarks/phase2-tf32-switch.csv)、[HTTP](benchmarks/phase2-tf32-http.csv)和[分层回归](benchmarks/phase2-tf32-checks.csv)。`8b45d69` 已记录验收，`52939af` 切换自动模式，`01420b1` 让显式严格模式跳过 TF32 初始化。前一发行包和失败数据均保留。未在 AMD 实机或物理 6 GiB GPU 上验收。后续可研究参考编码舍入、FP32 主模型扩大 TF32 范围、冷启动与首请求耗时。
+
+## 早期严格 FP32 发行版（2026-12-17）
 
 Windows x64 三种包冻结在 `9109bdc`。双端 [60 秒复测](benchmarks/phase2-release.csv) 分别为 1766.333 和 2992.453 ms。新增长度递增时的空闲显存回收，变长预留峰值约 2373 / 2371 MiB。已复核 [HTTP](benchmarks/phase2-release-http.csv) 和[长句同噪声回放](benchmarks/phase2-release-numerics.csv)。后续开发提交包括可选 SM120 原生镜像、权重归一化和前缀逐层取证，均不计入上述发行包成绩。继续工作时，优先核对参考语音编码器的前几层舍入、前缀注意力与严格 FP32 解码耗时，保留失败记录。
 
