@@ -363,7 +363,7 @@ impl Vulkan {
                 || (i == ADALN
                     && (!self.reference_rf
                         || self.pipelines[RMS1280] == vk::Pipeline::null()
-                        || !option("IRO_VULKAN_ADALN", false)))
+                        || !option("IRO_VULKAN_ADALN", true)))
                 || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", self.reference_rf))
                 || (matches!(i, PACK_ROWS | PROJECTION)
                     && (!self.reference_rf

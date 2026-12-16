@@ -155,7 +155,7 @@ Remove-Item Env:IRO_VULKAN_MMA_TAIL
 - SDPA 每次读入 16 个键值，用在线 softmax 累积最大值、分母和加权值，FP32 计算，不分配完整分数矩阵。支持 32 线程子组和 shuffle 的 NVIDIA 设备可在寄存器保存查询，每个工作组处理 32 个查询。Intel 核显实测该变体数值不符，其余厂商统一使用共享内存处理 16 个查询。设置 `IRO_VULKAN_NO_SHUFFLE=1` 可禁用前者。
 - 可选 FP16 模式用 GLSL 显式实现 IEEE 最近偶数舍入，权重和激活仍在 GPU 上处理，使用通用着色器、FP32 累加。FP16 与 BF16 范围不同，请分别校验精度。
 - 采样步数不超过 128 时默认预计算并缓存最近一组调制表。`IRO_NO_TABLE=1` 禁用预计算。Vulkan 默认从当前步的 [72,1280] 表拆出 shift、scale、gate 分开计算。设置 `IRO_VULKAN_MODULATE=1` 可试验直接读取表的融合算子，`IRO_NO_MODULATE=1` 优先关闭该优化。门控先把乘积舍入到模型精度，再做残差相加和第二次舍入。普通仿射变换乘加后只舍入一次。
-- `IRO_VULKAN_ADALN=1` 在 BF16 参考调度及 RMS1280 都有效时试验单次调度的 RMSNorm 与仿射调制，自动启用直接读取表。每个子组处理一行，保持平方和的归约顺序、独立乘加及末尾 BF16 舍入。显式 `IRO_VULKAN_MODULATE=0` 可关闭。用 `cargo test --release --offline -p iro-vulkan --test modulate packed_adaln -- --ignored --nocapture` 检验 25、177、1500、3000 行输入和不同参数下的重放结果。
+- 在本机 RTX 5080 Laptop 的 BF16 参考调度及 RMS1280 都有效时，默认将 RMSNorm 与仿射调制合并为一次调度，并直接读取表。每个子组处理一行，保持平方和的归约顺序、独立乘加及末尾 BF16 舍入。显式 `IRO_VULKAN_ADALN=0` 可关闭该默认优化，`IRO_VULKAN_MODULATE=0` 也会关闭直接读取表。用 `cargo test --release --offline -p iro-vulkan --test modulate packed_adaln -- --ignored --nocapture` 检验 25、177、1500、3000 行输入和不同参数下的重放结果。
 - 初始噪声按每个标量一个子序列计算 Philox4x32-10 和 Box-Muller。用 `IRO_VULKAN_NOISE_GOLDEN` 指定 seed 42 的 Python CUDA FP32 初始噪声绝对路径时，`compute` 额外比较该噪声文件（最多 48000 个值）。设备数值精度、高斯变换和 CUDA 设备原生调度会影响逐位一致性，跨后端逐层验证使用同一份初始噪声。
 - DACVAE 残差中的 7 点卷积用共享内存直接从输入加载膨胀窗口，使用和展开后 GEMM 相同的 FP32 累加顺序。设置 `IRO_VULKAN_NO_CONV7=1` 可强制使用 im2col 路径。在算子测试中设置 `IRO_VULKAN_PROFILE=1` 可对 5 组实际通道和膨胀系数进行对照，计时为连续 7 次算子调用并等待 fence 的平均耗时。
 - 64 MiB 显存页按设备要求对齐并子分配，释放时合并相邻空闲区。超过 32 MiB 的张量单独分配。主程序维护跨请求的张量池。本后端的显存页、32 MiB 主机暂存区和驱动开销不包含在逻辑张量字节数中。若支持 `VK_EXT_memory_budget`，`driver_memory` 返回设备本地堆的进程用量估计与动态预算，单位为字节。集显通常使用共享系统内存。
