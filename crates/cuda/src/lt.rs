@@ -39,14 +39,101 @@ struct Plan {
 pub struct Velocity {
     plan: Option<Plan>,
     handle: Handle,
+    reference: bool,
 }
 
 impl Velocity {
-    pub fn new() -> Result<Self> {
+    // Try the 12.8 reference's BF16 algorithm only after checking the
+    // current library and device support it within the workspace limit.
+    fn candidate(
+        &self,
+        desc: &Desc,
+        w: &Layout,
+        x: &Layout,
+        y: &Layout,
+        split: bool,
+    ) -> Result<cublasLtMatmulAlgo_t> {
+        use cublasLtMatmulAlgoConfigAttributes_t::*;
+        use cublasLtMatmulStages_t::*;
+        use cudaDataType::{CUDA_R_16BF, CUDA_R_32F};
+        use std::mem::MaybeUninit;
+        let mut algo = MaybeUninit::uninit();
+        let mut result = MaybeUninit::uninit();
+        let stages = if split {
+            CUBLASLT_MATMUL_STAGES_128x1
+        } else {
+            CUBLASLT_MATMUL_STAGES_128x2
+        };
+        unsafe {
+            cublasLtMatmulAlgoInit(
+                self.handle.0,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                CUDA_R_32F,
+                CUDA_R_16BF,
+                CUDA_R_16BF,
+                CUDA_R_16BF,
+                CUDA_R_16BF,
+                21,
+                algo.as_mut_ptr(),
+            )
+            .result()?;
+            let mut algo = algo.assume_init();
+            let mut set = |attr, value: u32| {
+                cublasLtMatmulAlgoConfigSetAttribute(
+                    &mut algo,
+                    attr,
+                    from_ref(&value).cast(),
+                    size_of_val(&value),
+                )
+                .result()
+            };
+            set(
+                CUBLASLT_ALGO_CONFIG_TILE_ID,
+                cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_32x32 as u32,
+            )?;
+            set(CUBLASLT_ALGO_CONFIG_STAGES_ID, stages as u32)?;
+            if split {
+                set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, 9)?;
+                set(
+                    CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                    cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32,
+                )?;
+            }
+            cublasLtMatmulAlgoCheck(
+                self.handle.0,
+                desc.0,
+                w.0,
+                x.0,
+                y.0,
+                y.0,
+                &algo,
+                result.as_mut_ptr(),
+            )
+            .result()?;
+            let result = result.assume_init();
+            result.state.result()?;
+            ensure!(
+                result.workspaceSize <= WORKSPACE,
+                "velocity workspace limit"
+            );
+            Ok(algo)
+        }
+    }
+
+    pub fn deferred_bias(&self, rows: usize) -> bool {
+        // cuBLASLt 12.8 on SM120, W[32,1280], 1 MiB, BF16 epilogue:
+        // a sweep over M=1..768 shows a contiguous split-K interval.
+        // Both reported split counts (8/9) reduce 192-wide BF16 partials.
+        // 13.3's bias epilogue adds before the same reduction has rounded.
+        self.reference && (52..=532).contains(&rows)
+    }
+
+    pub fn new(reference: bool) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
         Ok(Self {
             plan: None,
             handle: Handle(lt::create_handle()?),
+            reference,
         })
     }
 
@@ -71,6 +158,7 @@ impl Velocity {
         let budget = WORKSPACE as u64;
         // Attribute values are copied into the descriptors. The packed bias
         // pointer is checked every time the cached plan is used.
+        let split = self.deferred_bias(rows);
         let algo = unsafe {
             lt::set_matmul_desc_attribute(
                 desc.0,
@@ -78,18 +166,20 @@ impl Velocity {
                 from_ref(&op).cast(),
                 size_of_val(&op),
             )?;
-            lt::set_matmul_desc_attribute(
-                desc.0,
-                CUBLASLT_MATMUL_DESC_EPILOGUE,
-                from_ref(&epilogue).cast(),
-                size_of_val(&epilogue),
-            )?;
-            lt::set_matmul_desc_attribute(
-                desc.0,
-                CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                from_ref(&bias).cast(),
-                size_of_val(&bias),
-            )?;
+            if !split {
+                lt::set_matmul_desc_attribute(
+                    desc.0,
+                    CUBLASLT_MATMUL_DESC_EPILOGUE,
+                    from_ref(&epilogue).cast(),
+                    size_of_val(&epilogue),
+                )?;
+                lt::set_matmul_desc_attribute(
+                    desc.0,
+                    CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                    from_ref(&bias).cast(),
+                    size_of_val(&bias),
+                )?;
+            }
             lt::set_matmul_pref_attribute(
                 pref.0,
                 cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
@@ -97,6 +187,11 @@ impl Velocity {
                 size_of_val(&budget),
             )?;
             lt::get_matmul_algo_heuristic(self.handle.0, desc.0, w.0, x.0, y.0, y.0, pref.0)?.algo
+        };
+        let algo = if self.reference {
+            self.candidate(&desc, &w, &x, &y, split).unwrap_or(algo)
+        } else {
+            algo
         };
         Ok(Plan {
             rows,

@@ -172,6 +172,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             f.insert(name, module.load_function(name)?);
         }
     }
+    let gemm = std::env::var("IRO_CUDA_GEMM");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
         stream,
@@ -183,13 +184,15 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
-            std::env::var("IRO_CUDA_GEMM").as_deref(),
-            Ok("bf16out" | "bf16bias" | "bf16lt")
+            gemm.as_deref(),
+            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref")
         ),
-        velocity: (std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16lt"))
-            .then(lt::Velocity::new)
-            .transpose()?,
-        bf16_rf_bias: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16bias"),
+        velocity: match gemm.as_deref() {
+            Ok("bf16lt") => Some(lt::Velocity::new(false)?),
+            Ok("bf16ref") => Some(lt::Velocity::new((major, minor) == (12, 0))?),
+            _ => None,
+        },
+        bf16_rf_bias: gemm.as_deref() == Ok("bf16bias"),
         welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
         sm80: major >= 8,
         mixed: false,
@@ -822,6 +825,7 @@ impl Cuda {
                     && !self.fp16
                     && (bias == 0 || (rf_bias && (self.bf16_rf_bias || self.velocity.is_some())));
                 let use_lt = direct && rf_bias && self.velocity.is_some();
+                let fused_bias = use_lt && !self.velocity.as_ref().unwrap().deferred_bias(m);
                 let mut lt_bias = 0;
                 let mut dst = y;
                 let dt = if bf16 {
@@ -862,7 +866,9 @@ impl Cuda {
                 // Row-major x * W^T, expressed as the transposed problem.
                 let kernel = if direct { "gemm_bf16out" } else { "gemm_ex" };
                 if use_lt {
-                    launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
+                    if fused_bias {
+                        launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
+                    }
                     measure!(self, "lt_velocity", Call::Blas, unsafe {
                         self.velocity.as_mut().unwrap().run(
                             &self.stream,
@@ -900,7 +906,7 @@ impl Cuda {
                     });
                 }
                 if direct {
-                    let post_bias = if use_lt { 0 } else { bias };
+                    let post_bias = if fused_bias { 0 } else { bias };
                     launch!(
                         self,
                         "expand_bf16",
