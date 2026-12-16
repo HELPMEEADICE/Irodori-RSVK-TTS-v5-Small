@@ -363,7 +363,7 @@ impl Vulkan {
                     && (!self.reference_rf
                         || self.pipelines[RMS1280] == vk::Pipeline::null()
                         || !option("IRO_VULKAN_ADALN", false)))
-                || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", false))
+                || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", self.reference_rf))
                 || (matches!(i, PACK_ROWS | PROJECTION)
                     && (!self.reference_rf
                         || bytes.is_empty()
@@ -870,6 +870,12 @@ impl Backend for Vulkan {
     }
     fn prefer_compact_tail(&self) -> bool {
         self.adapter.nvidia32
+    }
+    fn prefer_residual7(&self) -> bool {
+        self.reference_schedule()
+            && self.pipelines[RES7] != vk::Pipeline::null()
+            && self.pipelines[RES1] != vk::Pipeline::null()
+            && std::env::var_os("IRO_VULKAN_NO_CONV7").is_none()
     }
     fn max_buffer_bytes(&self) -> usize {
         self.adapter.props.limits.max_storage_buffer_range as usize

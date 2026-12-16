@@ -80,7 +80,7 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## FP32 残差卷积
 
-`IRO_RESIDUAL7=1` 实验在两次计算调度中完成两次 Snake、七点卷积、逐点卷积及残差。利用同一 GPU 页内的只读参数和偏移量，沿用四个描述符。跨页或范围超限的参数组各增加一次 GPU 打包，复用采样工作区。没有采样工作区时最多另分配 595,968 字节，见 `vk_workspace residual_bytes`。分配失败自动回到原实现。设置 `IRO_VULKAN_RESIDUAL_STATS=1` 查看命中情况，`IRO_VULKAN_RESIDUAL_PACK=1` 强制测试两组打包。测试时设置 `IRO_VULKAN_PROFILE=1` 并执行 `cargo test --offline --release -p iro-vulkan --test conv7 residual_pair -- --ignored --nocapture` 验证小块和长句尺寸并交替计时。
+在本机 RTX 5080 Laptop 的 BF16 参考调度中默认启用 FP32 残差融合，`IRO_RESIDUAL7=0` 可回退。在两次计算调度中完成两次 Snake、七点卷积、逐点卷积及残差。利用同一 GPU 页内的只读参数和偏移量，沿用四个描述符。跨页或范围超限的参数组各增加一次 GPU 打包，复用采样工作区。没有采样工作区时最多另分配 595,968 字节，见 `vk_workspace residual_bytes`。分配失败自动回到原实现。设置 `IRO_VULKAN_RESIDUAL_STATS=1` 查看命中情况，`IRO_VULKAN_RESIDUAL_PACK=1` 强制测试两组打包。测试时设置 `IRO_RESIDUAL7=1` 和 `IRO_VULKAN_PROFILE=1` 并执行 `cargo test --offline --release -p iro-vulkan --test conv7 residual_pair -- --ignored --nocapture` 验证小块和长句尺寸并交替计时。
 
 设置 `IRO_VULKAN_CONV96=1` 试用 64×96 输出分块的七点膨胀卷积。四种通道数恰好都整除为 96 列的工作组，每组向量化读取输入和连续权重，保留按通道再按核位置的累加顺序。设置 `IRO_VULKAN_PROFILE=1` 后运行 `cargo test --offline --release -p iro-vulkan --test conv7 residuals -- --ignored --nocapture` 对照 im2col 与 GEMM。
 
