@@ -350,7 +350,16 @@ impl Engine {
             c.prefix =
                 Some(d.latent_encoder(&d.range(&z, z.rows - c.offset, c.offset)?, "prefix")?);
             let n = z.rows.min(25);
-            history = Some(d.range(&z, z.rows - n, n)?);
+            let context = d.range(&z, z.rows - n, n)?;
+            // Python casts history to the sampled latent dtype before cat.
+            // Only the left context is affected. The codec still runs in FP32.
+            history = Some(
+                if std::env::var("IRO_HISTORY_DTYPE").as_deref() == Ok("1") {
+                    d.round(context)?
+                } else {
+                    context
+                },
+            );
         }
         let seed = r.seed.unwrap_or_else(rand::random);
         let initial = if let Some(path) = noise_path {
