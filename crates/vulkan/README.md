@@ -62,6 +62,12 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。启用 BF16 参考调度时优先使用 MMA 尾块，保留 FMA 投影回退。
 
+## 打包 MLP 实验
+
+`IRO_VULKAN_MLP=1` 在 BF16 参考调度和 MMA 尾块都可用时，对 1024–3000 行采用两次调度。首个着色器同时计算 w1、w3，保留两次投影、SiLU 及门控乘积的 BF16 舍入。第二个着色器直接读取打包的门控乘积。仅初次使用时从设备页分配固定地址工作区，按最大行数向上补齐到 3008 行，共 22,138,880 字节。该工作区计入 Vulkan 页和 `vk_workspace mlp_bytes`，未计入共享层应用池。关闭开关可避免保留工作区。
+
+运行 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 检查 1024、1500、3000 行的逐位输出与重放，并在 fence 同步后交替计时。
+
 ## FP32 残差卷积
 
 `IRO_RESIDUAL7=1` 实验在两次调度中完成两次 Snake、七点卷积、逐点卷积及残差。利用同一 GPU 页内的只读参数和偏移量，沿用四个描述符。参数跨页或范围超限时自动回到原实现。测试时设置 `IRO_VULKAN_PROFILE=1` 并执行 `cargo test --offline --release -p iro-vulkan --test conv7 residual_pair -- --ignored --nocapture` 验证小块和长句尺寸并交替计时。

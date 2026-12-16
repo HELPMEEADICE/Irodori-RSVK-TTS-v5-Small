@@ -11,7 +11,9 @@ pub const LAYER768: usize = 12;
 pub const RMS1280: usize = 13;
 pub const RES7: usize = 14;
 pub const RES1: usize = 15;
-pub const SHADERS: [&[u8]; 16] = [
+pub const MLP_GATE: usize = 16;
+pub const MLP_DOWN: usize = 17;
+pub const SHADERS: [&[u8]; 18] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -28,6 +30,8 @@ pub const SHADERS: [&[u8]; 16] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/norm1280.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv96.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/residual1.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/mlp_gate.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/mlp_down.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

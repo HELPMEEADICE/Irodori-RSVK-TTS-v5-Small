@@ -1,0 +1,93 @@
+use anyhow::Result;
+use iro_gpu::{Backend, Op};
+use std::time::Instant;
+
+#[test]
+#[ignore = "scheduled BF16 Vulkan GPU required"]
+fn packed_mlp() -> Result<()> {
+    let mut g = iro_vulkan::open(0)?;
+    g.set_bf16(true);
+    if !g.prefer_packed_mlp() {
+        eprintln!("skip packed_mlp: requires IRO_VULKAN_MLP=1 and compatible RF hardware");
+        return Ok(());
+    }
+    let count = 1280 * 3680;
+    let tmp = g.alloc(count * 4)?;
+    let mut weights = [0; 3];
+    for (i, w) in weights.iter_mut().enumerate() {
+        *w = g.alloc(count * 2)?;
+        g.normal(tmp, count, 42, i as u32)?;
+        g.run(Op::Pack { len: count }, *w, tmp, 0, 0)?;
+    }
+    g.free(tmp)?;
+    for m in [1024, 1500, 3000] {
+        let len = m * 3680;
+        let x = g.alloc(m * 1280 * 4)?;
+        let a = g.alloc(len * 4)?;
+        let b = g.alloc(len * 4)?;
+        let z = g.alloc(len * 4)?;
+        let out = g.alloc(m * 1280 * 4)?;
+        g.normal(x, m * 1280, 43, 0)?;
+        let linear = |n, k| Op::Linear {
+            m,
+            n,
+            k,
+            bf16: true,
+        };
+        let map = |kind| Op::Map {
+            len,
+            d: len,
+            kind,
+            scale: 1.,
+        };
+        let run = |g: &mut dyn Backend, fast| -> Result<()> {
+            if fast {
+                assert!(g.packed_mlp(out, x, weights, m)?);
+            } else {
+                g.run(linear(3680, 1280), a, x, weights[0], 0)?;
+                g.run(linear(3680, 1280), b, x, weights[1], 0)?;
+                g.run(map(3), z, a, b, 0)?;
+                g.run(map(11), a, z, 0, 0)?;
+                g.run(linear(1280, 3680), out, a, weights[2], 0)?;
+            }
+            Ok(())
+        };
+        let mut expected = vec![0u32; m * 1280];
+        let mut got = expected.clone();
+        run(g.as_mut(), false)?;
+        g.download(out, bytemuck::cast_slice_mut(&mut expected))?;
+        assert!(expected.iter().all(|&v| f32::from_bits(v).is_finite()));
+        g.graph_begin();
+        run(g.as_mut(), true)?;
+        g.graph_end()?;
+        for replay in [false, true] {
+            if replay {
+                g.upload(out, &vec![0; m * 1280 * 4])?;
+                assert!(g.graph_replay()?);
+            }
+            g.download(out, bytemuck::cast_slice_mut(&mut got))?;
+            let diff = expected.iter().zip(&got).filter(|(a, b)| a != b).count();
+            println!("rows={m} replay={replay} diff={diff}/{}", got.len());
+            assert_eq!(diff, 0);
+        }
+        for fast in [false, true, true, false] {
+            g.sync()?;
+            let start = Instant::now();
+            for _ in 0..9 {
+                run(g.as_mut(), fast)?;
+            }
+            g.sync()?;
+            println!(
+                "rows={m} packed={fast} {:.3} ms",
+                start.elapsed().as_secs_f64() * 1000. / 9.
+            );
+        }
+        for id in [x, a, b, z, out] {
+            g.free(id)?;
+        }
+    }
+    for w in weights {
+        g.free(w)?;
+    }
+    Ok(())
+}

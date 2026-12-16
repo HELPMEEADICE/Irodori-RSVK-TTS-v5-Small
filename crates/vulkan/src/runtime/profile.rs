@@ -86,6 +86,8 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::RMS1280 => "rms1280",
         crate::dispatch::RES7 => "residual7",
         crate::dispatch::RES1 => "residual1",
+        crate::dispatch::MLP_GATE => "mlp_gate",
+        crate::dispatch::MLP_DOWN => "mlp_down",
         i if i == crate::dispatch::SHADERS.len() => "mma",
         i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",
@@ -203,6 +205,10 @@ impl Profile {
     pub unsafe fn finish(self, gpu: &Vulkan) {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
+        eprintln!(
+            "vk_workspace mlp_bytes={}",
+            gpu.mlp_scratch.map_or(0, |_| super::MLP_BYTES)
+        );
         eprintln!(
             "vk_timing serial={} extra_memory_barriers={}",
             self.serial, self.timing_barriers

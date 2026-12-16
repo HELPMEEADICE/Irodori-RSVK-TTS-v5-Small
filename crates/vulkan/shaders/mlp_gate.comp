@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// A single subgroup computes matching 32x32 tiles of w1 and w3. Keep
+// both projections on chip through the intermediate BF16 roundings.
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint gate[]; };
+layout(set=0,binding=3,std430) readonly buffer C { uint up[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared bfloat16_t X[512];
+shared float S[1024];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+uint bf(float value){
+    uint u=floatBitsToUint(value);
+    return isnan(value)?0x7fc0u:(u+0x7fffu+((u>>16)&1u))>>16;
+}
+float rounded(float value) {return uintBitsToFloat(bf(value)<<16);}
+uint activation(uint i){
+    float x=rounded(S[i]),v=rounded(S[512+i]);
+    return bf(rounded(x/(1.+exp(-x)))*v);
+}
+void main(){
+    uint lane=gl_SubgroupInvocationID,row=gl_WorkGroupID.y*32,col=gl_WorkGroupID.x*32;
+    ACC g[4],u[4];
+    [[unroll]] for(uint i=0;i<4;i++) {g[i]=ACC(0.); u[i]=ACC(0.);}
+    for(uint t=0;t<1280;t+=16){
+        [[unroll]] for(uint i=0;i<4;i++){
+            uint r=row+i*8+lane/4;
+            vec4 v=r<p[0]?a[(r*1280+t)/4+lane%4]:vec4(0.);
+            [[unroll]] for(uint j=0;j<4;j++) X[i*128+lane*4+j]=bfloat16_t(v[j]);
+        }
+        subgroupBarrier();
+        coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x0,x1;
+        coopMatLoad(x0,X,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(x1,X,256,16,gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for(uint j=0;j<2;j++){
+            coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
+            uint offset=((col+16*j)*1280+t)/2;
+            coopMatLoad(w,gate,offset,640,gl_CooperativeMatrixLayoutColumnMajor);
+            g[j]=coopMatMulAdd(x0,w,g[j]);
+            g[2+j]=coopMatMulAdd(x1,w,g[2+j]);
+            coopMatLoad(w,up,offset,640,gl_CooperativeMatrixLayoutColumnMajor);
+            u[j]=coopMatMulAdd(x0,w,u[j]);
+            u[2+j]=coopMatMulAdd(x1,w,u[2+j]);
+        }
+        subgroupBarrier();
+    }
+    [[unroll]] for(uint r=0;r<2;r++){
+        [[unroll]] for(uint j=0;j<2;j++){
+            coopMatStore(g[2*r+j],S,16*j,32,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(u[2*r+j],S,512+16*j,32,gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupBarrier();
+        [[unroll]] for(uint i=0;i<8;i++){
+            uint off=64*i+lane*2, m=row+16*r+off/32;
+            y[m*1840+col/2+lane%16]=activation(off)|(activation(off+1)<<16);
+        }
+        subgroupBarrier();
+    }
+}

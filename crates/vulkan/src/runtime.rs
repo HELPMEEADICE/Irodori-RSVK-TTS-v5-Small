@@ -1,8 +1,8 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, RES1, RES7, RMS1280, SHADERS,
-        SHUFFLE,
+        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64, RES1, RES7,
+        RMS1280, SHADERS, SHUFFLE,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -18,6 +18,9 @@ mod tail;
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
+// Every gate dispatch writes complete 32-row tiles. Retain one maximum
+// allocation so that all captured command buffers see the same address.
+const MLP_BYTES: usize = 3000usize.next_multiple_of(32) * 3680 * 2;
 const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 
 struct Vulkan {
@@ -45,6 +48,7 @@ struct Vulkan {
     fp16: bool,
     small_mma: bool,
     reference_rf: bool,
+    mlp_scratch: Option<Id>,
     mma_tail: bool,
     norm64: bool,
     fma_mlp: bool,
@@ -192,6 +196,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             fp16: false,
             small_mma,
             reference_rf,
+            mlp_scratch: None,
             mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
             norm64,
             fma_mlp,
@@ -343,6 +348,11 @@ impl Vulkan {
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
                 || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", false))
+                || (matches!(i, MLP_GATE | MLP_DOWN)
+                    && (!self.reference_rf
+                        || !self.mma_tail
+                        || bytes.is_empty()
+                        || !option("IRO_VULKAN_MLP", false)))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
@@ -366,6 +376,8 @@ impl Vulkan {
                             | RMS1280
                             | RES7
                             | RES1
+                            | MLP_GATE
+                            | MLP_DOWN
                     ) || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
@@ -374,7 +386,7 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 => {}
+                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -456,6 +468,61 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn prefer_packed_mlp(&self) -> bool {
+        self.reference_schedule()
+            && self.pipelines[MLP_GATE] != vk::Pipeline::null()
+            && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
+    }
+    fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
+        if !self.prefer_packed_mlp() || !(1024..=3000).contains(&rows) {
+            return Ok(false);
+        }
+        ensure!(out != x && !weights.contains(&out), "MLP output alias");
+        let [input, output] = [self.arena.view(x)?, self.arena.view(out)?];
+        let [gate, up, down] = weights;
+        let gate = self.arena.view(gate)?;
+        let up = self.arena.view(up)?;
+        let down = self.arena.view(down)?;
+        ensure!(
+            [input, output]
+                .iter()
+                .all(|v| v.range >= (rows * 1280 * 4) as u64)
+                && [gate, up, down].iter().all(|v| v.range >= 3680 * 1280 * 2),
+            "undersized packed MLP buffer"
+        );
+        let id = match self.mlp_scratch {
+            Some(id) => id,
+            None => match self.alloc(MLP_BYTES) {
+                Ok(id) => {
+                    self.mlp_scratch = Some(id);
+                    id
+                }
+                Err(error) => {
+                    eprintln!("Vulkan packed MLP workspace unavailable: {error}");
+                    return Ok(false);
+                }
+            },
+        };
+        let hidden = self.arena.view(id)?;
+        let grid = |shader, n, k, columns| {
+            let mut constants = [0; 12];
+            constants[..3].copy_from_slice(&[rows as u32, n, k]);
+            Grid {
+                shader,
+                groups: [columns, rows.div_ceil(32) as u32, 1],
+                constants,
+            }
+        };
+        self.enqueue(
+            grid(MLP_GATE, 3680, 1280, 3680 / 32),
+            [hidden, input, gate, up],
+        )?;
+        self.enqueue(
+            grid(MLP_DOWN, 1280, 3680, 1280 / 64),
+            [output, hidden, down, down],
+        )?;
+        Ok(true)
+    }
     fn reference_schedule(&self) -> bool {
         self.reference_rf && self.round_linear && !self.fp16
     }
