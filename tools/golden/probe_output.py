@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -16,19 +17,27 @@ def main():
     p.add_argument("--extra", type=Path, required=True)
     p.add_argument("--rust", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--profile-rows", type=int, nargs="+", metavar="M",
+                   help="log cuBLAS/Lt and replay F.linear with each row count")
     args = p.parse_args()
-    import numpy as np
-    import torch
-    import torch.nn.functional as F
-    from safetensors import safe_open
-
     name = "block_all_11.f32"
     manifest = json.loads((args.extra / "manifest.json").read_text("utf8"))
     if manifest["precision"] != "bf16" or manifest.get("step", 0):
         p.error("expected a BF16 step 0 trace")
     if not measure(args.extra / name, args.rust / name)["bitwise_file"]:
         p.error("different block inputs, inject block_all_11 before comparison")
+    if args.profile_rows and min(args.profile_rows) <= 0:
+        p.error("row counts must be positive")
     args.out.mkdir(parents=True)
+    if args.profile_rows:
+        # cuBLAS reads these at library initialization, before the first GEMM.
+        os.environ.update(CUBLAS_LOGINFO_DBG="1", CUBLAS_LOGDEST_DBG=str(args.out / "cublas.log"),
+                          CUBLASLT_LOG_LEVEL="5", CUBLASLT_LOG_FILE=str(args.out / "cublaslt.log"))
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from safetensors import safe_open
+
     torch.backends.cuda.matmul.allow_tf32 = False
     rows = []
 
@@ -65,6 +74,13 @@ def main():
             high = torch.mm(h, weight.t(), out_dtype=torch.float32)
             report("mm_fp32_bias" + suffix, (high + bias.float()).bfloat16())
             report("mm_cast_bias" + suffix, high.bfloat16() + bias)
+        if args.profile_rows:
+            # Reuse real activations. Only the original M is a model accuracy test.
+            torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
+            for m in dict.fromkeys(args.profile_rows):
+                inp = h.repeat((m + len(h) - 1) // len(h), 1)[:m]
+                output = F.linear(inp.unsqueeze(0), weight, bias)
+                output.float().cpu().numpy().tofile(args.out / f"linear-m{m}.f32")
     with (args.out / "results.csv").open("x", encoding="utf8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()

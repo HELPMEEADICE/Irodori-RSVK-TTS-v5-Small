@@ -47,10 +47,10 @@ def main():
     model.velocity_graphs = None
     tensors = {}
 
-    def save(name, tensor):
+    def save(name, tensor, *, selected_step=False):
         array = tensor.detach().float().cpu().contiguous().numpy()
         digest = hashlib.sha256(array).hexdigest()
-        if name in base["tensors"]:
+        if name in base["tensors"] and not selected_step:
             if digest != base["tensors"][name]["sha256"]:
                 raise ValueError(f"different {name} from base, cannot combine captures")
         else:
@@ -93,7 +93,15 @@ def main():
         def after(_, inputs, output):
             if len(times) == args.step + 1:
                 save(f"block_all_{i}", output)
+                if args.step:
+                    save(f"block_{i}", output[0], selected_step=True)
         return before, after
+
+    def trace_selected(key):
+        def hook(module, inputs, output):
+            if len(times) == args.step + 1:
+                save(key, output[0], selected_step=True)
+        return hook
 
     def trace_modulation(layer):
         fn = layer.modulation
@@ -125,6 +133,8 @@ def main():
     for i, block in enumerate(model.blocks):
         before, after = trace_block(i)
         block.attention.register_forward_pre_hook(before)
+        if args.step:
+            block.attention.register_forward_hook(trace_selected(f"attention_{i}"))
         block.register_forward_hook(after)
         for sub in (block.attention_adaln, block.mlp_adaln):
             sub.modulation = trace_modulation(sub)
@@ -138,6 +148,8 @@ def main():
 
     model.out_norm.register_forward_hook(trace_output)
     model.out_proj.register_forward_hook(trace_output)
+    if args.step:
+        model.in_proj.register_forward_hook(trace_selected("in_proj"))
     if args.rf_mlp is not None:
         mlp = model.blocks[args.rf_mlp].mlp
 
@@ -171,6 +183,8 @@ def main():
     if (len(times), len(mods), text_layers, rf_layers) != (40, 40 * 72, 25, 12):
         raise RuntimeError(f"unexpected model trace: {len(times)}, {len(mods)}, {text_layers}, {rf_layers}")
     save("timestep", torch.stack(timesteps))
+    if args.step:
+        save("time", times[args.step], selected_step=True)
     save("time_table", torch.stack(times))
     save("modulations", torch.stack(mods).view(40, 72, 1280).transpose(0, 1))
     (args.out / "manifest.json").write_text(json.dumps(dict(tensors=tensors,
