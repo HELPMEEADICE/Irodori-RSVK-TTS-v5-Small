@@ -1,5 +1,5 @@
 use crate::{
-    device::{Device, T},
+    device::{Device, ScheduleCache, T},
     model::Conditions,
 };
 use anyhow::{ensure, Result};
@@ -207,15 +207,19 @@ impl Device {
         Ok(layers)
     }
     fn time_table(&self, times: &[f32]) -> Result<T> {
-        let mut h = self.timestep(times)?;
+        let h = self.timestep(times)?;
         self.dump("timestep", &h)?;
+        let h = self.cond_embed(h)?;
+        self.dump("time_table", &h)?;
+        Ok(h)
+    }
+    fn cond_embed(&self, mut h: T) -> Result<T> {
         for i in [0, 2, 4] {
             h = self.linear(&h, &format!("cond_module.{i}"))?;
             if i != 4 {
                 h = self.silu(&h)?
             }
         }
-        self.dump("time_table", &h)?;
         Ok(h)
     }
     fn modulation(&self, time: &T, p: &str) -> Result<Mod> {
@@ -270,29 +274,63 @@ impl Device {
     // Layout [layer, sublayer, shift|scale|gate, step, channel].
     // Only the most recent schedule survives a request. Slice selects all
     // 72 vectors with a single dispatch before replaying the captured graph.
-    fn precompute_modulations(&self, schedule: &[f32]) -> Result<(T, Option<T>)> {
-        if let Some((times, table, m)) = &*self.schedule_cache.borrow() {
-            if times == schedule {
-                return Ok((table.clone(), Some(m.clone())));
+    fn precompute_modulations(
+        &self,
+        schedule: &[f32],
+        batches: Vec<usize>,
+    ) -> Result<(T, Option<T>)> {
+        if let Some(cache) = &*self.schedule_cache.borrow() {
+            if cache.times == schedule && cache.batches == batches {
+                return Ok((cache.table.clone(), Some(cache.packed.clone())));
             }
         }
         self.schedule_cache.borrow_mut().take();
-        let table = self.time_table(&schedule[..schedule.len() - 1])?;
+        let times = &schedule[..schedule.len() - 1];
+        let table = if batches.is_empty() {
+            self.time_table(times)?
+        } else {
+            let h = self.timestep(times)?;
+            self.dump("timestep", &h)?;
+            let table = self.empty(times.len(), 3840)?;
+            for (i, &m) in batches.iter().enumerate() {
+                let row = self.range(&h, i, 1)?;
+                let item = self.cond_embed(self.cat(&vec![&row; m])?)?;
+                self.copy(&table, &item, 0, i * 3840, 3840)?;
+            }
+            self.dump("time_table", &table)?;
+            table
+        };
         let packed = self.empty(72, table.rows * 1280)?;
-        let mut offset = 0;
-        for i in 0..12 {
-            for name in ["attention", "mlp"] {
-                let m = self.modulation(&table, &format!("blocks.{i}.{name}_adaln"))?;
-                for v in [m.shift, m.scale, m.gate] {
-                    self.copy(&packed, &v, 0, offset, v.len())?;
-                    offset += v.len();
-                }
+        if batches.is_empty() {
+            self.pack_modulations(&table, &packed, None)?;
+        } else {
+            for (i, &m) in batches.iter().enumerate() {
+                let row = self.range(&table, i, 1)?;
+                self.pack_modulations(&self.cat(&vec![&row; m])?, &packed, Some(i))?;
             }
         }
         self.dump("modulations", &packed)?;
-        *self.schedule_cache.borrow_mut() =
-            Some((schedule.to_vec(), table.clone(), packed.clone()));
+        *self.schedule_cache.borrow_mut() = Some(ScheduleCache {
+            times: schedule.to_vec(),
+            batches,
+            table: table.clone(),
+            packed: packed.clone(),
+        });
         Ok((table, Some(packed)))
+    }
+    fn pack_modulations(&self, table: &T, packed: &T, step: Option<usize>) -> Result<()> {
+        let mut offset = 0;
+        for i in 0..12 {
+            for name in ["attention", "mlp"] {
+                let m = self.modulation(table, &format!("blocks.{i}.{name}_adaln"))?;
+                for v in [m.shift, m.scale, m.gate] {
+                    let (start, len) = step.map_or((0, v.len()), |s| (s * 1280, 1280));
+                    self.copy(packed, &v, 0, offset + start, len)?;
+                    offset += packed.d;
+                }
+            }
+        }
+        Ok(())
     }
     fn block_mod<'a>(
         &self,
@@ -385,7 +423,23 @@ impl Device {
             self.scale_speaker(&mut kv, k, s)?;
         }
         let (table, packed) = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
-            self.precompute_modulations(&ts)?
+            let batches =
+                if self.dtype() == "bf16" && std::env::var("IRO_CFG_TABLE").as_deref() == Ok("1") {
+                    ts[..s.num_steps]
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &t)| {
+                            if s.cfg_guidance_mode == "independent" {
+                                1 + s.branches(c, t as f64, i).len()
+                            } else {
+                                1
+                            }
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+            self.precompute_modulations(&ts, batches)?
         } else {
             (self.time_table(&ts[..s.num_steps])?, None)
         };

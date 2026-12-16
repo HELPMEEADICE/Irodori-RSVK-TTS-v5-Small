@@ -112,12 +112,18 @@ impl T {
         }
     }
 }
+pub(crate) struct ScheduleCache {
+    pub times: Vec<f32>,
+    pub batches: Vec<usize>,
+    pub table: T,
+    pub packed: T,
+}
 pub struct Device {
     pool: Rc<RefCell<Pool>>,
     pub main: Weights,
     pub codec: Weights,
     cache: RefCell<HashMap<String, T>>,
-    pub schedule_cache: RefCell<Option<(Vec<f32>, T, T)>>,
+    pub(crate) schedule_cache: RefCell<Option<ScheduleCache>>,
     pub bf: bool,
     pub trace: Option<PathBuf>,
     inject: Option<PathBuf>,
