@@ -76,3 +76,58 @@ fn mma_tail() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "scheduled Vulkan GPU required"]
+fn fma_mlp() -> Result<()> {
+    let mut gpu = super::open_device(0, true)?;
+    anyhow::ensure!(
+        gpu.fma_mlp && !gpu.mma_tail,
+        "set IRO_VULKAN_FMA_MLP=1 without IRO_VULKAN_MMA_TAIL"
+    );
+    let n = 3680;
+    let k = 1280;
+    for m in [50usize, 129, 177, 1500, 3000] {
+        let x = gpu.alloc(m * k * 4)?;
+        let w = gpu.alloc(n * k * 4)?;
+        let b = gpu.alloc(n * 4)?;
+        let packed = gpu.alloc(n * k * 2)?;
+        let y = gpu.alloc(m * n * 4)?;
+        gpu.normal(x, m * k, 42, 0)?;
+        gpu.normal(w, n * k, 42, 1)?;
+        gpu.normal(b, n, 42, 2)?;
+        gpu.run(Op::Pack { len: n * k }, packed, w, 0, 0)?;
+        for (rounded, bias) in [(false, b), (true, 0)] {
+            gpu.set_bf16(rounded);
+            let mut compute = |fast| -> Result<Vec<u32>> {
+                gpu.fma_mlp = fast;
+                gpu.run(
+                    Op::Linear {
+                        m,
+                        n,
+                        k,
+                        bf16: true,
+                    },
+                    y,
+                    x,
+                    packed,
+                    bias,
+                )?;
+                let mut v = vec![0u32; m * n];
+                gpu.download(y, bytemuck::cast_slice_mut(&mut v))?;
+                Ok(v)
+            };
+            let old = compute(false)?;
+            let new = compute(true)?;
+            for (i, (&a, &b)) in old.iter().zip(&new).enumerate() {
+                assert!(f32::from_bits(a).is_finite());
+                assert_eq!(a, b, "FMA mismatch at {i} on {m}x{n}x{k}");
+            }
+            println!("{m}x{n}x{k} rounded={rounded} exact={}", old.len());
+        }
+        for id in [x, w, b, packed, y] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
+}

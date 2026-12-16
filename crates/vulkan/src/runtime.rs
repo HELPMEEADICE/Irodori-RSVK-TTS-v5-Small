@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, NORM64, SHADERS, SHUFFLE},
+    dispatch::{Grid, FMA_MLP, NORM64, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -42,6 +42,7 @@ struct Vulkan {
     small_mma: bool,
     mma_tail: bool,
     norm64: bool,
+    fma_mlp: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -138,6 +139,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             small_mma,
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             norm64: std::env::var("IRO_VULKAN_NORM64").as_deref() == Ok("1"),
+            fma_mlp: std::env::var("IRO_VULKAN_FMA_MLP").as_deref() == Ok("1"),
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -247,15 +249,21 @@ impl Vulkan {
             if i == NORM64 {
                 self.norm64 &= self.adapter.shuffle;
             }
-            if (i == SHUFFLE && !self.adapter.shuffle) || (i == NORM64 && !self.norm64) {
+            if (i == SHUFFLE && !self.adapter.shuffle)
+                || (i == NORM64 && !self.norm64)
+                || (i == FMA_MLP && !self.fma_mlp)
+            {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
             match self.create_pipeline(bytes, i == SHADERS.len() && self.mma_tail) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
-                Err(error) if i == SHUFFLE || i == NORM64 || i == SHADERS.len() => {
+                Err(error) if matches!(i, SHUFFLE | NORM64 | FMA_MLP) || i == SHADERS.len() => {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
-                    if i == NORM64 {
+                    if i == FMA_MLP {
+                        self.fma_mlp = false;
+                        self.pipelines.push(vk::Pipeline::null());
+                    } else if i == NORM64 {
                         self.norm64 = false;
                         self.pipelines.push(vk::Pipeline::null());
                     } else if i == SHUFFLE {
@@ -633,6 +641,15 @@ impl Backend for Vulkan {
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
+            } else if self.fma_mlp
+                && !self.fp16
+                && m > 1
+                && n == 3680
+                && k == 1280
+                && m.div_ceil(64) <= 65535
+            {
+                grid.shader = FMA_MLP;
+                grid.groups = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
             }
         }
         self.enqueue(grid, buffers)

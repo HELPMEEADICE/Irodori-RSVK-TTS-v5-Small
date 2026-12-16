@@ -58,6 +58,8 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 ## BF16 非整块列宽实验
 
+`IRO_VULKAN_FMA_MLP=1` 仅为 BF16 速度场 3680×1280 权重使用 64×64 分块、向量加载和原有 FP32 FMA 累加顺序。使用 `cargo test --offline --release -p iro-vulkan --lib fma_mlp -- --ignored --nocapture` 对照普通 GEMM 的偏置和舍入两种情况。与 MMA 尾块实验独立验证，若同时开启则优先选择可用的 MMA 管线。
+
 速度场 MLP 的 w1 和 w3 输出宽度为 3680，末块有 32 列。设置 `IRO_VULKAN_MMA_TAIL=1` 在支持 BF16 MMA 的设备上将可选列宽放宽至 16 的倍数。普通管线仍按 32×64 分块，在最后一块对每个 16 列权重片、偏置及输出做边界保护，不分配填充张量。短句的 16×16 管线按实际列数分发。MMA 累加顺序不同于通用着色器，逐层与波形回归前保持显式开启。
 
 ~~~powershell

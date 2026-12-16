@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Packed-BF16 Linear, M x 1280 times 3680 x 1280 transposed.
+// Preserve the scalar GEMM's FP32 FMA order. Each thread owns 8x4 outputs.
+// Stage 64 rows and 64 columns with one bank of padding on each line.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uvec2 b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float X[16][65];
+shared float W[16][65];
+
+float rounded(float x) {
+    uint v = floatBitsToUint(x);
+    return uintBitsToFloat(isnan(x) ? 0x7fc00000u :
+        (v + 0x7fffu + ((v >> 16) & 1u)) & 0xffff0000u);
+}
+void main() {
+    const uint N=3680u,K=1280u;
+    uint row=gl_WorkGroupID.y*64, col=gl_WorkGroupID.x*64;
+    uint lane=gl_LocalInvocationIndex, tx=gl_LocalInvocationID.x, ty=gl_LocalInvocationID.y;
+    vec4 acc[8];
+    [[unroll]] for(uint r=0;r<8;r++) acc[r]=vec4(0.);
+    for(uint q=0;q<K;q+=16){
+        [[unroll]] for(uint i=0;i<2;i++){
+            uint z=lane/4+i*32, j=lane%4*4;
+            vec4 v = row+z<p[0] ? a[((row+z)*K+q+j)/4] : vec4(0.);
+            uvec2 w = col+z<N ? b[((col+z)*K+q+j)/4] : uvec2(0u);
+            X[j+0][z]=rounded(v.x);
+            X[j+1][z]=rounded(v.y);
+            X[j+2][z]=rounded(v.z);
+            X[j+3][z]=rounded(v.w);
+            W[j+0][z]=uintBitsToFloat(w.x<<16);
+            W[j+1][z]=uintBitsToFloat(w.x&0xffff0000u);
+            W[j+2][z]=uintBitsToFloat(w.y<<16);
+            W[j+3][z]=uintBitsToFloat(w.y&0xffff0000u);
+        }
+        barrier();
+        [[unroll]] for(uint t=0;t<16;t++){
+            vec4 w=vec4(W[t][tx],W[t][tx+16],W[t][tx+32],W[t][tx+48]);
+            [[unroll]] for(uint r=0;r<8;r++) acc[r]=fma(vec4(X[t][ty+8*r]),w,acc[r]);
+        }
+        barrier();
+    }
+    [[unroll]] for(uint j=0;j<4;j++){
+        uint n=col+tx+16*j;
+        if(n>=N) continue;
+        float bias=p[4]!=0 ? c[n] : 0.;
+        [[unroll]] for(uint r=0;r<8;r++){
+            uint m=row+ty+8*r;
+            float v=acc[r][j]+bias;
+            if(m<p[0]) y[m*N+n]=p[5]!=0 ? rounded(v) : v;
+        }
+    }
+}
