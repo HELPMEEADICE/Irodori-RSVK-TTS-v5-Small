@@ -88,7 +88,13 @@ impl Device {
             } else {
                 self.norm(&x, &format!("{p}.attn_norm"), true)?
             };
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_attn_norm_{i}"), &h)?;
+            }
             let qkv = self.linear(&h, &format!("{p}.attn.Wqkv"))?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_qkv_{i}"), &qkv)?;
+            }
             let local = i % 3 != 0;
             let theta = if local { 10000. } else { 160000. };
             let q = self.rope(&self.slice(&qkv, 0, 768)?, 12, theta, true, 0., 1.)?;

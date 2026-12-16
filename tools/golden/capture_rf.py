@@ -109,6 +109,8 @@ def main():
             return hook
 
         for i, layer in enumerate(model.pretrained_text_backbone.backbone.layers):
+            layer.attn_norm.register_forward_hook(save_output(f"text_attn_norm_{i}"))
+            layer.attn.Wqkv.register_forward_hook(save_output(f"text_qkv_{i}"))
             layer.mlp_norm.register_forward_hook(save_output(f"text_mlp_norm_{i}"))
             layer.mlp.Wi.register_forward_hook(save_output(f"text_wi_{i}"))
             layer.mlp.Wo.register_forward_pre_hook(save_input(f"text_geglu_{i}"))
@@ -144,6 +146,7 @@ def main():
     save("time_table", torch.stack(times))
     save("modulations", torch.stack(mods).view(40, 72, 1280).transpose(0, 1))
     (args.out / "manifest.json").write_text(json.dumps(dict(tensors=tensors,
+        cfg_rows=[base["tensors"][f"t_{i}"]["shape"][0] for i in range(40)],
         torch=torch.__version__, precision=opts["precision"]), indent=2), "utf8")
     print(f"Verified base noise, latent, audio. Wrote {len(tensors)-3} additional tensors to {args.out}")
 

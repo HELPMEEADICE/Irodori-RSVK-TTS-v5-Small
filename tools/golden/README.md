@@ -107,7 +107,7 @@ $extra = "golden/phase2/rf-bf16"
 | steps、step_inputs、velocity | 每步状态、再补齐 KV 和调制表、每步状态与原始速度 |
 | blocks、attention | 首步所有块输入及 KV 和调制表、首步注意力输入及 KV |
 | latent、decoder | 最终 latent、从 latent 到每级解码输出全部注入 |
-| duration、duration_text、duration_y | 自动时长、不同时长预测器之前的文本输入对齐、文本 SDPA 输出对齐 |
+| duration、duration_text、duration_y | 自动时长、时长预测器输入对齐、文本 SDPA 输出对齐 |
 | reference | 向参考音频编码器之后注入相同 latent，仅配合短句套件的 FP32 ref 使用 |
 
 时长模式要另传 `--base` 指向使用 `capture.py --predict` 的自动时长对照。仅比较词元、文本和时长，避免对不同长度的音频做逐点度量。若用 `duration_y`，请确保补充张量与自动时长对照来自相同的文本和精度。解码模式按层进行大文件复制，预留额外磁盘空间。参考模式不需要补充张量。
@@ -125,3 +125,14 @@ $extra = "golden/phase2/rf-bf16"
 `probe_sdpa.py` 以与 Python 压力基准相同的引擎配置运行首条长句。CPU ATen 记录给出实际选中的实现、参数形状和是否正在捕获图。包括预热和图捕获调用，不能用作图重放的内核总数或性能数据。数学模式字段记录框架设置，不说明某个卷积是否实际发出了 TF32 指令。`--save-layer` 导出首个无图预热的 RF 条件行，可与 CUDA 的 `sdpa` 示例共用。
 
 `bench_sdpa.py` 独立指定 PyTorch 的 Efficient、Flash、cuDNN 三种 SDPA 后端。不可用时记录原始错误。默认比较 RF 第 0 层，加 `--kind text` 测文本，无法作为无掩码运行的局部窗口会被拒绝。仅测试紧凑有效键，预热 5 次，首尾同步，报告 100 次无图调用的平均墙钟微秒。参考输出取自原有完整掩码调用。结果包含布局、分支合并方式及图调度变化以外的单算子差异，不能直接换算端到端加速比。
+
+## 候选配置与投影诊断
+
+~~~powershell
+& $py -B -X utf8 tools/golden/candidates.py --exe $exe --models "$ref/models" --backend cuda --out golden/phase2/matrix --variant default --variant dt:IRO_BF16_DT=1
+& $py -B -X utf8 tools/golden/probe_projection.py --models "$ref/models" --trace $extra --out golden/phase2/projections
+~~~
+
+`candidates.py` 默认读取 `golden/suite/python/bf16`、`golden/passage/bf16` 和 `golden/natural`，可用 `--short`、`--passage` 和 `--duration` 替换。最后一组来自使用三句文本和 `--predict --precision bf16 --no-tf32` 的 `capture.py`。加 `--plan` 只在 CPU 校验输入并打印矩阵。脚本清除环境中继承的 `IRO_*` 实验开关，每个候选独立传 `--variant 名称:开关=值,开关=值`。名称限字母、数字、下划线和半角连字符。每项固定长度先执行默认分块的生产路径，再执行 `--tile 0` 的无图追踪。分别检查与 Python 的差异，另列追踪与生产路径之间的 SHA256 和 WAV 差异。时长项独立核对 Token IDs、文本编码、时长 logits、预测帧数与舍入后的长度。保留全部报告、关键张量与 WAV，加 `--keep-traces` 保留完整张量。短句报警阈值沿用 `suite.py`，任一超限返回 1。
+
+`probe_projection.py` 取相同 BF16 输入，分别比较单分支与双分支 V 投影、不同输出类型、归约选项、逐步及合批时间表和低秩调制。可用 `--rust` 提供含 `attention_in_0` 的 Rust 追踪目录。比较前检查第一层注意力输入，禁止混用不同输入。低秩调制均从相同的 Python 时间表重新计算。候选与 Rust 的差异仍可能包含 Rust 上游时间表误差，只有在同表注入时才可解释为单独的低秩调制误差。
