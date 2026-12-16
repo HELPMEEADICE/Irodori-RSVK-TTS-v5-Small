@@ -259,6 +259,12 @@ impl Device {
                 Err(_) => self.pool.borrow().backend.prefer_compact_tail(),
             }
     }
+    pub fn fused_residual(&self) -> bool {
+        match std::env::var("IRO_RESIDUAL7") {
+            Ok(value) => value == "1",
+            Err(_) => self.pool.borrow().backend.prefer_residual7(),
+        }
+    }
     /// Use mmap offsets directly as DMA sources. Only the output of the
     /// embedding lookup is resident. All rounding remains on the device.
     pub fn embedding(&self, key: &str, ids: &[u32]) -> Result<T> {

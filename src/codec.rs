@@ -107,10 +107,7 @@ impl Device {
         self.measured("snake", || self.map(x, 7, Some(&a), None, 1.))
     }
     fn res(&self, x: &T, key: &str, dilation: usize) -> Result<T> {
-        if matches!(x.d, 96 | 192 | 384)
-            && x.len() >= 2_097_152
-            && std::env::var("IRO_RESIDUAL7").as_deref() == Ok("1")
-        {
+        if matches!(x.d, 96 | 192 | 384) && x.len() >= 2_097_152 && self.fused_residual() {
             let params = [
                 self.param(&format!("{key}.block.0.alpha"))?,
                 self.conv_weights(&format!("{key}.block.1"), false)?,

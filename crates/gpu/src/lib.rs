@@ -170,6 +170,9 @@ pub trait Backend {
     fn prefer_compact_tail(&self) -> bool {
         false
     }
+    fn prefer_residual7(&self) -> bool {
+        false
+    }
     fn max_buffer_bytes(&self) -> usize {
         usize::MAX
     }
