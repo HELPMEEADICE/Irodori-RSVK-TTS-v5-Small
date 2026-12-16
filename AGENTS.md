@@ -8,3 +8,5 @@
 - 所有计时必须等待 GPU，追踪日志不用于性能数据。区分应用池、后端工作区、驱动查询及系统工作集，注明硬件、步数、精度、输入和代码版本。版本改动后用独立输出目录，保留旧结果。发布前运行 tools/smoke-package.ps1 和 tools/api/smoke.py 并校验 ZIP 内容。
 - 第二阶段恢复时补读 OPTIMIZATION.md、PROFILING.md、NUMERICAL_VALIDATION.md。正式长句用 benchmarks/stress.ps1 的 long 场景，诊断事件、时间戳及追踪均需关闭。
 - 版本 15f7524 的完整矩阵用 benchmarks/acceptance.ps1 串行生成。固定可执行文件和新输出目录，不在测量期间覆盖该文件。long 使用 benchmarks/long.txt，standard 使用短文本，二者分别比较。每次升级核对生产回放及追踪，特别检查 BF16 标签、续写和三句时长。
+
+- 15f7524 为全矩阵对照，9109bdc 起在验证通过的设备默认启用跨请求回收。修改缓存或地址时运行 ./benchmarks/check-reuse.ps1 -Out <新目录>，核对发生实际回收及两种 SHA256。--verify-hashes 的记录属于诊断，勿纳入正式计时。初始模型检查与双端单独构建规则不变。
