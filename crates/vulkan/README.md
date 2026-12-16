@@ -62,7 +62,9 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。启用 BF16 参考调度时优先使用 MMA 尾块，保留 FMA 投影回退。
 
-## 打包 MLP 实验
+## 打包 MLP 与投影
+
+本机 RTX 5080 Laptop 的 BF16 参考调度默认启用这两项优化。设置 `IRO_VULKAN_MLP=0` 和 `IRO_VULKAN_PROJECT=0` 可分别关闭。在没有对应管线或工作区分配失败时回退到原有 GPU 算子。
 
 `IRO_VULKAN_MLP=1` 在 BF16 参考调度和 MMA 尾块都可用时，对 1024–3000 行采用两次调度。首个着色器同时计算 w1、w3，保留两次投影、SiLU 及门控乘积的 BF16 舍入。第二个着色器直接读取打包的门控乘积。仅初次使用时从设备页分配固定地址工作区，按最大行数向上补齐到 3008 行，共 22,138,880 字节。该工作区计入 Vulkan 页和 `vk_workspace packed_bytes`，未计入共享层应用池。
 

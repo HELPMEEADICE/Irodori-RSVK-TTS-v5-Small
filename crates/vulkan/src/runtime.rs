@@ -359,12 +359,12 @@ impl Vulkan {
                 || (matches!(i, PACK_ROWS | PROJECTION)
                     && (!self.reference_rf
                         || bytes.is_empty()
-                        || !option("IRO_VULKAN_PROJECT", false)))
+                        || !option("IRO_VULKAN_PROJECT", true)))
                 || (matches!(i, MLP_GATE | MLP_DOWN)
                     && (!self.reference_rf
                         || !self.mma_tail
                         || bytes.is_empty()
-                        || !option("IRO_VULKAN_MLP", false)))
+                        || !option("IRO_VULKAN_MLP", true)))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
