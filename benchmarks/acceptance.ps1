@@ -23,7 +23,7 @@ try {
     if(!$owned){throw 'Another acceptance benchmark is active'}
     if(!$Revision){$Revision=git rev-parse HEAD}
     $flags=@{}
-    Get-ChildItem Env:IRO_* | Where-Object Name -Match '^IRO_(CUDA|VULKAN|BATCH|COMPACT|MONO|RESIDUAL|BF16|CFG|EARLY)' | ForEach-Object {
+    Get-ChildItem Env:IRO_* | Where-Object Name -Match '^IRO_(CUDA|VULKAN|BATCH|COMPACT|MONO|RESIDUAL|BF16|CFG|EARLY|POOL|TRIM|LUFS)' | ForEach-Object {
         if($_.Value -match '^[A-Za-z0-9_-]+$'){ $flags[$_.Name]=$_.Value }
     }
     $manifest=[ordered]@{
