@@ -478,3 +478,21 @@ foreach ($name in $names) {
 ~~~
 
 仅第二条命令使用 GPU。第一条命令可选 `--export-weights`，将三个 BF16 权重展开为 FP32 小端测试文件，仅存于本地 Golden 下。首层实测 M=13，W1 和 W3 均以 K16、单一累加器复现 25,948 个元素。W2 的 9,984 个元素中，沿 K 不分段时差 3,045 项，每 256 项把部分和舍入 BF16、FP32 合计后再舍入时全等。独立的 960 次调度日志中，K=1996、N=768 的 M=2–16、17–128、129–160 行分别由算法 23 分为 8、5、3 路；反向形状为算法 23 不分段。分段数本身不能证明切点，其他行数需用对应输出复算。行数扫描的 W2 重复使用首层输入，其余五种形状使用常量输入。该扫描不测推理性能。
+
+### 2600107 参考编码与短投影组合复测
+
+以下以已建立的 BF16 额外样例、短句、三句及 60 秒参考目录为输入，使用同一个双端 EXE。依次运行，不与其他进程共享 GPU。输出目录必须为新目录。用 `--variant` 传入实验开关，不修改发行版的配置。前缀注入、逐算子追踪和性能数据另列。
+
+~~~powershell
+$flags = 'IRO_SPEAKER_MEAN=1,IRO_LUFS_FMA=1,IRO_CUDA_ENCODER_LT=1,IRO_CUDA_WEIGHT_NORM=1,IRO_CUDA_ENCODER_K16=1,IRO_CUDA_PREFIX_LT=1,IRO_CUDA_MASKED=1,IRO_VULKAN_ENCODER_K16=1,IRO_VULKAN_PREFIX=1,IRO_VULKAN_MASKED=1,IRO_VULKAN_WEIGHT=1,IRO_VULKAN_SNAKE=1,IRO_HISTORY_DTYPE=1,IRO_CUDA_SHORT_LT=1'
+$variant = "shortlt:$flags"
+$out = 'golden/phase2/recheck-shortlt'
+& $py -B -X utf8 tools/golden/bf16_cases.py --reference $ref --golden golden/phase2/bf16-extra --exe $exe --out "$out-extra" --backend both --variant $variant --cases continuation ref tag caption alternating
+& $py -B -X utf8 tools/golden/candidates.py --exe $exe --backend both --variant $variant --out "$out-passage"
+foreach ($b in 'cuda','vulkan') {
+    & $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --backend $b --exe $exe --variant $variant --out "$out-$b"
+}
+& $py -B -X utf8 tools/golden/summarize.py --run "extra=$out-extra" --run "fixed=$out-passage" --run "cu60=$out-cuda" --run "vk60=$out-vulkan" --out "$out.csv"
+~~~
+
+`summarize.py` 的 status 需同时核查原始错误、声学指标和相对发行版的变化。过原阈值仍可能有局部退化。参考噪声长度不匹配时保留失败，不裁剪、不拼接。
