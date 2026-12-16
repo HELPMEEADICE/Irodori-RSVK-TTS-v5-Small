@@ -74,11 +74,11 @@ try {
         } finally { $stream.Dispose() }
         # Read the actual compressed payload back. Compare the exact allowlist
         # and every digest, including config.yaml from the source tree.
-        $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path (Get-Location).Path "$dest-win64.zip"))
+        $payload=[IO.Compression.ZipFile]::OpenRead((Join-Path (Get-Location).Path "$dest-win64.zip"))
         try {
-            if ($zip.Entries.Count -ne $entries.Count) { throw 'Unexpected package file count' }
+            if ($payload.Entries.Count -ne $entries.Count) { throw 'Unexpected package file count' }
             foreach ($item in $entries) {
-                $entry=$zip.GetEntry($item)
+                $entry=$payload.GetEntry($item)
                 if (!$entry) { throw "Missing package entry $item" }
                 $source=if($item -eq 'config.yaml'){'config.yaml'}else{"$dest/$item"}
                 $expected=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
@@ -89,7 +89,7 @@ try {
                 if ($actual -ne $expected) { throw "Mismatched package entry $item" }
             }
             Write-Output "Verified $($entries.Count) ZIP entries and SHA256 digests for $Backend"
-        } finally { $zip.Dispose() }
+        } finally { $payload.Dispose() }
     }
     if ($ModelSource) {
         $src=(Resolve-Path -LiteralPath $ModelSource).Path
