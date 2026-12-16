@@ -26,6 +26,9 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
 - `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。
+- `IRO_CUDA_GEMM=bf16bias`、`bf16lt`、`bf16ref` 均包含 bf16out 的无偏置投影。对 RF 末端 1280 到 32 维的速度投影，bf16bias 使用 BF16 输出再加偏置。bf16lt 采用 cuBLASLt 默认启发式和偏置尾处理。bf16ref 在 SM120 尝试复现本机 PyTorch 2.10、cuBLAS 12.8 的分段归约和偏置舍入位置。cuBLASLt 只保存一个按行数和设备地址校验的计划，1 MiB 临时空间取自现有工作区。尝试指定算法前用库接口校验支持情况与工作区需求，失败则改用启发式结果。其他架构直接采用启发式。库和 GPU 改变后需要复验。
+- `IRO_CUDA_WELFORD=1` 对 BF16 的 768 维文本 LayerNorm 使用与 [ATen](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L122-L229) 相同的四个 warp 合并顺序。逐线程处理连续四个值，再按 512 元素步长继续。向量化读取和显式乘加保留分组的舍入点。
+- `IRO_MONO7=1` 在 CUDA 上启用 FP32 末端单声道直接卷积。每个线程块从共享内存中读取 22 个输入位置和 672 个权重，计算 16 个输出。保留本机长向量 GEMV 的 512 加 160 分段、16 组顺序求和及偏置顺序，跳过完整 im2col。
 - SM80 及更新架构可使用 BF16，SM75 混合精度选择 FP16，显式 FP16 也可在更新的 GPU 使用。混合精度权重在 GPU 上打包，激活在关键位置取整后以 FP32 暂存。投影用 16 位输入与权重、32 位累加。FP16 的指数范围小于 BF16，长文本或特殊输入需要额外校验。
 - 参考注意力拆为两次按头批处理的 GEMM 和一次稳定 softmax，按查询分片，保留全部合法键。SM80 及更新架构可设置 IRO_CUDA_FLASH=1，在混合精度下改用内嵌的 64×64 分块 Tensor Core 内核，包含局部掩码与尾块处理。在线 softmax 及概率舍入会产生数值差异。实验选项 IRO_CUDA_FLASH=pv16 会在 BF16 主模型保留 QK 的 BF16 输入，单独把概率和值转换成 FP16 做乘积，以增加概率尾数位。极小概率可能因 FP16 范围下溢，极大的 V 也可能溢出。
 - 默认在图捕获时检查 Map、Norm、RoPE 紧接同长度精度取整的序列。仅当后续命令在原临时数据被读取前完整覆盖该区间，且改写后的输出与输入不重叠时，才将取整合入前一个内核。这样既保留原舍入点，也保留图外可见的缓冲内容。可用 IRO_CUDA_FUSE_ROUND=0 和 IRO_NO_MODULATE=1 分别关闭图内舍入折叠和调制表直接读取。
@@ -51,6 +54,22 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 实验中调整倒数、融合 exp2 前的缩放与减法、交换两组 32 维 QK 或 PV 的累加次序均未消除偏差。60 秒 long.txt 第 0 层的 [1500,20,64] 查询及 1610 个有效键另有 1,920,000 个输出，efficient 有 1057 个差异，k8 为 0。预热 5 次后连续调用 100 次并同步，含输入格式转换和输出舍入的 eager 平均耗时分别为 0.359、0.431 ms。PyTorch 相同紧凑输入测得 Efficient 0.439 ms，cuDNN Attention 0.189 ms 且 1058 个差异。该 PyTorch 构建没有可用的 FlashAttention 后端。单算子回放无法证明端到端数值一致。
 
 同一三句样本的 ModernBERT 第 0 层 MLP 末投影 [14,3072] × [768,3072]ᵀ，在相同 GeGLU 输入上，普通路径相对 Python 有 3450/10752 项差异，bf16out 为 0。以上实验均不改变其他精度的验收标准。
+
+### BF16 速度投影
+
+用 [probe_output.py](../../tools/golden/probe_output.py) 的 `--profile-rows` 导出真实首步输入、权重和给定行数的 PyTorch 结果。各行数使用同一输入循环填充或截断，只有原始行数对应实际模型调用。复测时指定该输出目录。
+
+~~~powershell
+$env:IRO_CUDA_GEMM = 'bf16ref'
+cargo run --offline --release -p iro-cuda --example velocity -- golden/phase2/outrows
+~~~
+
+RTX 5080 Laptop 上逐一检查 1 到 768 行，PyTorch 在 52 到 532 行间使用算法 21 的 32×32 分块和 BF16 分段归约。日志中的 split 数 8 和 9 对应相同的 192 宽分段，最后一段宽 128。CUDA 13.3 上取相同分段、再将偏置移至 BF16 输出舍入后，354 行共 11328 项的差异从 2779 降为 0。保持库默认算法时差 3791 项。其余行数使用不分段的算法 21 和偏置尾处理。bf16ref 在上述 768 组和另测的 16 组（最多 3000 行）均与 Python 和自身图重放逐位相同。此结果限于该权重、输入和设备。
+
+### FP32 卷积
+
+- 66048×96 单声道末端，预热 5 次后同步计时 50 次，直接卷积平均 0.07002 ms，普通 im2col 加 GEMV 为 0.62218 ms。随机测试的 1、3、1920、66048 行逐位相同，8、17 行最大偏差为 0.00000072。
+- 膨胀率 1 的七点残差卷积，连续 30 次同步均值，七次 SGEMM 改为一次 SgemmBatched 后 66048×96 从 0.83147 增至 1.54371 ms，33024×192 从 1.31910 增至 2.82009 ms，均逐位相同。14520×384 还有 5367205 个差异。另用 64 MiB 内的紧凑 im2col 合行，20 次同步均值，前两种形状分别从 0.84195、1.34054 增至 1.03736、1.50128 ms。转置权重并改用 NN 布局能将 14520×384 从 2.32427 降为 1.78743 ms，但改变 5046073 个值且其余主形状更慢。这三项实验均已撤去。
 
 以下结果取自本机 RTX 5080 Laptop，在 CUDA 13.3 开发环境下使用 Rust Release 构建。微基准只比较独立算子，不能直接作为完整语音合成速度。
 
