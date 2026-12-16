@@ -134,6 +134,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     for name in [
         "pack16",
         "bias_round",
+        "modulate",
         "point",
         "gather",
         "slice_rows",
@@ -521,6 +522,11 @@ impl Backend for Cuda {
             .ok()
             .map(|(free, total)| (total - free, total))
     }
+    fn graph_abort(&mut self) {
+        self.recording = None;
+        self.packed = None;
+        self.graph = None;
+    }
     fn graph_begin(&mut self) {
         self.packed = None;
         self.graph = None;
@@ -676,6 +682,17 @@ impl Cuda {
         );
         self.stream.context().bind_to_thread()?;
         match op {
+            Op::Modulate { rows, index, gated } => {
+                ensure!(index < 72 && index.is_multiple_of(3), "invalid AdaLN index");
+                ensure!(gated == (c != 0), "invalid AdaLN gate input");
+                let len = size(&[rows, 1280])?;
+                let y = self.fp(out, len)?;
+                let x = self.fp(a, len)?;
+                let table = self.fp(b, 72 * 1280)? + (index * 1280 * 4) as u64;
+                let branch = if gated { self.fp(c, len)? } else { 0 };
+                let precision = if self.mixed { 1 + self.fp16 as u32 } else { 0 };
+                launch!(self, "modulate", len, y, x, table, branch, len as u32, precision);
+            }
             Op::Linear { m, n, k, bf16 } => {
                 let len = size(&[m, n])?;
                 let y = self.fp(out, len)?;

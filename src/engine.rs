@@ -159,6 +159,7 @@ impl Engine {
         })
     }
     pub fn info(&self) -> Value {
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut info = json!({"host":rss(),"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":self.d.dtype(),"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
         #[cfg(feature = "cuda")]
         if self.backend == "cuda" {
@@ -326,7 +327,9 @@ impl Engine {
             noise_path.is_none() || r.sampler.speaker_uncond_mode != "noise",
             "external noise is incompatible with speaker noise"
         );
-        let z = d.flow(&c, &initial, &r.sampler, seed)?;
+        let z = d
+            .flow(&c, &initial, &r.sampler, seed)
+            .inspect_err(|_| d.graph_abort())?;
         d.sync()?;
         let sample_ms = ms(t);
         let t = Instant::now();
@@ -342,7 +345,9 @@ impl Engine {
         } else {
             (z, 0)
         };
-        let y = d.decode(&z, self.step)?;
+        let (base, tile) = d.begin_decode(self.step);
+        let y = d.decode(&z, tile)?;
+        let decode_extra = d.end_decode(base);
         let mut audio = d.read(&y)?;
         audio.drain(..skip);
         audio.truncate(keep);
@@ -358,7 +363,7 @@ impl Engine {
             self.d.codec.release_pages()?;
         }
         let total = ms(start);
-        self.last = json!({"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
+        self.last = json!({"tile":tile,"decode_extra":decode_extra,"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
         Ok(audio)
     }
 }

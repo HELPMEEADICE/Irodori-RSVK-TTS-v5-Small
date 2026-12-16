@@ -156,6 +156,10 @@ struct Mod {
     scale: T,
     gate: T,
 }
+enum BlockMod<'a> {
+    Split(Mod),
+    Packed(&'a T, usize),
+}
 impl Device {
     fn contexts(&self, c: &Conditions, speaker_noise: Option<&T>) -> Result<Kv> {
         let mut layers = vec![];
@@ -211,7 +215,27 @@ impl Device {
             gate: self.round(self.unary(&part(2, "gate")?, 6)?)?,
         })
     }
-    fn adaln(&self, x: &T, m: &Mod) -> Result<T> {
+    fn apply_mod(&self, x: &T, m: &BlockMod<'_>, branch: Option<&T>) -> Result<T> {
+        match m {
+            BlockMod::Packed(table, index) => self.op(
+                x.rows,
+                x.d,
+                Op::Modulate {
+                    rows: x.rows,
+                    index: *index,
+                    gated: branch.is_some(),
+                },
+                x,
+                Some(table),
+                branch,
+            ),
+            BlockMod::Split(m) => match branch {
+                Some(y) => self.gated(x, &m.gate, y),
+                None => self.round(self.map(x, 8, Some(&m.scale), Some(&m.shift), 1.)?),
+            },
+        }
+    }
+    fn adaln(&self, x: &T, m: &BlockMod<'_>) -> Result<T> {
         let w = self.cached("ones", || self.put(&[1f32; 1280], 1280))?;
         let h = self.op(
             x.rows,
@@ -226,40 +250,50 @@ impl Device {
             Some(&w),
             None,
         )?;
-        self.round(self.map(&h, 8, Some(&m.scale), Some(&m.shift), 1.)?)
+        self.apply_mod(&h, m, None)
     }
     // Layout [layer, sublayer, shift|scale|gate, step, channel].
     // Only the most recent schedule survives a request. Slice selects all
     // 72 vectors with a single dispatch before replaying the captured graph.
-    fn precompute_modulations(&self, table: &T, schedule: &[f32]) -> Result<T> {
-        if let Some((times, m)) = &*self.schedule_cache.borrow() {
+    fn precompute_modulations(&self, schedule: &[f32]) -> Result<(T, Option<T>)> {
+        if let Some((times, table, m)) = &*self.schedule_cache.borrow() {
             if times == schedule {
-                return Ok(m.clone());
+                return Ok((table.clone(), Some(m.clone())));
             }
         }
         self.schedule_cache.borrow_mut().take();
+        let table = self.time_table(&schedule[..schedule.len() - 1])?;
         let packed = self.empty(72, table.rows * 1280)?;
         let mut offset = 0;
         for i in 0..12 {
             for name in ["attention", "mlp"] {
-                let m = self.modulation(table, &format!("blocks.{i}.{name}_adaln"))?;
+                let m = self.modulation(&table, &format!("blocks.{i}.{name}_adaln"))?;
                 for v in [m.shift, m.scale, m.gate] {
                     self.copy(&packed, &v, 0, offset, v.len())?;
                     offset += v.len();
                 }
             }
         }
-        *self.schedule_cache.borrow_mut() = Some((schedule.to_vec(), packed.clone()));
-        Ok(packed)
+        *self.schedule_cache.borrow_mut() =
+            Some((schedule.to_vec(), table.clone(), packed.clone()));
+        Ok((table, Some(packed)))
     }
-    fn block_mod(&self, packed: Option<&T>, index: usize, time: &T, p: &str) -> Result<Mod> {
+    fn block_mod<'a>(
+        &self,
+        packed: Option<&'a T>,
+        index: usize,
+        time: &T,
+        p: &str,
+        fused: bool,
+    ) -> Result<BlockMod<'a>> {
         match packed {
-            Some(x) => Ok(Mod {
+            Some(x) if fused => Ok(BlockMod::Packed(x, index)),
+            Some(x) => Ok(BlockMod::Split(Mod {
                 shift: self.range(x, index, 1)?,
                 scale: self.range(x, index + 1, 1)?,
                 gate: self.range(x, index + 2, 1)?,
-            }),
-            None => self.modulation(time, p),
+            })),
+            None => self.modulation(time, p).map(BlockMod::Split),
         }
     }
     fn scale_speaker(&self, kv: &mut Kv, scale: f32, s: &Sampling) -> Result<()> {
@@ -334,13 +368,13 @@ impl Device {
             );
             self.scale_speaker(&mut kv, k, s)?;
         }
-        let table = self.time_table(&ts[..s.num_steps])?;
-        let packed = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
-            Some(self.precompute_modulations(&table, &ts)?)
+        let (table, packed) = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
+            self.precompute_modulations(&ts)?
         } else {
-            None
+            (self.time_table(&ts[..s.num_steps])?, None)
         };
         let current = packed.as_ref().map(|_| self.empty(72, 1280)).transpose()?;
+        let fused = std::env::var_os("IRO_NO_MODULATE").is_none();
         let mut z = self.round(self.range(noise, 0, noise.rows)?)?;
         self.dump("noise", &z)?;
         if let Some(factor) = s.truncation_factor {
@@ -406,6 +440,7 @@ impl Device {
                     6 * i,
                     &time,
                     &format!("{key}.attention_adaln"),
+                    fused,
                 )?;
                 let h = self.adaln(&x, &m)?;
                 let mut a = vec![];
@@ -443,14 +478,15 @@ impl Device {
                 } else {
                     self.cat(&a.iter().collect::<Vec<_>>())?
                 };
-                x = self.gated(&x, &m.gate, &att)?;
+                x = self.apply_mod(&x, &m, Some(&att))?;
                 let m = self.block_mod(
                     current.as_ref(),
                     6 * i + 3,
                     &time,
                     &format!("{key}.mlp_adaln"),
+                    fused,
                 )?;
-                x = self.gated(&x, &m.gate, &self.mlp(&self.adaln(&x, &m)?, &key)?)?;
+                x = self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))?;
                 if step == 0 && self.trace.is_some() {
                     self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?
                 }

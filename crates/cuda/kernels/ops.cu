@@ -38,6 +38,22 @@ KERNEL bias_round(float *y, const float *bias, int length, int d,int fp16) {
     y[i]=round_mixed(fp16,bias ? y[i]+bias[i%d] : y[i]);
 }
 
+// Read a single AdaLN triplet in place, directly from the current time row.
+// Keep the multiply and add separate, including the gate's intermediate round.
+KERNEL modulate(float *y, const float *x, const float *table, const float *branch,
+                int length, int rounding) {
+    INDEX;
+    int col = i % 1280;
+    float v;
+    if (branch) {
+        float t = __fmul_rn(branch[i], table[2560 + col]);
+        v = __fadd_rn(x[i], rounding ? round_mixed(rounding-1,t) : t);
+    } else {
+        v = __fadd_rn(__fmul_rn(x[i], table[1280 + col]), table[col]);
+    }
+    y[i] = rounding ? round_mixed(rounding-1,v) : v;
+}
+
 KERNEL point(float *y, const float *x, const float *b, const float *c,
              int length, int d, int op, float scale,int fp16,int rounding) {
     INDEX;

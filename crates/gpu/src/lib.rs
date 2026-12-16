@@ -2,6 +2,14 @@ use anyhow::Result;
 pub type Id = usize; // 0 means absent
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
+    // a [rows,1280], b [72,1280] current modulation table. index = 3*j.
+    // gated: round(a + round(c * b[index+2])), c has a's shape.
+    // otherwise: round(a * b[index+1] + b[index]), c is absent.
+    Modulate {
+        rows: usize,
+        index: usize,
+        gated: bool,
+    },
     // activations f32, linear W [n,k] packed bf16 iff bf16=true. bias optional f32
     Linear {
         m: usize,
@@ -117,6 +125,7 @@ pub trait Backend {
         None
     }
     fn graph_begin(&mut self) {}
+    fn graph_abort(&mut self);
     fn graph_end(&mut self) -> Result<()> {
         Ok(())
     }

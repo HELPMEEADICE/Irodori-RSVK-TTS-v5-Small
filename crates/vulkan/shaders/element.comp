@@ -149,5 +149,17 @@ void main(){
             y[base+256]=trig.x;
             break;
         }
+        case 12: {
+            uint j=d+i%1280u;
+            if(p[3]!=0) {
+                // Match separate multiply, round, residual add and round.
+                // In FP32 mode the multiply must still not contract into FMA.
+                precise float product=c[i]*b[j+2560u];
+                y[i]=activation(a[i]+activation(product));
+            } else {
+                y[i]=activation(a[i]*b[j+1280u]+b[j]);
+            }
+            break;
+        }
     }
 }

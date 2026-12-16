@@ -18,6 +18,81 @@ fn check(g: &mut dyn Backend, id: Id, v: &[f32]) -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires CUDA"]
+fn modulation_is_bitwise_equivalent_to_maps() -> Result<()> {
+    const D: usize = 1280;
+    const ROWS: usize = 7;
+    const LEN: usize = D * ROWS;
+    const BYTES: usize = LEN * 4;
+    let map = |kind, d| Map {
+        len: LEN,
+        d,
+        kind,
+        scale: 1.0,
+    };
+    let op = |index, gated| Modulate {
+        rows: ROWS,
+        index,
+        gated,
+    };
+    let data: Vec<_> = (0..D * 72).map(|i| (i as f32 * 0.0345).sin()).collect();
+    for mode in ["fp32", "bf16", "fp16"] {
+        let mut gpu = iro_cuda::open(0)?;
+        let g = &mut *gpu;
+        match mode {
+            "bf16" => g.set_bf16(true),
+            "fp16" => g.set_fp16()?,
+            _ => {}
+        }
+        let x = upload(g, &data[..LEN])?;
+        let c = upload(g, &data[D..D + LEN])?;
+        let table = upload(g, &data)?;
+        let y = g.alloc(BYTES)?;
+        let tmp = g.alloc(BYTES)?;
+        let rounded = g.alloc(BYTES)?;
+        let expected = g.alloc(BYTES)?;
+        let small = g.alloc(BYTES - 1)?;
+        for i in [1, 70, 72, usize::MAX] {
+            assert!(g.run(op(i, false), y, x, table, 0).is_err());
+        }
+        assert!(g.run(op(0, true), y, x, table, 0).is_err());
+        assert!(g.run(op(0, false), y, x, table, c).is_err());
+        assert!(g.run(op(0, true), y, x, table, small).is_err());
+        assert!(g.run(op(0, true), small, x, table, c).is_err());
+        assert!(g.run(op(0, false), y, small, table, 0).is_err());
+        assert!(g.run(op(0, false), y, x, small, 0).is_err());
+        for i in [0, 33, 69] {
+            let row = |j| &data[j * D..(j + 1) * D];
+            let shift = upload(g, row(i))?;
+            let scale = upload(g, row(i + 1))?;
+            let gate = upload(g, row(i + 2))?;
+            for gated in [false, true] {
+                if gated {
+                    g.run(map(1, D), tmp, c, gate, 0)?;
+                    if mode != "fp32" {
+                        g.run(map(11, LEN), rounded, tmp, 0, 0)?;
+                    }
+                    let term = if mode == "fp32" { tmp } else { rounded };
+                    g.run(map(0, LEN), expected, x, term, 0)?;
+                } else {
+                    g.run(map(8, D), expected, x, scale, shift)?;
+                }
+                if mode != "fp32" {
+                    g.run(map(11, LEN), rounded, expected, 0, 0)?;
+                }
+                g.run(op(i, gated), y, x, table, if gated { c } else { 0 })?;
+                let mut a = vec![0; BYTES];
+                let mut b = vec![0; BYTES];
+                g.download(y, &mut a)?;
+                g.download(if mode == "fp32" { expected } else { rounded }, &mut b)?;
+                assert!(a == b, "{mode} index={i} gated={gated}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires a CUDA GPU with BF16, NVRTC, and cuBLAS"]
 fn ops() -> Result<()> {
     eprintln!("CUDA {:?}", iro_cuda::devices()?);

@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// One subgroup per 16x16 output. On short sequences the wider 32x64
+// kernel launches too few subgroups to keep the GPU occupied.
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared uint X[128];
+shared float T[256];
+void main(){
+    uint m=p[0],n=p[1],k=p[2];
+    uint lane=gl_SubgroupInvocationID;
+    uint row=gl_WorkGroupID.y*16;
+    uint col=gl_WorkGroupID.x*16;
+    coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseA> x;
+    coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    for(uint t=0;t<k;t+=16) {
+        coopMatLoad(w,b,(col*k+t)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for(uint i=0;i<2;i++){
+            uint r=row+i*8+lane/4;
+            uint addr=i*64+lane*2;
+            vec4 inputVal=r<m?a[(r*k+t)/4+lane%4]:vec4(0.);
+            uvec4 bits=floatBitsToUint(inputVal);
+            uvec4 rounded=bits+0x7fffu+((bits>>16)&1u);
+            rounded=mix(rounded,uvec4(0x7fc00000u),isnan(inputVal));
+            X[addr]=(rounded.x>>16)|(rounded.y&0xffff0000u);
+            X[addr+1]=(rounded.z>>16)|(rounded.w&0xffff0000u);
+        }
+        subgroupBarrier();
+        coopMatLoad(x,X,0,8,gl_CooperativeMatrixLayoutRowMajor);
+        accum=coopMatMulAdd(x,w,accum);
+        subgroupBarrier();
+    }
+    coopMatStore(accum,T,0,16,gl_CooperativeMatrixLayoutRowMajor);
+    subgroupBarrier();
+    uint j=col+lane%16;
+    float bias=p[4]!=0?c[j]:0.;
+    [[unroll]] for(uint i=0;i<8;i++) {
+        uint r=row+i*2+lane/16;
+        float z=T[i*32+lane]+bias;
+        uint bits=floatBitsToUint(z);
+        if(p[5]!=0 && !isnan(z)) z=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
+        if(r<m) y[r*n+j]=z;
+    }
+}

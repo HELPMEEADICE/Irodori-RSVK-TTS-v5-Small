@@ -6,6 +6,7 @@ use super::{Command, Op};
 /// Unknown or partial writes are conservative barriers.
 fn written(op: Op) -> usize {
     match op {
+        Op::Modulate { rows, .. } => rows * 1280,
         Op::Linear { m, n, .. } => m * n,
         Op::Map { len, .. } | Op::Copy { dst: 0, len, .. } => len,
         Op::Norm { rows, d, .. }

@@ -5,6 +5,7 @@ use super::device::Instance;
 use ash::{vk, Device};
 
 pub const SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mma.spv"));
+pub const SHORT_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mma16.spv"));
 
 #[repr(C)]
 struct BfloatFeatures {

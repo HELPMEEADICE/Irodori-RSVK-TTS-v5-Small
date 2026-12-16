@@ -11,8 +11,10 @@
 cargo test -p iro-vulkan --lib
 cargo test -p iro-vulkan --test compute -- --ignored --nocapture
 cargo test -p iro-vulkan --test conv7 -- --ignored --nocapture
+cargo test -p iro-vulkan --test modulate -- --ignored --nocapture
 $env:IRO_VULKAN_DEVICE = "1"
 cargo test -p iro-vulkan --test compute -- --ignored --nocapture
+cargo test -p iro-vulkan --test modulate -- --ignored --nocapture
 Remove-Item Env:IRO_VULKAN_DEVICE
 cargo run --release -p iro-vulkan --example profile
 $env:IRO_VULKAN_NO_MMA = "1"
@@ -22,6 +24,16 @@ Remove-Item Env:IRO_VULKAN_NO_MMA
 
 第二次回归适用于有两张 GPU 的机器。可用 `irodori devices` 查询编号。微基准固定使用设备 0，先预热一次，再记录七次独立提交并等待 fence 的中位耗时。它包含 CPU 录制和提交，不含管线初始化、上传和结果回读。输出校验和仅用于快速检查，误差断言在 `tests/compute.rs`。
 
+在设备 0 支持 BF16 协作矩阵的机器上，可单独验证短句投影。默认每个工作组负责 32×64 个输出，短句实验对 2 至 128 行的输入改用 16×16 分块，以便同时调度更多工作组。该选项不改变内积累加次序，也不分配额外全局工作区。短句微基准按每批 32 次算子调用计算单次平均时间，报告七批的中位数。
+
+```powershell
+cargo test -p iro-vulkan --lib compare_mma_tiles -- --ignored --nocapture
+cargo run --release -p iro-vulkan --example profile -- --short
+$env:IRO_VULKAN_SMALL_MMA = "1"
+cargo run --release -p iro-vulkan --example profile -- --short
+Remove-Item Env:IRO_VULKAN_SMALL_MMA
+```
+
 ## 计算路径
 
 - 通用路径要求 Vulkan 1.1、计算队列、四个 storage buffer 绑定、128 个工作组线程和至少 16 KiB 工作组共享内存。枚举时排除 CPU 设备，优先独显。每个张量须满足该设备的 `maxStorageBufferRange`，超限会返回错误。
@@ -29,6 +41,7 @@ Remove-Item Env:IRO_VULKAN_NO_MMA
 - 对支持 BF16 协作矩阵的设备，查询驱动扩展、特性、子组大小和实际矩阵形状。当前使用 32 线程子组和 16×16×16 的 BF16 输入、FP32 累加。输出宽度须是 64 的倍数，内积长度须是 16 的倍数。设备、构建期编译器或张量形状不满足要求时使用通用计算着色器。单行及单通道线性层单独走矩阵向量乘法。
 - SDPA 每次读入 16 个键值，用在线 softmax 累积最大值、分母和加权值，FP32 计算，不分配完整分数矩阵。支持 32 线程子组和 shuffle 的 NVIDIA 设备可在寄存器保存查询，每个工作组处理 32 个查询。Intel 核显实测该变体数值不符，其余厂商统一使用共享内存处理 16 个查询。设置 `IRO_VULKAN_NO_SHUFFLE=1` 可禁用前者。
 - 可选 FP16 模式用 GLSL 显式实现 IEEE 最近偶数舍入，权重和激活仍在 GPU 上处理，使用通用着色器、FP32 累加。FP16 与 BF16 范围不同，请分别校验精度。
+- DiT 各层调制直接访问当前步的 [72,1280] 表，按偏移读取 shift、scale、gate。门控先把乘积舍入到模型精度，再做残差相加和第二次舍入。普通仿射变换乘加后只舍入一次。设置 `IRO_NO_MODULATE=1` 可改回拆分向量和独立算子。
 - 初始噪声按每个标量一个子序列计算 Philox4x32-10 和 Box-Muller。用 `IRO_VULKAN_NOISE_GOLDEN` 指定 seed 42 的 Python CUDA FP32 初始噪声绝对路径时，`compute` 额外比较该噪声文件（最多 48000 个值）。设备数值精度、高斯变换和 CUDA 设备原生调度会影响逐位一致性，跨后端逐层验证使用同一份初始噪声。
 - DACVAE 残差中的 7 点卷积用共享内存直接从输入加载膨胀窗口，使用和展开后 GEMM 相同的 FP32 累加顺序。设置 `IRO_VULKAN_NO_CONV7=1` 可强制使用 im2col 路径。在算子测试中设置 `IRO_VULKAN_PROFILE=1` 可对 5 组实际通道和膨胀系数进行对照，计时为连续 7 次算子调用并等待 fence 的平均耗时。
 - 64 MiB 显存页按设备要求对齐并子分配，释放时合并相邻空闲区。超过 32 MiB 的张量单独分配。主程序维护跨请求的张量池。本后端的显存页、32 MiB 主机暂存区和驱动开销不包含在逻辑张量字节数中。若支持 `VK_EXT_memory_budget`，`driver_memory` 返回设备本地堆的进程用量估计与动态预算，单位为字节。集显通常使用共享系统内存。
@@ -49,3 +62,5 @@ Remove-Item Env:IRO_VULKAN_NO_MMA
 | FP32 7 点卷积，32768 帧、192 通道、膨胀系数 3 | 2.754 ms | 2.063 ms | 7 次平均 |
 
 7 点卷积对显式 im2col + GEMM 的测试逐位一致。31 查询、43 键、3 头的全局 SDPA 对 Rust 标量对照最大绝对误差为 RTX 1.937e-6 和 Intel 1.967e-6。seed 42 前 1600 个正态样本对 Python CUDA 的最大绝对误差为 RTX 1.826e-6 和 Intel 1.610e-6。每项对照仅代表该测试向量。
+
+RTX 与 Intel 分别在 FP32、BF16、FP16 下测试了第 0、3、69 行起始的三组调制参数，25×1280 输入上的仿射和门控结果均与拆分算子逐位一致。RTX 上额外对比 BF16 协作矩阵两种分块，五组短句投影在输出舍入前、后均逐位一致，共对比 643072 个数值。

@@ -19,6 +19,9 @@ pub struct Stats {
     pub d2h: usize,
     pub dispatches: usize,
     pub retries: usize,
+    pub decode_scratch_peak: usize,
+    #[serde(skip)]
+    pub stage_peak: usize,
 }
 struct Pool {
     backend: Box<dyn Backend>,
@@ -71,6 +74,7 @@ impl Pool {
         };
         self.stats.active += bytes;
         self.stats.peak = self.stats.peak.max(self.stats.active);
+        self.stats.stage_peak = self.stats.stage_peak.max(self.stats.active);
         Ok((id, bytes))
     }
 }
@@ -113,7 +117,7 @@ pub struct Device {
     pub main: Weights,
     pub codec: Weights,
     cache: RefCell<HashMap<String, T>>,
-    pub schedule_cache: RefCell<Option<(Vec<f32>, T)>>,
+    pub schedule_cache: RefCell<Option<(Vec<f32>, T, T)>>,
     pub bf: bool,
     pub trace: Option<PathBuf>,
 }
@@ -173,6 +177,26 @@ impl Device {
     }
     pub fn stats(&self) -> Stats {
         self.pool.borrow().stats.clone()
+    }
+    pub fn begin_decode(&self, requested: usize) -> (usize, usize) {
+        let mut p = self.pool.borrow_mut();
+        let start = p.stats.active;
+        p.stats.stage_peak = start;
+        let spare = p.budget.saturating_sub(start);
+        // Preserve explicit whole-tensor mode. Reserve headroom for loading
+        // codec weights. Bucket sizes stabilize the pool across requests.
+        let max_step = match spare / 1048576 {
+            0..=512 => 1024,
+            513..=1024 => 2048,
+            _ => usize::MAX,
+        };
+        (start, requested.min(max_step))
+    }
+    pub fn end_decode(&self, start: usize) -> usize {
+        let mut p = self.pool.borrow_mut();
+        let delta = p.stats.stage_peak.saturating_sub(start);
+        p.stats.decode_scratch_peak = p.stats.decode_scratch_peak.max(delta);
+        delta
     }
     pub fn sync(&self) -> Result<()> {
         self.pool.borrow_mut().backend.sync()
@@ -428,6 +452,9 @@ impl Device {
 impl Device {
     pub fn graph_begin(&self) {
         self.pool.borrow_mut().backend.graph_begin()
+    }
+    pub fn graph_abort(&self) {
+        self.pool.borrow_mut().backend.graph_abort()
     }
     pub fn graph_end(&self) -> Result<()> {
         self.pool.borrow_mut().backend.graph_end()

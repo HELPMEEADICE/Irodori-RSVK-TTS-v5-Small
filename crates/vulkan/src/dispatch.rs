@@ -76,6 +76,15 @@ impl Grid {
             Ok(())
         };
         match op {
+            Modulate { rows, index, gated } => {
+                ensure!(
+                    index < 72 && index.is_multiple_of(3),
+                    "invalid modulation index"
+                );
+                let len = elements(&[rows, 1280])?;
+                check(len, len, 72 * 1280, if gated { len } else { 0 })?;
+                Self::element(&[12, len, index * 1280, gated as usize])
+            }
             Linear { m, n, k, bf16 } => {
                 let weights = elements(&[k, n])?;
                 check(
@@ -244,6 +253,28 @@ impl Grid {
                 Self::element(&[9, rows * d, d, rows])
             }
         }
+    }
+}
+
+#[test]
+fn modulation_bounds() {
+    let op = |index, gated| Op::Modulate {
+        rows: 2,
+        index,
+        gated,
+    };
+    let full = [2 * 1280 * 4, 2 * 1280 * 4, 72 * 1280 * 4, 2 * 1280 * 4];
+    assert!(Grid::for_op(op(69, true), full).is_ok());
+    for i in 0..4 {
+        let mut short = full;
+        short[i] -= 4;
+        assert!(Grid::for_op(op(69, true), short).is_err());
+    }
+    let mut affine = full;
+    affine[3] = 0;
+    assert!(Grid::for_op(op(0, false), affine).is_ok());
+    for index in [1, 70, 72, usize::MAX] {
+        assert!(Grid::for_op(op(index, false), affine).is_err());
     }
 }
 

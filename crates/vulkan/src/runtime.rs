@@ -35,6 +35,7 @@ struct Vulkan {
     failed: bool,
     round_linear: bool,
     fp16: bool,
+    small_mma: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -70,6 +71,12 @@ impl Drop for Vulkan {
 }
 
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    Ok(open_device(
+        index,
+        std::env::var_os("IRO_VULKAN_SMALL_MMA").is_some(),
+    )?)
+}
+fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
     let instance = Instance::new()?;
     let mut adapter = instance
         .adapters()?
@@ -118,6 +125,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             failed: false,
             round_linear: false,
             fp16: false,
+            small_mma,
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -236,6 +244,12 @@ impl Vulkan {
                     }
                 }
                 Err(error) => return Err(error).with_context(|| format!("Vulkan pipeline {i}")),
+            }
+        }
+        if self.adapter.mma && !super::coop::SHORT_SHADER.is_empty() && self.small_mma {
+            match self.create_pipeline(super::coop::SHORT_SHADER) {
+                Ok(pipeline) => self.pipelines.push(pipeline),
+                Err(error) => eprintln!("Vulkan small matrix pipeline disabled: {error}"),
             }
         }
         Ok(())
@@ -367,6 +381,9 @@ impl Backend for Vulkan {
     }
     fn driver_memory(&self) -> Option<(usize, usize)> {
         self.adapter.budget(&self._instance)
+    }
+    fn graph_abort(&mut self) {
+        self.capture = None;
     }
     fn graph_begin(&mut self) {
         // Primary commands may still refer to the outgoing graph.
@@ -505,7 +522,10 @@ impl Backend for Vulkan {
                 grid.groups[0] = rows.div_ceil(32) as u32;
             }
         }
-        if matches!(op, Op::Map { .. } | Op::Rope { split: true, .. }) {
+        if matches!(
+            op,
+            Op::Map { .. } | Op::Rope { split: true, .. } | Op::Modulate { .. }
+        ) {
             grid.constants[8] = self.round_linear as u32;
         }
         if let Op::Linear {
@@ -523,8 +543,13 @@ impl Backend for Vulkan {
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
-                grid.shader = SHADERS.len();
-                grid.groups = [(n / 64) as u32, m.div_ceil(32) as u32, 1];
+                let short = self.small_mma
+                    && m <= 128
+                    && self.pipelines.len() > SHADERS.len() + 1
+                    && n / 16 <= 65535;
+                let (tm, tn) = if short { (16, 16) } else { (32, 64) };
+                grid.shader = SHADERS.len() + usize::from(short);
+                grid.groups = [(n / tn) as u32, m.div_ceil(tm) as u32, 1];
             }
         }
         self.enqueue(grid, buffers)
@@ -554,4 +579,69 @@ impl Backend for Vulkan {
         self.failed = false;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "scheduled BF16 cooperative matrix device required"]
+fn compare_mma_tiles() -> Result<()> {
+    let mut gpu = open_device(0, true)?;
+    ensure!(
+        gpu.adapter.mma && gpu.pipelines.len() == SHADERS.len() + 2,
+        "both BF16 cooperative matrix kernels required"
+    );
+    for (m, n, k) in [
+        (25, 1280, 1280),
+        (50, 1280, 1280),
+        (25, 1280, 3840),
+        (25, 3840, 1280),
+        (127, 768, 768),
+    ] {
+        let x = gpu.alloc(m * k * 4)?;
+        let w = gpu.alloc(n * k * 4)?;
+        let b = gpu.alloc(n * 4)?;
+        let packed = gpu.alloc(n * k * 2)?;
+        let y = gpu.alloc(m * n * 4)?;
+        gpu.normal(x, m * k, 42, 0)?;
+        gpu.normal(w, n * k, 42, 1)?;
+        gpu.normal(b, n, 42, 2)?;
+        gpu.run(Op::Pack { len: n * k }, packed, w, 0, 0)?;
+        for rounded in [false, true] {
+            gpu.set_bf16(rounded);
+            let mut run = |small_mma| -> Result<Vec<f32>> {
+                gpu.small_mma = small_mma;
+                gpu.run(
+                    Op::Linear {
+                        m,
+                        n,
+                        k,
+                        bf16: true,
+                    },
+                    y,
+                    x,
+                    packed,
+                    b,
+                )?;
+                let mut values = vec![0f32; m * n];
+                gpu.download(y, bytemuck::cast_slice_mut(&mut values))?;
+                ensure!(values.iter().all(|v| v.is_finite()), "nonfinite matmul");
+                Ok(values)
+            };
+            let old = run(false)?;
+            let new = run(true)?;
+            let mismatch = old
+                .iter()
+                .zip(&new)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!(
+                "{m}x{n}x{k}, rounded={rounded}, different={mismatch}/{}",
+                old.len()
+            );
+            assert_eq!(mismatch, 0);
+        }
+        for id in [x, w, b, packed, y] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
 }
