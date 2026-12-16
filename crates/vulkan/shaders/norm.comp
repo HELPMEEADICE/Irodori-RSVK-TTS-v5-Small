@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x=128) in;
+layout(constant_id=0) const bool referenceWeight=false;
 shared float scratch[128];
 float total(float x) {
     uint i=gl_LocalInvocationIndex;
@@ -19,6 +20,27 @@ void main(){
     uint row=groupId();
     if(row>=p[0]) return;
     uint d=p[1],start=row*d,lane=gl_LocalInvocationIndex;
+    if(referenceWeight && p[3]==2) {
+        // The PyTorch CUDA first-dimension reduction uses 256 lanes.
+        // Pair lane i with i+128 for its first tree level.
+        precise vec2 sum=vec2(0.);
+        for(uint i=lane;i<d;i+=256) {
+            vec2 v=vec2(a[start+i],i+128u<d?a[start+i+128u]:0.);
+            sum=fma(v,v,sum);
+        }
+        precise float ss=total(sum.x+sum.y);
+        // Correct the two separate FP32 roundings before applying gain.
+        precise float root=sqrt(ss);
+        precise float residual=fma(-root,root,ss);
+        root=fma(residual,0.5/root,root);
+        precise float inv=1./root;
+        inv=fma(fma(-root,inv,1.),inv,inv);
+        for(uint i=lane;i<d;i+=128) {
+            precise float value=(b[row]*a[start+i])*inv;
+            emitValue(start+i,value);
+        }
+        return;
+    }
     float mean=0;
     if(p[3]==1){
         float sum=0;

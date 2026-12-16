@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
+pub const NORM: usize = 1;
 pub const SHUFFLE: usize = 6;
 pub const NORM64: usize = 7;
 pub const FMA_MLP: usize = 8;
@@ -209,7 +210,7 @@ impl Grid {
     }
     fn norm(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[0]);
-        Self::new(1, [x, y, 1], p)
+        Self::new(NORM, [x, y, 1], p)
     }
     pub fn for_op(op: Op, bytes: [usize; 4]) -> Result<Self> {
         use Op::*;

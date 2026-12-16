@@ -2,8 +2,8 @@ use super::{
     device::{Adapter, Instance},
     dispatch::{
         Grid, ADALN, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT, FMA_MLP,
-        JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM64, PACK_ROWS, PREFIX, PROJECTION,
-        RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64, PACK_ROWS, PREFIX,
+        PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -401,6 +401,7 @@ impl Vulkan {
                 continue;
             }
             let specialize = (i == SHADERS.len() && self.mma_tail)
+                || (i == NORM && option("IRO_VULKAN_WEIGHT", false))
                 || (i == MLP_GATE && self.pack_gate)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
