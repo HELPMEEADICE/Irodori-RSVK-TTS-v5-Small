@@ -44,6 +44,7 @@ struct Vulkan {
     norm64: bool,
     fma_mlp: bool,
     wide_mlp: bool,
+    rf_bias: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -146,6 +147,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             norm64,
             fma_mlp,
             wide_mlp: std::env::var("IRO_VULKAN_FMA_WIDE").as_deref() == Ok("1"),
+            rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -702,6 +704,11 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
+            // The RF output projection may materialize BF16 before bias.
+            // Other biased projections still add the bias to FP32 accumulators.
+            grid.constants[6] =
+                (self.rf_bias && c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280)
+                    as u32;
             if !self.fp16
                 && self.adapter.mma
                 && m > 1

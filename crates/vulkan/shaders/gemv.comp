@@ -28,7 +28,7 @@ void main() {
         barrier();
     }
     if(x==0 && row<m && col<n) {
-        float z=sums[r][0]+(p[4]==0?0.:c[col]);
+        float z=(p[6]!=0?roundMixed(sums[r][0]):sums[r][0])+(p[4]==0?0.:c[col]);
         y[id]=p[5]!=0?roundMixed(z):z;
     }
 }

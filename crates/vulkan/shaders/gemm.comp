@@ -38,7 +38,7 @@ void main(){
         float bias=p[4]==0?0.0:c[col];
         for(uint r=0;r<4;r++) {
             uint row=tileRow+ty+8*r;
-            float z=acc[r][j]+bias;
+            float z=(p[6]!=0?roundMixed(acc[r][j]):acc[r][j])+bias;
             if(row<m) y[row*n+col]=p[5]!=0?roundMixed(z):z;
         }
     }

@@ -45,7 +45,12 @@ void main(){
     float bias=p[4]!=0?c[j]:0.;
     [[unroll]] for(uint i=0;i<8;i++) {
         uint r=row+i*2+lane/16;
-        float z=T[i*32+lane]+bias;
+        float v=T[i*32+lane];
+        if(p[6]!=0 && !isnan(v)){
+            uint pre=floatBitsToUint(v);
+            v=uintBitsToFloat((pre+0x7fffu+((pre>>16)&1u))&0xffff0000u);
+        }
+        float z=v+bias;
         uint bits=floatBitsToUint(z);
         if(p[5]!=0 && !isnan(z)) z=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
         if(r<m) y[r*n+j]=z;
