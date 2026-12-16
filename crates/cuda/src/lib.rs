@@ -594,8 +594,26 @@ impl Cuda {
             .min(max_pitch);
         let chunk = (pitch - 6) * dilation;
         let groups = pitch * dilation / 7;
-        let input = (pitch * dilation + 6) * channels;
-        let output = pitch * dilation * channels;
+        // Optional: round the number of SGEMM columns, not the phase
+        // stride. The extra windows are never copied out. Leave room for
+        // all six lookahead rows without increasing the allocated bucket.
+        let groups = if self.sm120
+            && channels == 96
+            && snake.is_some()
+            && std::env::var("IRO_CUDA_CONV7_PAD").as_deref() == Ok("1")
+        {
+            let elements = |n| wlen + (14 * n + 6) * channels;
+            let padded = groups.next_multiple_of(16);
+            if elements(padded) <= elements(groups).next_power_of_two() {
+                padded
+            } else {
+                groups
+            }
+        } else {
+            groups
+        };
+        let input = (groups * 7 + 6) * channels;
+        let output = groups * 7 * channels;
         self.packed = None;
         let weights = self.workspace(4 * (wlen + input + output))?;
         let packed = weights + (wlen * 4) as u64;

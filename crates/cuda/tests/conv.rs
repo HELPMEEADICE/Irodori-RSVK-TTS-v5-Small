@@ -88,6 +88,15 @@ fn fused_residual() -> Result<()> {
                     "reuse T={rows} C={c} d={d}"
                 );
                 assert!(g.residual7(x, x, x, weights, rows, c, d).is_err());
+                if c == 96 {
+                    std::env::set_var("IRO_CUDA_CONV7_PAD", "1");
+                    assert!(g.residual7(y, y, x, weights, rows, c, d)?);
+                    std::env::remove_var("IRO_CUDA_CONV7_PAD");
+                    assert!(
+                        expected == download(g, y, len)?,
+                        "padded T={rows} C={c} d={d}"
+                    );
+                }
             }
             if profile {
                 for _ in 0..5 {
