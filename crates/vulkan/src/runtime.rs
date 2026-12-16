@@ -758,6 +758,7 @@ impl Backend for Vulkan {
                 grid.constants[7] = match (n, k) {
                     (3840, 1280) => 1,
                     (1280, 192) => 2,
+                    (1280, 512) => 3,
                     _ => 0,
                 };
             }
