@@ -172,6 +172,16 @@ void main(){
         case 6: {
             float sum=0;
             for(uint row=0;row<p[3];++row) sum+=a[row*d+i];
+            if(p[4]!=0) {
+                // The speaker summary divides two BF16 reductions. The
+                // duration and sampler means use the original FP32 path.
+                precise float num=uintBitsToFloat(bf16(sum)<<16);
+                precise float den=uintBitsToFloat(bf16(float(p[3]))<<16);
+                precise float value=num/den;
+                value=fma(fma(-den,value,num),1./den,value);
+                y[i]=uintBitsToFloat(bf16(value)<<16);
+                break;
+            }
             y[i]=sum/float(p[3]);break;
         }
         case 7: {

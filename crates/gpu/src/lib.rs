@@ -66,6 +66,12 @@ pub enum Op {
         rows: usize,
         d: usize,
     }, // x [rows,d] -> [d]
+    /// Summary of one unpadded speaker sequence. Accumulate in FP32 and
+    /// round both reductions before division, as in _prepend_masked_mean_token.
+    SpeakerMean {
+        rows: usize,
+        d: usize,
+    }, // bf16(bf16(sum_rows(x)) / bf16(rows))
     WeightNorm {
         rows: usize,
         d: usize,

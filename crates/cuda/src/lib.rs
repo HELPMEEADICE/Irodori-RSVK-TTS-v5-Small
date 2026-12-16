@@ -2102,10 +2102,11 @@ impl Cuda {
                     rounding
                 );
             }
-            Op::Mean { rows, d } => {
+            Op::Mean { rows, d } | Op::SpeakerMean { rows, d } => {
                 let x = self.fp(a, size(&[rows, d])?)?;
                 let y = self.fp(out, d)?;
-                launch!(self, "mean", d, y, x, d as u32, rows as u32);
+                let speaker = matches!(op, Op::SpeakerMean { .. }) as u32;
+                launch!(self, "mean", d, y, x, d as u32, rows as u32, speaker);
             }
             Op::Im2col {
                 rows,

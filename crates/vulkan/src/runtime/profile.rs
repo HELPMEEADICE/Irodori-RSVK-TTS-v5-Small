@@ -54,6 +54,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
             "softplus",
             "exp",
         ][p[3] as usize],
+        0 if p[0] == 6 && p[4] != 0 => "speaker_mean",
         0 => [
             "map",
             "pack",

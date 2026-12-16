@@ -177,6 +177,7 @@ impl Profile {
             Op::Pack { len } => ("Pack", [len, 0, 0]),
             Op::WeightNorm { rows, d } => ("WeightNorm", [rows, d, 0]),
             Op::Mean { rows, d } => ("Mean", [rows, d, 0]),
+            Op::SpeakerMean { rows, d } => ("SpeakerMean", [rows, d, 0]),
             Op::Gather { rows, d } => ("Gather", [rows, d, 0]),
             Op::Slice {
                 rows, stride, d, ..

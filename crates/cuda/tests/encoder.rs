@@ -1,6 +1,50 @@
 //! The reference encoder evaluates an FP32 dot product in K order.
 //! Use nontrivial bias to also exercise the separate addition.
 use anyhow::{ensure, Result};
+use iro_gpu::Op;
+
+#[test]
+#[ignore = "requires CUDA"]
+fn speaker_mean() -> Result<()> {
+    let mut g = iro_cuda::open(0)?;
+    g.set_bf16(true);
+    let bf = |v: f32| {
+        let u = v.to_bits();
+        f32::from_bits((u + 32767 + ((u >> 16) & 1)) & 0xffff0000)
+    };
+    // Include a count above the last consecutive BF16 integer.
+    for rows in [13, 257] {
+        let d = 768;
+        let mut input = Vec::with_capacity(rows * d * 4);
+        let mut sums = vec![0f32; d];
+        for r in 0..rows {
+            for (i, sum) in sums.iter_mut().enumerate() {
+                let v = bf(((r * 73 + i * 37) % 1023) as f32 / 512. - 1.);
+                input.extend_from_slice(&v.to_le_bytes());
+                *sum += v;
+            }
+        }
+        let x = g.alloc(input.len())?;
+        let y = g.alloc(d * 4)?;
+        g.upload(x, &input)?;
+        for op in [Op::Mean { rows, d }, Op::SpeakerMean { rows, d }] {
+            g.run(op, y, x, 0, 0)?;
+            let mut data = vec![0; d * 4];
+            g.download(y, &mut data)?;
+            for (a, &sum) in data.as_chunks::<4>().0.iter().zip(&sums) {
+                let expected = if matches!(op, Op::Mean { .. }) {
+                    sum / rows as f32
+                } else {
+                    bf(bf(sum) / bf(rows as f32))
+                };
+                assert_eq!(*a, expected.to_le_bytes());
+            }
+        }
+        g.free(x)?;
+        g.free(y)?;
+    }
+    Ok(())
+}
 
 #[test]
 #[ignore = "requires CUDA SM120"]

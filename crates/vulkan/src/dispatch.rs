@@ -351,9 +351,9 @@ impl Grid {
                     f(step),
                 ])
             }
-            Mean { rows, d } => {
+            Mean { rows, d } | SpeakerMean { rows, d } => {
                 check(d, elements(&[rows, d])?, 0, 0)?;
-                Self::element(&[6, d, d, rows])
+                Self::element(&[6, d, d, rows, matches!(op, SpeakerMean { .. }) as usize])
             }
             Im2col {
                 rows,
@@ -463,6 +463,16 @@ fn dit_interval_boundaries() {
         assert_eq!(intervals(end), expected);
     }
     assert_eq!(dit_interval(177, 32, 1280), 0);
+}
+
+#[test]
+fn speaker_mean_isolated() {
+    let bytes = [768 * 4, 13 * 768 * 4, 0, 0];
+    let plain = Grid::for_op(Op::Mean { rows: 13, d: 768 }, bytes).unwrap();
+    let speaker = Grid::for_op(Op::SpeakerMean { rows: 13, d: 768 }, bytes).unwrap();
+    assert_eq!(&plain.constants[..5], &[6, 768, 768, 13, 0]);
+    assert_eq!(&speaker.constants[..5], &[6, 768, 768, 13, 1]);
+    assert!(Grid::for_op(Op::SpeakerMean { rows: 14, d: 768 }, bytes).is_err());
 }
 
 #[test]

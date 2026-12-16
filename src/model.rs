@@ -238,7 +238,24 @@ impl Device {
         }
         x = self.norm(&x, &format!("{name}_norm"), false)?;
         if name == "speaker" {
-            x = self.cat(&[&self.mean(&x)?, &x])?
+            let summary = if self.dtype() == "bf16"
+                && std::env::var("IRO_SPEAKER_MEAN").as_deref() == Ok("1")
+            {
+                self.op(
+                    1,
+                    x.d,
+                    Op::SpeakerMean {
+                        rows: x.rows,
+                        d: x.d,
+                    },
+                    &x,
+                    None,
+                    None,
+                )?
+            } else {
+                self.mean(&x)?
+            };
+            x = self.cat(&[&summary, &x])?
         }
         self.dump(name, &x)?;
         Ok(x)

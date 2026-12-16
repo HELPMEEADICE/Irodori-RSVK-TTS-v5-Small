@@ -146,11 +146,13 @@ KERNEL transpose(float *y, const float *x, int length, int d, int rows) {
     y[i] = x[(i%rows)*d + i/rows];
 }
 
-KERNEL mean(float *y, const float *x, int length, int rows) {
+KERNEL mean(float *y, const float *x, int length, int rows, int speaker) {
     INDEX;
     float sum=0.f;
     for(int r=0;r<rows;r++) sum+=x[r*length+i];
-    y[i]=sum/rows;
+    // The masked sum and valid count are BF16 tensors before division.
+    y[i]=speaker ? round_mixed(0,__fdiv_rn(round_mixed(0,sum),round_mixed(0,(float)rows)))
+                 : sum/rows;
 }
 
 __device__ __forceinline__ float warp_sum(float sum) {
