@@ -564,6 +564,9 @@ impl Backend for Cuda {
         self.residual_conv7(out, x, w, b, rows, channels, dilation)
     }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
+        if std::env::var("IRO_MONO7").as_deref() != Ok("1") {
+            return Ok(false);
+        }
         ensure!(
             out != x && out != w && out != b,
             "CUDA convolution requires distinct output"

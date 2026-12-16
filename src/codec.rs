@@ -36,7 +36,7 @@ impl Device {
             && dilation == 1
             && w.rows == 1
             && x.d == 96
-            && std::env::var("IRO_MONO7").as_deref() == Ok("1")
+            && std::env::var("IRO_MONO7").as_deref() != Ok("0")
         {
             if let Some(y) = self.conv7_mono(x, &w, &b)? {
                 return Ok(y);
@@ -167,7 +167,7 @@ impl Device {
         }
         // Do not upsample the discarded eight-frame halo. Align the useful
         // interval to at most three tiles while retaining full upstream context.
-        let compact = step >= 1024 && std::env::var("IRO_COMPACT_TAIL").as_deref() == Ok("1");
+        let compact = self.compact_tail(step);
         let block = if compact { step * 3 / 120 } else { block };
         let out = self.empty(z.rows * 1920, 1)?;
         for start in (0..z.rows).step_by(block) {

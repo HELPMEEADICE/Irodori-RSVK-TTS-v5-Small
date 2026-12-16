@@ -52,11 +52,15 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
-## FP32 残差卷积实验
+## 已验证内核的设备选择
+
+NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_NORM64`、`IRO_VULKAN_CONV96` 及 `IRO_MONO7` 四条路径。子组归约另要求支持 shuffle。分别设为 0 可回到先前的计算路径，其他厂商默认沿用通用着色器。显式设置为 1 仅在具备所需能力时生效。改变累加顺序的 MMA 尾块、Welford LayerNorm 和 BF16 注意力仍为独立实验。
+
+## FP32 残差卷积
 
 设置 `IRO_VULKAN_CONV96=1` 试用 64×96 输出分块的七点膨胀卷积。四种通道数恰好都整除为 96 列的工作组，每组向量化读取输入和连续权重，保留按通道再按核位置的累加顺序。设置 `IRO_VULKAN_PROFILE=1` 后运行 `cargo test --offline --release -p iro-vulkan --test conv7 residuals -- --ignored --nocapture` 对照 im2col 与 GEMM。
 
-## 末端单声道投影实验
+## 末端单声道投影
 
 `IRO_MONO7=1` 对 DACVAE 最后的 96→1 声道七点 FP32 卷积启用直接计算。四个相邻输出共享十行输入，累加顺序和 32 线程归约树均与 im2col 加 GEMV 一致，原始时间维边缘补零，不分配展开张量。运行 `cargo test --offline --release -p iro-vulkan --test conv7 mono -- --ignored --nocapture` 进行逐位核验和交替计时。
 
@@ -78,7 +82,7 @@ cargo run --offline --release --example sdpa -- golden/phase2/long-rf
 Remove-Item Env:IRO_VULKAN_SDPA,Env:BACKEND
 ~~~
 
-## D=64 归一化实验
+## D=64 归一化
 
 设置 `IRO_VULKAN_NORM64=1` 在支持 32 线程子组与 shuffle 的 NVIDIA 设备试验每个子组处理一个 64 维向量的加权 RMSNorm。按原共享内存归约树从间隔 32 开始两两相加。保留图内舍入和两个输出，未满足能力要求时沿用原管线。使用 `cargo test --offline --release -p iro-vulkan --lib compare_norm64 -- --ignored --nocapture` 运行逐位对照与独立调度耗时测试。
 

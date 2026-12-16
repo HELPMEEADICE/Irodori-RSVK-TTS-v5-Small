@@ -204,6 +204,13 @@ impl Device {
     pub fn prefer_modulate(&self) -> bool {
         self.pool.borrow().backend.prefer_modulate()
     }
+    pub fn compact_tail(&self, step: usize) -> bool {
+        step >= 1024
+            && match std::env::var("IRO_COMPACT_TAIL") {
+                Ok(value) => value == "1",
+                Err(_) => self.pool.borrow().backend.prefer_compact_tail(),
+            }
+    }
     /// Use mmap offsets directly as DMA sources. Only the output of the
     /// embedding lookup is resident. All rounding remains on the device.
     pub fn embedding(&self, key: &str, ids: &[u32]) -> Result<T> {

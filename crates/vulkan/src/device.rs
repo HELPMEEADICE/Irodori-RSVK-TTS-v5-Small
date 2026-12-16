@@ -161,6 +161,7 @@ impl Instance {
                     }
                 }
                 list.push(Adapter {
+                    nvidia32: props.vendor_id == 0x10de && subgroup.subgroup_size == 32,
                     timestamp_bits: queue.timestamp_valid_bits,
                     // Intel RaptorLake-S advertises SHUFFLE but fails a
                     // numerical QK test on this kernel. Keep the portable
@@ -196,6 +197,7 @@ impl Instance {
 }
 
 pub(super) struct Adapter {
+    pub nvidia32: bool,
     pub timestamp_bits: u32,
     pub shuffle: bool,
     has_budget: bool,
@@ -209,6 +211,13 @@ pub(super) struct Adapter {
 }
 
 impl Adapter {
+    // Enable verified kernels by default only on the NVIDIA subgroup family.
+    pub fn preferred(&self, key: &str) -> bool {
+        match std::env::var(key) {
+            Ok(value) => value == "1",
+            Err(_) => self.nvidia32,
+        }
+    }
     /// Driver's process-local usage estimate and dynamic budget. On UMA this
     /// includes shared system memory from the device-local heap.
     pub fn budget(&self, instance: &Instance) -> Option<(usize, usize)> {

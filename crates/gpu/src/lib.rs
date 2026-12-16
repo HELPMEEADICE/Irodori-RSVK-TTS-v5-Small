@@ -150,6 +150,9 @@ pub trait Backend {
     fn prefer_modulate(&self) -> bool {
         true
     }
+    fn prefer_compact_tail(&self) -> bool {
+        false
+    }
     fn max_buffer_bytes(&self) -> usize {
         usize::MAX
     }

@@ -71,7 +71,7 @@ fn decode_seams() -> Result<()> {
         assert_eq!(y.len(), frames * 1920);
         assert_eq!(direct.len(), y.len());
         let mut peak = 0f32;
-        let outer = if std::env::var("IRO_COMPACT_TAIL").as_deref() == Ok("1") && frames > 105 {
+        let outer = if d.compact_tail(4096) && frames > 105 {
             102
         } else {
             105

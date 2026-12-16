@@ -113,7 +113,7 @@ fn residuals() -> Result<()> {
 }
 
 #[test]
-#[ignore = "scheduled Vulkan device required with IRO_MONO7=1"]
+#[ignore = "scheduled Vulkan device required"]
 fn mono() -> Result<()> {
     let index = std::env::var("IRO_VULKAN_DEVICE")
         .unwrap_or_else(|_| "0".into())
@@ -131,6 +131,10 @@ fn mono() -> Result<()> {
         g.normal(x, rows * 96, 42, 0)?;
         g.normal(w, 96 * 7, 42, 1)?;
         g.normal(b, 1, 42, 2)?;
+        if !g.conv7_mono(y, x, w, b, rows)? {
+            eprintln!("skip mono: requires enabled mono7 pipeline");
+            return Ok(());
+        }
         let run = |g: &mut dyn Backend, direct: bool| -> Result<()> {
             if direct {
                 assert!(g.conv7_mono(y, x, w, b, rows)?);

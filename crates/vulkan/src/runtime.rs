@@ -115,6 +115,8 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             )?
         };
         let queue = dev.get_device_queue(adapter.family, 0);
+        let norm64 = adapter.preferred("IRO_VULKAN_NORM64");
+        let fma_mlp = adapter.preferred("IRO_VULKAN_FMA_MLP");
         let mut engine = Box::new(Vulkan {
             profile: None,
             _instance: instance,
@@ -140,8 +142,8 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             fp16: false,
             small_mma,
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
-            norm64: std::env::var("IRO_VULKAN_NORM64").as_deref() == Ok("1"),
-            fma_mlp: std::env::var("IRO_VULKAN_FMA_MLP").as_deref() == Ok("1"),
+            norm64,
+            fma_mlp,
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -269,8 +271,8 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
-                || (i == MONO && std::env::var("IRO_MONO7").as_deref() != Ok("1"))
-                || (i == CONV96 && std::env::var("IRO_VULKAN_CONV96").as_deref() != Ok("1"))
+                || (i == MONO && !self.adapter.preferred("IRO_MONO7"))
+                || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768
                     && (!self.adapter.shuffle
                         || std::env::var("IRO_VULKAN_WELFORD").as_deref() != Ok("1")))
@@ -544,6 +546,9 @@ impl Backend for Vulkan {
     fn prefer_modulate(&self) -> bool {
         std::env::var("IRO_VULKAN_MODULATE").as_deref() == Ok("1")
     }
+    fn prefer_compact_tail(&self) -> bool {
+        self.adapter.nvidia32
+    }
     fn max_buffer_bytes(&self) -> usize {
         self.adapter.props.limits.max_storage_buffer_range as usize
     }
@@ -755,10 +760,10 @@ impl Backend for Vulkan {
 #[ignore = "scheduled BF16 cooperative matrix device required"]
 fn compare_mma_tiles() -> Result<()> {
     let mut gpu = open_device(0, true)?;
-    ensure!(
-        gpu.adapter.mma && gpu.pipelines.len() == SHADERS.len() + 2,
-        "both BF16 cooperative matrix kernels required"
-    );
+    if !gpu.adapter.mma || gpu.pipelines.len() != SHADERS.len() + 2 {
+        eprintln!("skip compare_mma_tiles: both BF16 cooperative matrix kernels required");
+        return Ok(());
+    }
     for (m, n, k) in [
         (25, 1280, 1280),
         (50, 1280, 1280),
@@ -820,7 +825,10 @@ fn compare_mma_tiles() -> Result<()> {
 #[ignore = "scheduled 32-lane shuffle Vulkan GPU required"]
 fn compare_norm64() -> Result<()> {
     let mut gpu = open_device(0, true)?;
-    ensure!(gpu.norm64, "set IRO_VULKAN_NORM64=1 on a supported device");
+    if !gpu.norm64 {
+        eprintln!("skip compare_norm64: requires enabled shuffle kernel");
+        return Ok(());
+    }
     for rows in [1, 27, 3540, 30000, 65537] {
         let len = rows * 64;
         let x = gpu.alloc(len * 4)?;

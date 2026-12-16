@@ -6,7 +6,12 @@ use iro_gpu::{Backend, Op};
 #[test]
 #[ignore = "scheduled BF16 cooperative matrix device required"]
 fn mma_tail() -> Result<()> {
+    if std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() != Ok("1") {
+        eprintln!("skip mma_tail: requires IRO_VULKAN_MMA_TAIL=1");
+        return Ok(());
+    }
     let mut gpu = super::open_device(0, true)?;
+    gpu.fma_mlp = false;
     anyhow::ensure!(
         gpu.mma_tail && gpu.adapter.mma,
         "set IRO_VULKAN_MMA_TAIL=1 on a supported device"
@@ -81,10 +86,10 @@ fn mma_tail() -> Result<()> {
 #[ignore = "scheduled Vulkan GPU required"]
 fn fma_mlp() -> Result<()> {
     let mut gpu = super::open_device(0, true)?;
-    anyhow::ensure!(
-        gpu.fma_mlp && !gpu.mma_tail,
-        "set IRO_VULKAN_FMA_MLP=1 without IRO_VULKAN_MMA_TAIL"
-    );
+    if !gpu.fma_mlp || gpu.mma_tail {
+        eprintln!("skip fma_mlp: requires enabled FMA_MLP without MMA_TAIL");
+        return Ok(());
+    }
     let n = 3680;
     let k = 1280;
     for m in [50usize, 129, 177, 1500, 3000] {
