@@ -12,6 +12,7 @@ pub(super) struct Profile {
     mask: u64,
     period: f64,
     shapes: bool,
+    pub serial: bool,
     labels: Vec<String>,
     totals: BTreeMap<String, (u64, f64)>,
     submits: usize,
@@ -92,9 +93,10 @@ fn label(grid: &Grid, shapes: bool) -> String {
 
 impl Profile {
     pub unsafe fn new(gpu: &Vulkan) -> Result<Option<Self>> {
-        let shapes = match std::env::var("IRO_VULKAN_TIMESTAMPS").as_deref() {
-            Ok("1") => false,
-            Ok("shape") => true,
+        let (shapes, serial) = match std::env::var("IRO_VULKAN_TIMESTAMPS").as_deref() {
+            Ok("1") => (false, false),
+            Ok("shape") => (true, false),
+            Ok("serial") => (true, true),
             _ => return Ok(None),
         };
         let bits = gpu.adapter.timestamp_bits;
@@ -112,6 +114,7 @@ impl Profile {
         Ok(Some(Self {
             pool,
             shapes,
+            serial,
             mask: u64::MAX >> (64 - bits),
             period,
             ..Default::default()
@@ -123,29 +126,36 @@ impl Profile {
         }
         d.cmd_write_timestamp(
             cmd,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            if self.serial {
+                vk::PipelineStageFlags::TOP_OF_PIPE
+            } else {
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE
+            },
             self.pool,
             (self.labels.len() * 2) as u32,
         );
         self.barriers += 1;
         self.isolate(d, cmd);
     }
-    // A timestamp orders previous work, but a later dispatch can overlap
-    // the timestamp itself. Add an execution dependency after each timestamp
-    // to prevent attribution to neighbouring operators. No memory flushes.
+    // Include visibility of writes before recording the completion timestamp.
+    // Empty execution dependencies alone can leave a kernel's completion cost
+    // attributed to the following dispatch on asynchronous compute queues.
     unsafe fn isolate(&mut self, d: &Device, cmd: vk::CommandBuffer) {
         d.cmd_pipeline_barrier(
             cmd,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::PipelineStageFlags::ALL_COMMANDS,
             vk::DependencyFlags::empty(),
-            &[],
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ)],
             &[],
             &[],
         );
         self.timing_barriers += 1;
     }
     pub unsafe fn end(&mut self, d: &Device, cmd: vk::CommandBuffer, name: String) {
+        self.isolate(d, cmd);
         d.cmd_write_timestamp(
             cmd,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -153,7 +163,6 @@ impl Profile {
             (self.labels.len() * 2 + 1) as u32,
         );
         self.labels.push(name);
-        self.isolate(d, cmd);
     }
     pub unsafe fn dispatched(&mut self, d: &Device, cmd: vk::CommandBuffer, grid: &Grid) {
         self.dispatches += 1;
@@ -186,8 +195,8 @@ impl Profile {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
         eprintln!(
-            "vk_timing extra_execution_barriers={}",
-            self.timing_barriers
+            "vk_timing serial={} extra_memory_barriers={}",
+            self.serial, self.timing_barriers
         );
         eprintln!("vk_profile submits={} fence_waits={} dispatches={} barriers={} descriptor_updates={} captures={} capture_cpu_ms={:.6} replays={} h2d_bytes={} d2h_bytes={} copy_bytes={} page_allocations={} page_peak_bytes={} staging_bytes={} pending={} failed={}", self.submits,self.submits,self.dispatches,self.barriers,self.sets,self.captures,self.record_time.as_secs_f64()*1e3,self.replays,self.h2d,self.d2h,self.copy,a.allocations,a.peak,gpu.staging.as_ref().map_or(0,|b| b.allocated),self.labels.len(),gpu.failed);
         let mut rows: Vec<_> = self.totals.into_iter().collect();

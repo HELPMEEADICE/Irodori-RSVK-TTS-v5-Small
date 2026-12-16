@@ -318,7 +318,9 @@ impl Vulkan {
             !self.failed,
             "Vulkan queue unavailable after failed submission"
         );
-        if self.pending == BATCH {
+        if self.pending == BATCH
+            || (self.pending > 0 && self.profile.as_ref().is_some_and(|p| p.serial))
+        {
             self.sync()?;
         }
         unsafe {

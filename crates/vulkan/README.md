@@ -48,6 +48,8 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 使用 `IRO_VULKAN_TIMESTAMPS=1` 在设备关闭时向标准错误打印整个进程内该设备的累计数据，设为 `shape` 按主要形状再拆分。每次主命令中的调度、传输和二级命令执行前后记录 BOTTOM_OF_PIPE 时间戳，使用原有提交 fence 后读取，按队列有效位宽处理回绕。图重放作为整体计时，内部调度、同步和复制按实际重放次数累计。搭配 `IRO_NO_GRAPH=1` 查看未融合时的完整算子分布。时间戳、驱动排队及并行命令可影响归因，正式端到端计时应关闭上述变量和追踪。
 
+时间戳之间有额外的写可见性屏障，诊断计数单列。异步队列的相邻时间戳仍可能出现归因异常，使用 `IRO_VULKAN_TIMESTAMPS=serial` 按主命令分别提交和等待，记录 TOP_OF_PIPE 至 BOTTOM_OF_PIPE 并按形状汇总。该模式会显著增加调度和同步成本。
+
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
 ## D=64 归一化实验
