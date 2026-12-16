@@ -176,7 +176,7 @@ impl Device {
         if x.d == 1280
             && (1024..=3000).contains(&x.rows)
             && self.dtype() == "bf16"
-            && std::env::var("IRO_CUDA_MLP").as_deref() == Ok("1")
+            && self.prefer_packed_mlp()
         {
             if let Some(y) = self.packed_mlp(x, p)? {
                 return Ok(y);
