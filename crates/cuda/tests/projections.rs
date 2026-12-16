@@ -16,6 +16,116 @@ fn input(g: &mut dyn Backend, n: usize) -> Result<Id> {
 }
 
 #[test]
+#[ignore = "requires CUDA SM120"]
+fn packed_mlp() -> Result<()> {
+    const D: usize = 1280;
+    const H: usize = 3680;
+    std::env::set_var("IRO_CUDA_GEMM", "bf16text");
+    let mut backend = iro_cuda::open(0)?;
+    let g = &mut *backend;
+    g.set_bf16(true);
+    let profile = std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
+    let mut ids = [0; 3];
+    let raw = input(g, D * H + 2)?;
+    let src = g.alloc(D * H * 4)?;
+    for (i, id) in ids.iter_mut().enumerate() {
+        *id = g.alloc(D * H * 2)?;
+        g.run(
+            Op::Copy {
+                src: i,
+                dst: 0,
+                len: D * H,
+            },
+            src,
+            raw,
+            0,
+            0,
+        )?;
+        g.run(Op::Pack { len: D * H }, *id, src, 0, 0)?;
+    }
+    g.free(src)?;
+    g.free(raw)?;
+    let [w1, w3, w2] = ids;
+    for m in if profile { [1500, 3000] } else { [1024, 1025] } {
+        let x = input(g, m * D)?;
+        let y = g.alloc(m * D * 4)?;
+        let ref_y = g.alloc(m * D * 4)?;
+        let gate = g.alloc(m * H * 4)?;
+        let up = g.alloc(m * H * 4)?;
+        let h = g.alloc(m * H * 4)?;
+        let expand = Op::Linear {
+            m,
+            n: H,
+            k: D,
+            bf16: true,
+        };
+        let down = Op::Linear {
+            m,
+            n: D,
+            k: H,
+            bf16: true,
+        };
+        let point = |kind| Op::Map {
+            len: m * H,
+            d: m * H,
+            scale: 1.,
+            kind,
+        };
+        let regular = |g: &mut dyn Backend| -> Result<()> {
+            g.run(expand, gate, x, w1, 0)?;
+            g.run(expand, up, x, w3, 0)?;
+            g.run(point(3), h, gate, up, 0)?;
+            g.run(point(11), gate, h, 0, 0)?;
+            g.run(down, ref_y, gate, w2, 0)
+        };
+        regular(g)?;
+        if !g.packed_mlp(y, x, ids, m)? {
+            eprintln!("packed MLP unavailable on this architecture");
+            return Ok(());
+        }
+        let mut expected = vec![0; m * D * 4];
+        let mut actual = expected.clone();
+        g.download(ref_y, &mut expected)?;
+        g.download(y, &mut actual)?;
+        assert!(expected == actual, "m={m} eager mismatch");
+        for fused in [false, true] {
+            g.graph_begin();
+            if fused {
+                assert!(g.packed_mlp(y, x, ids, m)?);
+            } else {
+                regular(g)?;
+            }
+            g.graph_end()?;
+            let dst = if fused { y } else { ref_y };
+            g.upload(dst, &vec![0; actual.len()])?;
+            assert!(g.graph_replay()?);
+            g.download(dst, &mut actual)?;
+            assert!(expected == actual, "m={m} fused={fused} replay mismatch");
+            if profile {
+                for _ in 0..5 {
+                    assert!(g.graph_replay()?);
+                }
+                g.sync()?;
+                let t = std::time::Instant::now();
+                for _ in 0..50 {
+                    assert!(g.graph_replay()?);
+                }
+                g.sync()?;
+                eprintln!(
+                    "m={m} packed={fused} ms={:.6}",
+                    t.elapsed().as_secs_f64() * 20.
+                );
+            }
+            g.graph_abort();
+        }
+        for id in [x, y, ref_y, gate, up, h] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA SM80+"]
 fn shared_input() -> Result<()> {
     let profile = std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
