@@ -1,0 +1,736 @@
+//! HTTP and WebSocket transports share a single FIFO. Engine and GPU
+//! resources stay on the creating thread. A client only owns its current
+//! phrase and releases the worker before encoding and network I/O.
+use crate::stream;
+use anyhow::{bail, ensure, Context, Result};
+use irodori::{
+    audio,
+    engine::{devices, Engine, Reference, Request},
+};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        mpsc::{self, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tiny_http::{Header, Request as Http, Response, Server};
+
+const MODEL: &str = "irodori-tts-v5-small";
+const LEGACY: &str = "qwen3-tts-1.7b";
+const SPEECH: &str = "/v1/audio/speech";
+const NATIVE: &str = "/v1/irodori/synthesize";
+const MAX_QUEUE: usize = 16;
+const MAX_CLIENTS: usize = 64;
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Clip {
+    samples: Vec<f32>,
+    stats: Value,
+}
+
+struct Job {
+    request: Request,
+    entered: Instant,
+    reply: mpsc::Sender<Result<Clip>>,
+}
+
+struct Download {
+    id: String,
+    time: Instant,
+    bytes: Vec<u8>,
+}
+
+struct State {
+    jobs: SyncSender<Job>,
+    stop: AtomicBool,
+    running: AtomicBool,
+    pending: AtomicUsize,
+    completed: AtomicUsize,
+    clients: AtomicUsize,
+    info: Mutex<Value>,
+    devices: Value,
+    voices: BTreeMap<String, Value>,
+    default_ref: Mutex<Option<Reference>>,
+    files: Mutex<VecDeque<Download>>,
+}
+
+impl State {
+    fn render(&self, request: &Request, text: &str) -> Result<Clip> {
+        ensure!(!self.stop.load(SeqCst), "Service shutting down");
+        let (reply, rx) = mpsc::channel();
+        let mut request = request.clone();
+        request.text = text.to_owned();
+        let job = Job {
+            request,
+            entered: Instant::now(),
+            reply,
+        };
+        self.pending.fetch_add(1, SeqCst);
+        if self.jobs.try_send(job).is_err() {
+            self.pending.fetch_sub(1, SeqCst);
+            bail!("Inference queue full");
+        }
+        rx.recv().context("Inference worker stopped")?
+    }
+
+    fn health(&self) -> Value {
+        let mut info = self.info.lock().unwrap().clone();
+        // Expose both native stats and the original healthz fields.
+        info["info"] = info.clone();
+        info["model"] = json!(MODEL);
+        info["default_voice"] = Value::Null;
+        info["pending"] = json!(self.pending.load(SeqCst));
+        info["jobs_finished"] = json!(self.completed.load(SeqCst));
+        info["inference_busy"] = json!(self.running.load(SeqCst));
+        info["capabilities"] =
+            json!({"continuous_text_to_audio":true,"streaming_granularity":"phrase"});
+        info
+    }
+
+    fn store(&self, bytes: Vec<u8>) -> String {
+        let id = format!("{:032x}", rand::random::<u128>());
+        let mut files = self.files.lock().unwrap();
+        files.push_back(Download {
+            id: id.clone(),
+            time: Instant::now(),
+            bytes,
+        });
+        while files.len() > 32
+            || files.iter().map(|f| f.bytes.len()).sum::<usize>() > 128 * 1024 * 1024
+        {
+            files.pop_front();
+        }
+        id
+    }
+
+    fn download(&self, id: &str) -> Option<Vec<u8>> {
+        let mut files = self.files.lock().unwrap();
+        files.retain(|f| f.time.elapsed() < Duration::from_secs(300));
+        files.iter().find(|f| f.id == id).map(|f| f.bytes.clone())
+    }
+}
+
+pub fn serve(mut e: Engine, bind: &str) -> Result<()> {
+    let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
+    let (jobs, rx) = mpsc::sync_channel(MAX_QUEUE);
+    let state = Arc::new(State {
+        jobs,
+        stop: AtomicBool::new(false),
+        running: AtomicBool::new(false),
+        pending: AtomicUsize::new(0),
+        completed: AtomicUsize::new(0),
+        clients: AtomicUsize::new(0),
+        info: Mutex::new(e.info()),
+        devices: devices(),
+        voices: voices(),
+        default_ref: Mutex::new(None),
+        files: Mutex::new(VecDeque::new()),
+    });
+    let ctrl = state.clone();
+    ctrlc::set_handler(move || ctrl.stop.store(true, SeqCst))?;
+    eprintln!("HTTP listening on http://{}", server.server_addr());
+    let accept_state = state.clone();
+    let accept = thread::spawn(move || {
+        if let Err(e) = listen(server, &accept_state) {
+            eprintln!("HTTP listener: {e}");
+            accept_state.stop.store(true, SeqCst);
+        }
+    });
+
+    while !state.stop.load(SeqCst) {
+        let Ok(job) = rx.recv_timeout(Duration::from_millis(100)) else {
+            continue;
+        };
+        let waiting = job.entered.elapsed();
+        if waiting > TIMEOUT {
+            state.pending.fetch_sub(1, SeqCst);
+            let _ = job
+                .reply
+                .send(Err(anyhow::anyhow!("Inference queue timeout")));
+            continue;
+        }
+        state.running.store(true, SeqCst);
+        let result = e.synth(&job.request, None).map(|samples| {
+            let mut stats = e.last.clone();
+            stats["queue_s"] = json!(waiting.as_secs_f64());
+            Clip { samples, stats }
+        });
+        *state.info.lock().unwrap() = e.info();
+        state.completed.fetch_add(1, SeqCst);
+        state.pending.fetch_sub(1, SeqCst);
+        state.running.store(false, SeqCst);
+        let _ = job.reply.send(result);
+    }
+    drop(rx);
+    let _ = accept.join();
+    // Idle network readers must not hold GPU resources through shutdown.
+    let until = Instant::now() + Duration::from_secs(2);
+    while state.clients.load(SeqCst) > 0 && Instant::now() < until {
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn listen(server: Server, state: &Arc<State>) -> Result<()> {
+    while !state.stop.load(SeqCst) {
+        let Some(req) = server.recv_timeout(Duration::from_millis(100))? else {
+            continue;
+        };
+        if state.clients.load(SeqCst) >= MAX_CLIENTS {
+            let _ = req.respond(Response::empty(429));
+            continue;
+        }
+        state.clients.fetch_add(1, SeqCst);
+        let state = state.clone();
+        thread::Builder::new()
+            .name("irodori-http".into())
+            .spawn(move || {
+                if let Err(e) = handle(req, &state) {
+                    eprintln!("HTTP: {e}");
+                }
+                state.clients.fetch_sub(1, SeqCst);
+            })?;
+    }
+    Ok(())
+}
+
+fn decode(s: &str) -> Result<String> {
+    let mut out = vec![];
+    let mut bytes = s.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'+' => b' ',
+            b'%' => {
+                let mut nibble = || {
+                    bytes
+                        .next()
+                        .and_then(|x| (x as char).to_digit(16))
+                        .context("bad URL encoding")
+                };
+                (nibble()? * 16 + nibble()?) as u8
+            }
+            _ => b,
+        });
+    }
+    Ok(String::from_utf8(out)?)
+}
+
+fn form(s: &str, out: &mut Value) -> Result<()> {
+    for field in s.split('&').filter(|f| !f.is_empty()) {
+        let (k, v) = field.split_once('=').unwrap_or((field, ""));
+        let key = decode(k)?;
+        let text = decode(v)?;
+        let value = match key.as_str() {
+            "text" | "input" | "model" | "voice" | "voice_caption" | "style_caption"
+            | "speaker" => Value::String(text),
+            _ => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        };
+        if key == "reference_audio" && !out[&key].is_null() {
+            let prev = out[&key].take();
+            let mut all = match prev {
+                Value::Array(v) => v,
+                _ => vec![prev],
+            };
+            all.push(value);
+            out[&key] = Value::Array(all);
+        } else {
+            out[&key] = value;
+        }
+    }
+    Ok(())
+}
+
+fn params(req: &mut Http) -> Result<Value> {
+    let mut out = json!({});
+    if let Some((_, query)) = req.url().split_once('?') {
+        form(query, &mut out)?;
+    }
+    if req.method() == &tiny_http::Method::Post {
+        let mut data = Vec::new();
+        req.as_reader().take(1_048_577).read_to_end(&mut data)?;
+        ensure!(data.len() <= 1_048_576, "Request too large");
+        if data.is_empty() {
+            return Ok(out);
+        }
+        if req.headers().iter().any(|h| {
+            h.field.equiv("Content-Type")
+                && h.value
+                    .as_str()
+                    .starts_with("application/x-www-form-urlencoded")
+        }) {
+            form(std::str::from_utf8(&data)?, &mut out)?;
+        } else {
+            let v: Value = serde_json::from_slice(&data)?;
+            out.as_object_mut()
+                .unwrap()
+                .extend(v.as_object().context("Expected JSON object")?.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn flag(v: &Value) -> bool {
+    !matches!(
+        v.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "" | "0" | "false" | "none" | "null" | "off" | "close" | "c" | "no"
+    )
+}
+
+fn path(p: &Path) -> Result<PathBuf> {
+    let name = p.to_string_lossy().replace('\\', "/");
+    ensure!(
+        !name.starts_with("//")
+            && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+            && p.is_file(),
+        "Only existing local WAV files are accepted"
+    );
+    Ok(p.canonicalize()?)
+}
+
+fn refs(body: &Value, local: bool) -> Result<Option<Reference>> {
+    for key in [
+        "reference_audio",
+        "refer_wav_path",
+        "ref_audio_path",
+        "ref_wavs",
+        "ref_wav",
+    ] {
+        let v = &body[key];
+        if v.is_null() || v == "" || v.as_array().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        ensure!(local, "Local file paths require a loopback connection");
+        let list = match serde_json::from_value(v.clone())? {
+            Reference::File(p) => vec![p],
+            Reference::Files(paths) => paths,
+        };
+        ensure!(list.len() <= 32, "Too many reference files");
+        return Ok(Some(Reference::Files(
+            list.iter().map(|p| path(p)).collect::<Result<Vec<_>>>()?,
+        )));
+    }
+    Ok(None)
+}
+
+fn voices() -> BTreeMap<String, Value> {
+    let mut map = BTreeMap::from([("default".to_owned(), json!({}))]);
+    if let Ok(entries) = std::fs::read_dir("voices") {
+        for dir in entries.flatten().map(|e| e.path()) {
+            let Ok(s) = std::fs::read_to_string(dir.join("voice.json")) else {
+                continue;
+            };
+            let Ok(mut profile) = serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}'))
+            else {
+                continue;
+            };
+            if !profile.is_object() {
+                continue;
+            }
+            let Some(name) = profile["name"]
+                .as_str()
+                .or_else(|| dir.file_name()?.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let v = &mut profile["reference_audio"];
+            if v.is_null() && dir.join("reference.wav").is_file() {
+                *v = json!("reference.wav")
+            }
+            if v.is_string() {
+                *v = json!([v.take()]);
+            }
+            if let Some(paths) = v.as_array_mut() {
+                for p in paths {
+                    if let Some(s) = p.as_str() {
+                        *p = json!(dir.join(s));
+                    }
+                }
+            }
+            map.insert(name, profile);
+        }
+    }
+    map
+}
+
+fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<Request> {
+    if route == SPEECH {
+        let model = body["model"].as_str().unwrap_or(MODEL).to_ascii_lowercase();
+        ensure!(matches!(model.as_str(), MODEL | LEGACY), "Invalid model");
+    }
+    ensure!(
+        !flag(&body["lora_id"]) && !flag(&body["lora_adapter"]),
+        "LoRA unavailable"
+    );
+    let speed = body["speed"]
+        .as_f64()
+        .or(body["speed_factor"].as_f64())
+        .unwrap_or(1.);
+    ensure!(speed == 1., "Only speed=1 supported");
+    let mut references = refs(&body, local)?;
+    let name = body["voice"].as_str().or_else(|| {
+        if references.is_none() {
+            body["speaker"].as_str()
+        } else {
+            None
+        }
+    });
+    let use_default = route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
+    if name.is_some() || use_default {
+        let name = name.unwrap_or("default");
+        let profile = state.voices.get(name).context("Invalid voice")?;
+        if references.is_none() && !flag(&body["voice_caption"]) {
+            if name == "default" {
+                references = state.default_ref.lock().unwrap().clone();
+            }
+            if references.is_none() {
+                references = refs(profile, true)?;
+            }
+            if references.is_none() && body["voice_caption"].is_null() {
+                body["voice_caption"] = profile["voice_caption"].clone();
+            }
+        }
+        if body["style_caption"].is_null() && body["emotion_text"].is_null() {
+            body["style_caption"] = profile["style_caption"].clone();
+        }
+    }
+    let map = body.as_object_mut().context("Expected JSON object")?;
+    for key in [
+        "reference_audio",
+        "refer_wav_path",
+        "ref_audio_path",
+        "ref_wavs",
+        "ref_wav",
+    ] {
+        map.remove(key);
+    }
+    if let Some(s) = map.remove("input") {
+        map.insert("text".into(), s);
+    }
+    for key in ["seed", "num_steps", "steps"] {
+        if map.get(key).is_some_and(Value::is_null) {
+            map.remove(key);
+        }
+    }
+    let mut request: Request = serde_json::from_value(body)?;
+    request.reference_audio = references;
+    if let Some(p) = &request.continuation_wav {
+        ensure!(local, "Local file paths require a loopback connection");
+        request.continuation_wav = Some(path(p)?);
+    }
+    ensure!(
+        !request.text.trim().is_empty() && request.text.chars().count() <= 4096,
+        "Expected 1-4096 characters"
+    );
+    ensure!(
+        request.reference_audio.is_none()
+            || request
+                .voice_caption
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty(),
+        "Cannot combine reference audio and voice caption"
+    );
+    Ok(request)
+}
+
+fn header(k: &str, v: impl ToString) -> Header {
+    Header::from_bytes(k, v.to_string()).expect("ASCII-only header")
+}
+type Reply = Response<std::io::Cursor<Vec<u8>>>;
+fn data(bytes: Vec<u8>, mime: &str) -> Reply {
+    Response::from_data(bytes).with_header(header("Content-Type", mime))
+}
+fn message(v: Value) -> Reply {
+    data(v.to_string().into_bytes(), "application/json")
+}
+
+struct Stream {
+    request: Request,
+    phrases: Vec<String>,
+    legacy: bool,
+    framed: bool,
+    wav: bool,
+}
+
+impl Stream {
+    fn rate(&self) -> usize {
+        if self.legacy {
+            24000
+        } else {
+            48000
+        }
+    }
+    fn mime(&self) -> &'static str {
+        if self.legacy {
+            "application/x-ndjson"
+        } else if self.framed {
+            "application/octet-stream"
+        } else if self.wav {
+            "audio/wav"
+        } else {
+            "audio/pcm"
+        }
+    }
+    fn packet(&self, state: &State, i: usize) -> Result<Vec<u8>> {
+        let samples = state.render(&self.request, &self.phrases[i])?.samples;
+        if self.legacy {
+            return stream::ndjson(&samples);
+        }
+        let mut bytes = audio::wav(&samples)?;
+        if !self.wav || (!self.framed && i != 0) {
+            bytes.drain(..44);
+        } else if !self.framed && self.phrases.len() > 1 {
+            bytes[4..8].fill(255);
+            bytes[40..44].fill(255);
+        }
+        if self.framed {
+            bytes.splice(..0, (bytes.len() as u32).to_be_bytes());
+        }
+        Ok(bytes)
+    }
+    fn write(self, http: Http, state: &State, first: Vec<u8>) -> Result<()> {
+        let mut w = http.into_writer();
+        write!(w,"HTTP/1.1 200 OK\r\nContent-Type: {}\r\nX-Sample-Rate: {}\r\nX-TTS-Segments: {}\r\nX-Accel-Buffering: no\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n",
+               self.mime(),self.rate(),self.phrases.len())?;
+        let mut packet = |bytes: &[u8]| -> std::io::Result<()> {
+            write!(w, "{:X}\r\n", bytes.len())?;
+            w.write_all(bytes)?;
+            w.write_all(b"\r\n")?;
+            w.flush()
+        };
+        packet(&first)?;
+        for i in 1..self.phrases.len() {
+            packet(&self.packet(state, i)?)?;
+        }
+        w.write_all(b"0\r\n\r\n")?;
+        w.flush()?;
+        Ok(())
+    }
+}
+
+enum Output {
+    Single(Reply),
+    Multiple(Box<Stream>, Vec<u8>),
+}
+fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Output> {
+    let legacy = route == SPEECH && body.get("input").is_none();
+    let streaming = ["stream", "stream_mode", "streaming_mode"]
+        .iter()
+        .any(|k| flag(&body[*k]));
+    let fmt = body["response_format"]
+        .as_str()
+        .or(body["media_type"].as_str())
+        .unwrap_or("wav")
+        .to_ascii_lowercase();
+    ensure!(
+        fmt == "wav" || (!legacy && fmt == "pcm"),
+        "Expected WAV or PCM format"
+    );
+    let framed = body["stream_format"] == "framed";
+    let cut = body["cut_punc"].as_str().unwrap_or_default().to_owned();
+    let request = options(state, body, route, local)?;
+    let mut chunks = vec![];
+    if route == "/" {
+        for part in request.text.split_inclusive(|c: char| {
+            c == '\n' || ("，。？！,.?!~：:—…".contains(c) && cut.contains(c))
+        }) {
+            if part.chars().any(char::is_alphanumeric) {
+                chunks.push(part.trim().to_owned());
+            }
+        }
+        ensure!(chunks.len() <= 64, "At most 64 segments");
+    }
+    if chunks.is_empty() {
+        chunks.push(request.text.clone());
+    }
+    if streaming {
+        let phrases: Vec<_> = chunks.iter().flat_map(|s| stream::segment(s)).collect();
+        ensure!(
+            (1..=128).contains(&phrases.len()),
+            "Expected 1-128 spoken phrases"
+        );
+        ensure!(
+            phrases.len() == 1 || (request.seconds.is_none() && request.continuation_wav.is_none()),
+            "Whole-text seconds or continuation require nonstreaming"
+        );
+        let s = Stream {
+            request,
+            phrases,
+            legacy,
+            framed,
+            wav: fmt == "wav",
+        };
+        let first = s.packet(state, 0)?;
+        return Ok(Output::Multiple(Box::new(s), first));
+    }
+    let mut stats = Value::Null;
+    let mut samples = Vec::new();
+    let mut total = 0.;
+    let mut queue = 0.;
+    for text in &chunks {
+        let clip = state.render(&request, text)?;
+        samples.extend(clip.samples);
+        ensure!(
+            samples.len() <= 48000 * 600,
+            "Combined audio exceeds ten minutes"
+        );
+        stats = clip.stats;
+        total += stats["total_ms"].as_f64().unwrap_or_default();
+        queue += stats["queue_s"].as_f64().unwrap_or_default();
+    }
+    let rate = if legacy { 24000 } else { 48000 };
+    stats["sample_rate"] = json!(rate);
+    stats["audio_s"] = json!(samples.len() as f64 / 48000.);
+    stats["segments"] = json!(chunks.len());
+    stats["total_s"] = json!(total * 0.001);
+    stats["queue_s"] = json!(queue);
+    let response = if legacy {
+        let pcm = stream::pcm24(&samples)?;
+        let mut wav = audio::wav(&[0.])?;
+        wav.truncate(44);
+        wav[4..8].copy_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+        wav[24..28].copy_from_slice(&24000u32.to_le_bytes());
+        wav[28..32].copy_from_slice(&48000u32.to_le_bytes());
+        wav[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
+        wav.extend(pcm);
+        message(json!({"output":{"audio":{"id":state.store(wav)}}}))
+    } else {
+        let mut bytes = audio::wav(&samples)?;
+        if fmt == "pcm" {
+            bytes.drain(..44);
+            data(bytes, "audio/pcm")
+        } else {
+            data(bytes, "audio/wav")
+        }
+    };
+    Ok(Output::Single(
+        response
+            .with_header(header("X-Sample-Rate", rate))
+            .with_header(header("X-TTS-Stats", stats)),
+    ))
+}
+
+fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output> {
+    let response = match route {
+        "/healthz" | "/health" | "/stats" => message(state.health()),
+        "/devices" => message(state.devices.clone()),
+        "/v1/voices" => message(json!({"data":state.voices.keys().map(|name|
+            json!({"voice":name,"speaker_name":name,"supported_models":[MODEL,LEGACY]})).collect::<Vec<_>>()})),
+        "/lora/list" => message(json!({"active_lora_id":null,"active_speaker":null,"loras":{}})),
+        "/lora/switch" | "/lora/unload" => bail!("LoRA unavailable"),
+        "/control" => {
+            ensure!(local, "Local control only");
+            ensure!(body["command"] == "exit", "Expected exit");
+            state.stop.store(true, SeqCst);
+            message(Value::Null)
+        }
+        "/change_refer" => {
+            ensure!(local, "Local control only");
+            let refs = refs(&body, local)?;
+            ensure!(
+                refs.is_some() || body["reset"] == true,
+                "Expected refer_wav_path or reset=true"
+            );
+            *state.default_ref.lock().unwrap() = refs;
+            message(json!({"code":0,"message":"Success"}))
+        }
+        "/" | SPEECH | NATIVE => return synthesize(state, body, route, local),
+        p if p.starts_with("/v1/audio/") => {
+            let bytes = state.download(&p[10..]).context("Audio unavailable")?;
+            data(bytes, "audio/wav")
+        }
+        _ => bail!("Not found"),
+    };
+    Ok(Output::Single(response))
+}
+
+fn handle(mut http: Http, state: &State) -> Result<()> {
+    let local = http
+        .remote_addr()
+        .is_some_and(|addr| addr.ip().is_loopback());
+    let route_name = http.url().split('?').next().unwrap_or_default().to_owned();
+    if http.headers().iter().any(|h| {
+        h.field.equiv("Sec-Fetch-Site") && h.value.as_str().eq_ignore_ascii_case("cross-site")
+    }) {
+        http.respond(message(json!({"detail":"Cross-site request denied"})).with_status_code(403))?;
+        return Ok(());
+    }
+    if route_name == "/api-ws/v1/realtime" {
+        return stream::websocket(http, |text, session| {
+            let mut body = session.clone();
+            body["text"] = json!(text);
+            let request = options(state, body, SPEECH, local)?;
+            Ok(state.render(&request, text)?.samples)
+        });
+    }
+    let response = match params(&mut http).and_then(|body| route(state, &route_name, body, local)) {
+        Ok(Output::Single(resp)) => resp,
+        Ok(Output::Multiple(stream, first)) => return stream.write(http, state, first),
+        Err(e) => {
+            let msg = e.to_string();
+            let code: u16 = match msg.as_str() {
+                "Inference queue full" => 429,
+                "Inference queue timeout" => 504,
+                "Local control only" | "Local file paths require a loopback connection" => 403,
+                "Audio unavailable" | "Not found" => 404,
+                "LoRA unavailable" => 501,
+                "Service shutting down" | "Inference worker stopped" => 503,
+                _ if msg.contains("memory budget") || msg.contains("out of memory") => 503,
+                _ => 400,
+            };
+            let detail = if route_name.starts_with("/v1/") {
+                json!({"detail":msg})
+            } else {
+                json!({"code":code,"message":msg})
+            };
+            message(detail).with_status_code(code)
+        }
+    };
+    http.respond(response)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn url_form() -> Result<()> {
+        let mut params = json!({});
+        form("text=%E3%81%82+1&seed=42&seconds=2.5&trim_tail=false&reference_audio=a&reference_audio=b",&mut params)?;
+        assert_eq!(
+            params,
+            json!({"text":"あ 1","seed":42,"seconds":2.5,"trim_tail":false,"reference_audio":["a","b"]})
+        );
+        assert!(decode("%zz").is_err());
+        assert!(!flag(&Value::Null));
+        assert!(!flag(&json!("close")));
+        assert!(flag(&json!("normal")));
+        Ok(())
+    }
+    #[test]
+    fn reject_remote_paths() {
+        for k in [
+            "ref_wav",
+            "ref_wavs",
+            "reference_audio",
+            "refer_wav_path",
+            "ref_audio_path",
+        ] {
+            assert!(refs(&json!({k:"audio.wav"}), false).is_err());
+        }
+    }
+}

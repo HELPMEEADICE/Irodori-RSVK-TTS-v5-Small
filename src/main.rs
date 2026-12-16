@@ -212,46 +212,6 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-use tiny_http::{Header, Response, Server};
-fn serve(mut e: Engine, bind: &str) -> Result<()> {
-    let server = Server::http(bind).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let stopping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shutdown = stopping.clone();
-    ctrlc::set_handler(move || shutdown.store(true, std::sync::atomic::Ordering::Release))?;
-    eprintln!("http://{bind}");
-    while !stopping.load(std::sync::atomic::Ordering::Acquire) {
-        let Some(mut req) = server.recv_timeout(std::time::Duration::from_millis(200))? else {
-            continue;
-        };
-        let response = (|| -> Result<_> {
-            let path = req.url().split('?').next().unwrap_or_default();
-            let status = match path {
-                "/healthz" | "/health" | "/stats" => Some(e.info()),
-                "/devices" => Some(devices()),
-                "/" | "/v1/irodori/synthesize" | "/v1/audio/speech" => None,
-                _ => return Ok(Response::from_data(b"not found".to_vec()).with_status_code(404)),
-            };
-            let (mime, bytes) = if let Some(o) = status {
-                ("application/json", serde_json::to_vec(&o)?)
-            } else {
-                use std::io::Read;
-                let mut body = vec![];
-                req.as_reader().take(1_048_577).read_to_end(&mut body)?;
-                ensure!(body.len() <= 1_048_576, "request too large");
-                let r: Request = serde_json::from_slice(&body)?;
-                let y = e.synth(&r, None)?;
-                ("audio/wav", audio::wav(&y)?)
-            };
-            Ok(Response::from_data(bytes)
-                .with_header(Header::from_bytes("Content-Type", mime).unwrap()))
-        })()
-        .unwrap_or_else(|err| {
-            Response::from_data(json!({"detail":err.to_string()}).to_string().into_bytes())
-                .with_status_code(400)
-        });
-        if let Err(err) = req.respond(response) {
-            eprintln!("HTTP: {err}")
-        }
-    }
-    Ok(())
-}
+mod stream;
+mod server;
+use server::serve;
