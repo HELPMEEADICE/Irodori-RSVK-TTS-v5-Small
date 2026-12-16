@@ -239,6 +239,17 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
         velocity,
+        encoder: if sm120 && std::env::var("IRO_CUDA_ENCODER_LT").as_deref() == Ok("1") {
+            match lt::Encoder::open() {
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    eprintln!("CUDA encoder Lt unavailable ({e:#}), using cuBLAS");
+                    None
+                }
+            }
+        } else {
+            None
+        },
         bf16_rf_bias: gemm == Some("bf16bias"),
         reference,
         welford: std::env::var("IRO_CUDA_WELFORD").ok().map(|v| v == "1"),
@@ -348,6 +359,7 @@ struct Cuda {
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
+    encoder: Option<lt::Encoder>,
     profile: Option<Box<Profile>>,
     recording: Option<Recording>,
     enable_graphs: bool,
@@ -1250,6 +1262,48 @@ impl Backend for Cuda {
     }
     fn prefer_masked_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
+    }
+    fn prefer_encoder_linear(&self) -> bool {
+        self.encoder.is_some()
+    }
+    fn encoder_linear(
+        &mut self,
+        out: Id,
+        x: Id,
+        weight: Id,
+        bias: Id,
+        shape: [usize; 3],
+    ) -> Result<bool> {
+        let Some(encoder) = &self.encoder else {
+            return Ok(false);
+        };
+        ensure!(
+            ![x, weight, bias].contains(&out),
+            "overlapping encoder output"
+        );
+        self.stream.context().bind_to_thread()?;
+        let [m, n, k] = shape;
+        let len = size(&[m, n])?;
+        let y = self.fp(out, len)?;
+        let x = self.fp(x, size(&[m, k])?)?;
+        let w = self.fp(weight, size(&[n, k])?)?;
+        let bias = self.fp(bias, n)?;
+        // This optional pre-sampling operation is not a recorded command.
+        self.recording = None;
+        self.packed = None;
+        if let Some(p) = &mut self.profile {
+            p.tag("EncoderLinear", shape);
+        }
+        let used;
+        measure!(self, "lt_encoder", Call::Blas, unsafe {
+            used = encoder.linear(&self.stream, shape, w, x, y)?;
+        });
+        if used {
+            launch!(
+                self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32, 0u32, 0u32
+            );
+        }
+        Ok(used)
     }
     #[allow(clippy::too_many_arguments)]
     fn masked_attention(

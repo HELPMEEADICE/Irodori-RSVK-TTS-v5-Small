@@ -198,6 +198,22 @@ pub trait Backend {
     fn prefer_encoder_attention(&self) -> bool {
         false
     }
+    /// Opt in only for the FP32 reference codec, never the decoder.
+    fn prefer_encoder_linear(&self) -> bool {
+        false
+    }
+    /// Compute x[m,k] @ weight[n,k]^T + bias[n] in FP32. Returning false
+    /// keeps the regular GPU linear implementation for unsupported shapes.
+    fn encoder_linear(
+        &mut self,
+        _out: Id,
+        _x: Id,
+        _weight: Id,
+        _bias: Id,
+        _shape: [usize; 3],
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// SDPA over compact K/V with logical masked rows before each indicated
     /// compact key. Pairs are (offset, mask length), ordered and coalesced.
     #[allow(clippy::too_many_arguments)]

@@ -139,6 +139,95 @@ struct Plan {
     algo: cublasLtMatmulAlgo_t,
 }
 
+/// The FP32 DACVAE encoder runs before graph capture, usually only on a
+/// reference cache miss. Use temporary descriptors and no device workspace.
+pub struct Encoder {
+    handle: Handle,
+}
+
+impl Encoder {
+    pub fn open() -> Result<Self> {
+        ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
+        Ok(Self {
+            handle: Handle(lt::create_handle()?),
+        })
+    }
+
+    /// Caller checks contiguous FP32 X[m,k], W[n,k], non-aliasing Y[m,n].
+    /// Reject a split reduction before submitting the product. Bias is
+    /// deliberately left to the usual separate FP32 addition.
+    pub unsafe fn linear(
+        &self,
+        stream: &CudaStream,
+        [m, n, k]: [usize; 3],
+        w: u64,
+        x: u64,
+        y: u64,
+    ) -> Result<bool> {
+        use cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED;
+        use cudaDataType::CUDA_R_32F;
+        let handle = self.handle.0;
+        let layout = |a: usize, b: usize| {
+            lt::create_matrix_layout(CUDA_R_32F, a as u64, b as u64, a as i64).map(Layout)
+        };
+        let a = layout(k, n)?;
+        let b = layout(k, m)?;
+        let c = layout(n, m)?;
+        let desc = Desc(lt::create_matmul_desc(
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            CUDA_R_32F,
+        )?);
+        let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
+        lt::set_matmul_desc_attribute(
+            desc.0,
+            cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+            from_ref(&op).cast(),
+            size_of_val(&op),
+        )?;
+        let pref = Pref(lt::create_matmul_pref()?);
+        let plan = match lt::get_matmul_algo_heuristic(handle, desc.0, a.0, b.0, c.0, c.0, pref.0) {
+            Ok(p) if p.workspaceSize == 0 => p,
+            Ok(_) | Err(lt::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut splits = 0u32;
+        let mut written = 0;
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &plan.algo,
+            cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+            std::ptr::from_mut(&mut splits).cast(),
+            size_of_val(&splits),
+            &mut written,
+        )
+        .result()?;
+        if written != size_of_val(&splits) || splits > 1 {
+            return Ok(false);
+        }
+        match lt::matmul(
+            handle,
+            desc.0,
+            from_ref(&1f32).cast(),
+            from_ref(&0f32).cast(),
+            w as _,
+            a.0,
+            x as _,
+            b.0,
+            y as _,
+            c.0,
+            y as _,
+            c.0,
+            &plan.algo,
+            std::ptr::null_mut(),
+            0,
+            stream.cu_stream() as _,
+        ) {
+            Ok(()) => Ok(true),
+            Err(lt::CublasError(CUBLAS_STATUS_NOT_SUPPORTED)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
 pub struct Velocity {
     plans: std::collections::HashMap<(usize, usize), Plan>,
     dit: bool,

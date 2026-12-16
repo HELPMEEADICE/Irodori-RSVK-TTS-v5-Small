@@ -45,13 +45,23 @@ impl Device {
                 return Ok(y);
             }
         }
-        if k == 7 && stride == 1 && w.rows == x.d {
+        let encoder = (key.starts_with("encoder.") || key == "quantizer.in_proj")
+            && self.prefer_encoder_linear();
+        if !encoder && k == 7 && stride == 1 && w.rows == x.d {
             if let Some(y) = self.conv7(x, &w, &b, dilation)? {
                 return Ok(y);
             }
         }
+        let project = |input: &T| {
+            if encoder {
+                if let Some(y) = self.encoder_linear(input, &w, &b)? {
+                    return Ok(y);
+                }
+            }
+            self.gemm(input, &w, Some(&b), false)
+        };
         if k == 1 {
-            return self.gemm(x, &w, Some(&b), false);
+            return project(x);
         }
         let rows = x.rows / stride;
         let input = x.rows;
@@ -73,7 +83,7 @@ impl Device {
             None,
             None,
         )?;
-        self.gemm(&cols, &w, Some(&b), false)
+        project(&cols)
     }
     fn up(&self, x: &T, key: &str, stride: usize) -> Result<T> {
         let w = self.conv_weights(key, true)?;

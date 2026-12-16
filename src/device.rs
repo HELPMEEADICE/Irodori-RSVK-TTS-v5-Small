@@ -581,6 +581,21 @@ impl Device {
     pub(crate) fn prefer_encoder_attention(&self) -> bool {
         self.bf && self.pool.borrow().backend.prefer_encoder_attention()
     }
+    pub(crate) fn prefer_encoder_linear(&self) -> bool {
+        self.pool.borrow().backend.prefer_encoder_linear()
+    }
+    pub(crate) fn encoder_linear(&self, x: &T, w: &T, b: &T) -> Result<Option<T>> {
+        ensure!(x.d == w.d && b.len() == w.rows, "encoder linear shape");
+        let y = self.empty(x.rows, w.rows)?;
+        let used = self.pool.borrow_mut().backend.encoder_linear(
+            y.id(),
+            x.id(),
+            w.id(),
+            b.id(),
+            [x.rows, w.rows, x.d],
+        )?;
+        Ok(used.then_some(y))
+    }
     pub(crate) fn masked_attention(
         &self,
         q: &T,
