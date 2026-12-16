@@ -1,0 +1,62 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Seven-tap FP32 dilation for C in {96,192,384,768}. Each 64x96 tile
+// covers whole channel groups even at the final 96-channel decoder stage.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
+layout(set=0,binding=2,std430) readonly buffer B { vec4 w[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float bias[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float X[4][119];
+shared float W[28][97];
+void main(){
+    uint m=p[0],n=p[1],d=p[2];
+    uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
+    uint col=gl_WorkGroupID.x*96;
+    if(row>=m) return;
+    uint tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y,lane=gl_LocalInvocationIndex;
+    vec4 a[8];
+    vec2 b[8];
+    [[unroll]] for(uint i=0;i<8;i++) { a[i]=vec4(0.); b[i]=vec2(0.); }
+    for(uint q=0;q<n;q+=4) {
+        // The largest input footprint is 64 + 6 * 9 = 118 time steps.
+        if(lane<64+6*d) {
+            uint time=row+lane-3*d;
+            vec4 v=time<m ? x[(time*n+q)/4] : vec4(0.);
+            X[0][lane]=v.x;
+            X[1][lane]=v.y;
+            X[2][lane]=v.z;
+            X[3][lane]=v.w;
+        }
+        [[unroll]] for(uint j=0;j<6;j++) {
+            uint i=lane+128*j;
+            if(i>=96*7) break;
+            uint offset=i/7, k=(i%7)*4;
+            vec4 v=w[((col+offset)*n+q)*7/4+i%7];
+            W[k][offset]=v.x;
+            W[k+1][offset]=v.y;
+            W[k+2][offset]=v.z;
+            W[k+3][offset]=v.w;
+        }
+        barrier();
+        [[unroll]] for(uint i=0;i<28;i++){
+            vec4 u=vec4(W[i][tx],W[i][tx+16],W[i][tx+32],W[i][tx+48]);
+            vec2 v=vec2(W[i][tx+64],W[i][tx+80]);
+            [[unroll]] for(uint r=0;r<8;r++) {
+                float s=X[i/7][ty+8*r+(i%7)*d];
+                a[r]=fma(vec4(s),u,a[r]);
+                b[r]=fma(vec2(s),v,b[r]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for(uint j=0;j<6;j++) {
+        uint channel=col+tx+16*j;
+        float c=bias[channel];
+        [[unroll]] for(uint r=0;r<8;r++) {
+            uint t=row+ty+8*r;
+            if(t<m)y[t*n+channel]=(j<4?a[r][j]:b[r][j-4])+c;
+        }
+    }
+}
