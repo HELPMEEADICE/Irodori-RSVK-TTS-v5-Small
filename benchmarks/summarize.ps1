@@ -1,4 +1,4 @@
-param([string]$Out='artifacts')
+param([string]$Out='artifacts', [ValidateSet('fp32','tf32')][string]$DecoderMath='fp32')
 $ErrorActionPreference='Stop'
 function Get-Quantile($Values,$P) {
     if (!$Values.Count) { return $null }
@@ -16,6 +16,7 @@ function Get-PeakMiB($Values) {
     return [math]::Round(($Values | Measure-Object -Maximum).Maximum / 1MB,2)
 }
 foreach($backend in 'python','cuda','vulkan','flash'){
+  $expectedMath=if($backend -eq 'cuda'){$DecoderMath}else{'fp32'}
   foreach($case in 'standard','reference','long','mixed','variable'){
     $file=Join-Path $Out "$backend-$case.jsonl"
     if($case -eq 'standard' -and !(Test-Path $file)){
@@ -36,6 +37,9 @@ foreach($backend in 'python','cuda','vulkan','flash'){
             if($n -ne [int]($m.seconds*48000)){throw "Unexpected length $n in $file"}
             if($py){
                 if($m.steps -ne 40 -or $m.gpu_steps -ne 40){throw "Unexpected Python step count in $file"}
+            } elseif(($m.codec_math -and $m.codec_math -ne $expectedMath) -or
+                     ($expectedMath -eq 'tf32' -and $m.codec_math -ne 'tf32')){
+                throw "Unexpected decoder math in $file, expected $expectedMath"
             } elseif($m.last.steps -ne 40 -or $m.sample_rate -ne 48000 -or
                      $m.dtype -ne 'bf16' -or $m.codec -ne 'fp32' -or $m.last.diagnostic){
                 throw "Expected a production BF16/FP32 run at 48 kHz and 40 steps in $file"
@@ -46,6 +50,7 @@ foreach($backend in 'python','cuda','vulkan','flash'){
         foreach($value in $times) { $squares+=([double]$value-$summary.Average)*([double]$value-$summary.Average) }
         [pscustomobject]@{
             engine=$backend;scenario=$case;sec=$group.Name;n=$data.Count
+            decoder_math=if($py){'python'}else{$expectedMath}
             warmups=$group.Count-$data.Count
             mean_ms=[math]::Round($summary.Average,3)
             min_ms=$summary.Minimum;max_ms=$summary.Maximum
