@@ -39,6 +39,7 @@ pub struct Memory {
 
 /// Call after synchronizing the backend. Never resets the caller's counters.
 pub fn memory(index: usize) -> Result<Memory> {
+    ensure!(i32::try_from(index).is_ok(), "invalid CUDA device index");
     use driver::sys::{cuDeviceGetDefaultMemPool, cuMemPoolGetAttribute, CUmemPool_attribute::*};
     ensure!(
         unsafe { driver::sys::is_culib_present() },
@@ -90,6 +91,7 @@ pub fn devices() -> Result<Vec<String>> {
 }
 
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
+    ensure!(i32::try_from(index).is_ok(), "invalid CUDA device index");
     unsafe {
         ensure!(driver::sys::is_culib_present(), "CUDA driver unavailable");
         #[cfg(not(embedded_ptx))]

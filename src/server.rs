@@ -748,7 +748,16 @@ fn handle(mut http: Http, state: &State) -> Result<()> {
                 "Audio unavailable" | "Not found" => 404,
                 "LoRA unavailable" => 501,
                 "Service shutting down" | "Inference worker stopped" => 503,
-                _ if msg.contains("memory budget") || msg.contains("out of memory") => 503,
+                _ if e.chain().any(|cause| {
+                    let s = cause.to_string().to_ascii_lowercase().replace('_', " ");
+                    s.contains("memory budget")
+                        || s.contains("out of memory")
+                        || s.contains("out of device memory")
+                        || s.contains("out of host memory")
+                }) =>
+                {
+                    503
+                }
                 _ => 400,
             };
             let detail = if route_name.starts_with("/v1/") {

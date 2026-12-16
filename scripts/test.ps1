@@ -1,5 +1,8 @@
 param([ValidateSet('cuda','vulkan','both')][string]$Backend='both',[switch]$GPU,[switch]$CheckModels)
 $ErrorActionPreference="Stop"
+$Backend=$Backend.ToLowerInvariant()
+$savedBackend=$env:BACKEND
+$savedModels=$env:IRODORI_MODELS
 Push-Location "$PSScriptRoot/.."
 try {
     $features=if ($Backend -eq 'both') {'cuda,vulkan'} else {$Backend}
@@ -23,5 +26,9 @@ try {
             if($LASTEXITCODE -ne 0){throw "$b seam test failed"}
         }
     }
-} finally {Pop-Location}
+} finally {
+    $env:BACKEND=$savedBackend
+    $env:IRODORI_MODELS=$savedModels
+    Pop-Location
+}
 

@@ -126,6 +126,11 @@ impl Engine {
         trace: Option<PathBuf>,
     ) -> Result<Self> {
         let t = Instant::now();
+        let name = match name {
+            "auto" if !cfg!(feature = "vulkan") => "cuda",
+            "auto" if !cfg!(feature = "cuda") => "vulkan",
+            other => other,
+        };
         let (name, gpu) = if name == "auto" {
             match backend("cuda", index) {
                 Ok(b) => ("cuda", b),

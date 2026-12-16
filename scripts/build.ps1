@@ -5,6 +5,7 @@ param(
     [switch]$Zip
 )
 $ErrorActionPreference='Stop'
+$Backend=$Backend.ToLowerInvariant()
 Push-Location "$PSScriptRoot/.."
 $embed=$env:IRO_CUDA_EMBED_PTX
 try {
