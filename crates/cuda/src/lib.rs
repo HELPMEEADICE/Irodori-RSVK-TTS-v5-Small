@@ -1171,7 +1171,7 @@ impl Backend for Cuda {
         self.reference_schedule()
             && self.prefer_joint_attention()
             && self.bf16_output
-            && std::env::var("IRO_CUDA_QKV").as_deref() == Ok("1")
+            && std::env::var("IRO_CUDA_QKV").as_deref() != Ok("0")
     }
     #[allow(clippy::too_many_arguments)]
     fn packed_attention(
