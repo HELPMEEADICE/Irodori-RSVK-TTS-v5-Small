@@ -1,5 +1,86 @@
 use anyhow::{ensure, Result};
-use iro_gpu::Op;
+use iro_gpu::{Backend, Op};
+
+#[test]
+#[ignore = "requires a scheduled BF16 Vulkan GPU"]
+fn packed_adaln() -> Result<()> {
+    let mut g = iro_vulkan::open(0)?;
+    g.set_bf16(true);
+    if !g.prefer_packed_adaln() {
+        eprintln!("skip packed_adaln: requires IRO_VULKAN_ADALN=1 on compatible RF hardware");
+        return Ok(());
+    }
+    const D: usize = 1280;
+    let ones = g.alloc(D * 4)?;
+    let table = g.alloc(72 * D * 4)?;
+    g.upload(ones, bytemuck::cast_slice(&[1f32; D]))?;
+    for (rows, index) in [(25, 0), (177, 3), (1500, 36), (3000, 69)] {
+        let len = rows * D;
+        let x = g.alloc(len * 4)?;
+        let tmp = g.alloc(len * 4)?;
+        let out = g.alloc(len * 4)?;
+        let norm = Op::Norm {
+            rows,
+            d: D,
+            groups: 1,
+            layer: false,
+        };
+        let modulate = Op::Modulate {
+            rows,
+            index,
+            gated: false,
+        };
+        let run = |g: &mut dyn Backend, fast| -> Result<()> {
+            if fast {
+                assert!(g.packed_adaln(out, x, table, rows, index)?);
+            } else {
+                g.run(norm, tmp, x, ones, 0)?;
+                g.run(modulate, out, tmp, table, 0)?;
+            }
+            Ok(())
+        };
+        let mut expected = vec![0u32; len];
+        let mut actual = expected.clone();
+        for pass in 0..3 {
+            g.normal(x, len, 71, pass)?;
+            g.normal(table, 72 * D, 72, pass)?;
+            run(g.as_mut(), false)?;
+            g.download(out, bytemuck::cast_slice_mut(&mut expected))?;
+            g.upload(out, &vec![0; len * 4])?;
+            match pass {
+                0 => run(g.as_mut(), true)?,
+                1 => {
+                    g.graph_begin();
+                    run(g.as_mut(), true)?;
+                    g.graph_end()?;
+                }
+                _ => assert!(g.graph_replay()?),
+            }
+            g.download(out, bytemuck::cast_slice_mut(&mut actual))?;
+            let diff = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            println!("rows={rows} pass={pass} diff={diff}/{len}");
+            assert_eq!(diff, 0);
+            assert!(actual.iter().all(|&x| f32::from_bits(x).is_finite()));
+        }
+        for fast in [false, true, true, false] {
+            g.sync()?;
+            let t = std::time::Instant::now();
+            for _ in 0..40 {
+                run(g.as_mut(), fast)?;
+            }
+            g.sync()?;
+            println!(
+                "rows={rows} fusion={fast} {:.3} us",
+                t.elapsed().as_secs_f64() * 1e6 / 40.
+            );
+        }
+        for id in [x, tmp, out] {
+            g.free(id)?;
+        }
+    }
+    g.free(ones)?;
+    g.free(table)
+}
 
 #[test]
 #[ignore = "requires a scheduled Vulkan GPU"]

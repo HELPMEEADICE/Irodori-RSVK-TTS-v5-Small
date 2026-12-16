@@ -1,7 +1,7 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64,
+        Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64,
         PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE,
     },
     memory::{Arena, Buffer, STAGE},
@@ -359,6 +359,10 @@ impl Vulkan {
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
+                || (i == ADALN
+                    && (!self.reference_rf
+                        || self.pipelines[RMS1280] == vk::Pipeline::null()
+                        || !option("IRO_VULKAN_ADALN", false)))
                 || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", false))
                 || (matches!(i, PACK_ROWS | PROJECTION)
                     && (!self.reference_rf
@@ -390,6 +394,7 @@ impl Vulkan {
                             | FMA_MLP
                             | EFFICIENT
                             | JOINT
+                            | ADALN
                             | MONO
                             | CONV96
                             | LAYER768
@@ -409,7 +414,7 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -513,6 +518,41 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn prefer_packed_adaln(&self) -> bool {
+        self.reference_schedule() && self.pipelines[ADALN] != vk::Pipeline::null()
+    }
+    fn packed_adaln(
+        &mut self,
+        out: Id,
+        x: Id,
+        table: Id,
+        rows: usize,
+        index: usize,
+    ) -> Result<bool> {
+        if !self.prefer_packed_adaln() || !(1..=4 * 65535).contains(&rows) {
+            return Ok(false);
+        }
+        ensure!(out != x && out != table, "AdaLN output alias");
+        ensure!(index < 72 && index.is_multiple_of(3), "invalid AdaLN index");
+        let out = self.arena.view(out)?;
+        let x = self.arena.view(x)?;
+        let table = self.arena.view(table)?;
+        ensure!(
+            out.range.min(x.range) >= (rows * 1280 * 4) as u64 && table.range >= 72 * 1280 * 4,
+            "undersized AdaLN tensor"
+        );
+        let mut constants = [0; 12];
+        constants[..3].copy_from_slice(&[rows as u32, 1280, index as u32]);
+        self.enqueue(
+            Grid {
+                shader: ADALN,
+                groups: [rows.div_ceil(4) as u32, 1, 1],
+                constants,
+            },
+            [out, x, table, table],
+        )?;
+        Ok(true)
+    }
     fn prefer_joint_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[JOINT] != vk::Pipeline::null()
     }
@@ -826,7 +866,7 @@ impl Backend for Vulkan {
         self.arena.free(id)
     }
     fn prefer_modulate(&self) -> bool {
-        std::env::var("IRO_VULKAN_MODULATE").as_deref() == Ok("1")
+        option("IRO_VULKAN_MODULATE", self.prefer_packed_adaln())
     }
     fn prefer_compact_tail(&self) -> bool {
         self.adapter.nvidia32

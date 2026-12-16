@@ -1,0 +1,38 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// One 32-lane subgroup per 1280-element row. Keep the normalized
+// values in FP32 through the exact product, then add shift and round.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { vec4 y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
+layout(set=0,binding=2,std430) readonly buffer Table { vec4 table[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+
+vec4 rounded(vec4 x) {
+    uvec4 bits=floatBitsToUint(x);
+    bits+=0x7fffu+((bits>>16)&1u);
+    return uintBitsToFloat(mix(bits,uvec4(0x7fc00000u),isnan(x))&0xffff0000u);
+}
+void main() {
+    uint row=gl_WorkGroupID.x*4+gl_SubgroupID;
+    if(row>=p[0]) return;
+    uint lane=gl_SubgroupInvocationID;
+    vec4 x[10];
+    precise vec4 ss=vec4(0.);
+    [[unroll]] for(uint i=0;i<10;i++) {
+        x[i]=a[row*320+32*i+lane];
+        ss+=x[i]*x[i];
+    }
+    precise float sum=((ss.x+ss.y)+ss.z)+ss.w;
+    [[unroll]] for(uint step=16;step>0;step>>=1)
+        sum+=subgroupShuffleXor(sum,step);
+    precise float mean=sum*(1./1280.)+1e-5;
+    float inv=inversesqrt(mean);
+    [[unroll]] for(uint i=0;i<10;i++) {
+        uint col=32*i+lane, j=p[2]*320+col;
+        precise vec4 v=(x[i]*inv)*table[j+320]+table[j];
+        y[row*320+col]=rounded(v);
+    }
+}
