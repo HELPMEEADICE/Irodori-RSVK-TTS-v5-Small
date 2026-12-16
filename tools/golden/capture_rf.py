@@ -13,6 +13,7 @@ def main():
     parser.add_argument("--reference", required=True, type=Path)
     parser.add_argument("--base", required=True, type=Path, help="existing capture.py output")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
     args = parser.parse_args()
     root = args.reference.resolve()
     if args.out.resolve().is_relative_to(root) or args.out.exists():
@@ -95,6 +96,23 @@ def main():
             mods.extend(t[0, 0] for t in triple)
             return triple
         return modulation
+
+    if args.text_mlp:
+        def save_output(key):
+            def hook(module, inputs, output):
+                save(key, output[0])
+            return hook
+
+        def save_input(key):
+            def hook(module, inputs):
+                save(key, inputs[0][0])
+            return hook
+
+        for i, layer in enumerate(model.pretrained_text_backbone.backbone.layers):
+            layer.mlp_norm.register_forward_hook(save_output(f"text_mlp_norm_{i}"))
+            layer.mlp.Wi.register_forward_hook(save_output(f"text_wi_{i}"))
+            layer.mlp.Wo.register_forward_pre_hook(save_input(f"text_geglu_{i}"))
+            layer.mlp.Wo.register_forward_hook(save_output(f"text_wo_{i}"))
 
     for i, block in enumerate(model.blocks):
         before, after = trace_block(i)

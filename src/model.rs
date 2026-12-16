@@ -107,7 +107,13 @@ impl Device {
             self.dump(&format!("{kind}_layers.{i}.attn"), &a)?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{p}.mlp_norm"), true)?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_mlp_norm_{i}"), &h)?;
+            }
             let h = self.linear(&h, &format!("{p}.mlp.Wi"))?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_wi_{i}"), &h)?;
+            }
             let h = self.round(self.map(
                 &self.slice(&h, 0, 3072)?,
                 4,
@@ -115,7 +121,15 @@ impl Device {
                 None,
                 1.,
             )?)?;
-            x = self.add(&x, &self.linear(&h, &format!("{p}.mlp.Wo"))?)?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_geglu_{i}"), &h)?;
+            }
+            let y = self.linear(&h, &format!("{p}.mlp.Wo"))?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_wo_{i}"), &y)?;
+            }
+            x = self.add(&x, &y)?;
+            drop(y);
             self.dump(&format!("{kind}_layers.{i}"), &x)?;
         }
         x = self.norm(&x, &format!("{key}.final_norm"), true)?;
