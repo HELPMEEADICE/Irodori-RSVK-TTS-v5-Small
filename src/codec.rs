@@ -126,7 +126,10 @@ impl Device {
         h = self.conv(&h, &format!("{key}.block.3"), 1, 1)?;
         self.map(&h, 0, Some(x), None, 1.)
     }
-    fn decode_stage(&self, mut x: T, stage: usize) -> Result<T> {
+    fn decode_stage(&self, x: T, stage: usize) -> Result<T> {
+        self.decode_stage_region(x, stage, 0, 0)
+    }
+    fn decode_stage_region(&self, mut x: T, stage: usize, left: usize, right: usize) -> Result<T> {
         let name = ["decoder_1", "decoder_2", "decoder_3", "decoder_4"][stage - 1];
         self.measured(name, || {
             let key = format!("decoder.model.{stage}.block");
@@ -138,6 +141,9 @@ impl Device {
                 self.up(&x, &format!("{key}.1"), [12, 10, 8, 2][stage - 1])
             })?;
             capture(2, &x)?;
+            if left + right != 0 {
+                x = self.range(&x, left, x.rows - left - right)?;
+            }
             for (j, (i, dil)) in [(4, 1), (5, 3), (8, 9)].into_iter().enumerate() {
                 x = self.res(&x, &format!("{key}.{i}"), dil)?;
                 capture(3 + j, &x)?
@@ -160,15 +166,25 @@ impl Device {
         self.dump("out_proj", &x)?;
         x = self.conv(&x, "decoder.model.0", 1, 1)?;
         self.dump("decoder_0", &x)?;
-        for i in 1..=2 {
-            x = self.decode_stage(x, i)?;
-        }
+        x = self.decode_stage(x, 1)?;
+        // Stage 2 dilated residuals need 39 rows and tail tiles need 16.
+        // Keep 64 on either interior edge. Cropping after transposed
+        // convolution retains its full context and the true signal ends.
+        let (left, right) = if std::env::var("IRO_TRIM_STAGE2").as_deref() == Ok("1") {
+            (
+                (skip * 120).saturating_sub(64),
+                ((z.rows - skip - keep) * 120).saturating_sub(64),
+            )
+        } else {
+            (0, 0)
+        };
+        x = self.decode_stage_region(x, 2, left, right)?;
         if x.rows <= step && skip == 0 && keep == z.rows {
             return self.decode_tail(x);
         }
         let output = self.empty(keep * 1920, 1)?;
         let mut offset = 0;
-        for (left, width, crop, n) in tail_tiles(x.rows, step, skip * 120, keep * 120)? {
+        for (left, width, crop, n) in tail_tiles(x.rows, step, skip * 120 - left, keep * 120)? {
             let audio = self.decode_tail(self.range(&x, left, width)?)?;
             self.copy(&output, &audio, crop, offset, n)?;
             offset += n;
