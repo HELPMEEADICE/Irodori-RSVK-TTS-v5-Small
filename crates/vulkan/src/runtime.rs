@@ -43,6 +43,7 @@ struct Vulkan {
     mma_tail: bool,
     norm64: bool,
     fma_mlp: bool,
+    wide_mlp: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -144,6 +145,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             norm64,
             fma_mlp,
+            wide_mlp: std::env::var("IRO_VULKAN_FMA_WIDE").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -280,8 +282,9 @@ impl Vulkan {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
-            let specialize =
-                (i == SHADERS.len() && self.mma_tail) || (i == EFFICIENT && self.split_k);
+            let specialize = (i == SHADERS.len() && self.mma_tail)
+                || (i == EFFICIENT && self.split_k)
+                || (i == FMA_MLP && self.wide_mlp);
             match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
@@ -721,7 +724,8 @@ impl Backend for Vulkan {
                 && m.div_ceil(64) <= 65535
             {
                 grid.shader = FMA_MLP;
-                grid.groups = [n.div_ceil(64) as u32, m.div_ceil(64) as u32, 1];
+                let width = if self.wide_mlp { 128 } else { 64 };
+                grid.groups = [n.div_ceil(width) as u32, m.div_ceil(64) as u32, 1];
             }
         }
         self.enqueue(grid, buffers)
