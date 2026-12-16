@@ -5,6 +5,25 @@ use crate::{
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
+fn fixed_interval(frames: usize, width: usize, start: usize) -> usize {
+    start.saturating_sub(8).min(frames - width)
+}
+
+#[test]
+fn decoder_window_halos() {
+    for frames in 121..=1500usize {
+        for block in [102, 103, 104] {
+            for start in (0..frames).step_by(block) {
+                let left = fixed_interval(frames, 120, start);
+                let end = (start + block).min(frames);
+                assert!(left <= start.saturating_sub(8));
+                assert!(left + 120 >= (end + 8).min(frames));
+                assert!(left + 120 <= frames);
+            }
+        }
+    }
+}
+
 impl Device {
     fn param(&self, key: &str) -> Result<T> {
         self.cached(key, || self.raw(true, key, false, true))
@@ -204,6 +223,17 @@ impl Device {
     pub fn decode(&self, z: &T, step: usize) -> Result<T> {
         self.with_decoder_math(|| self.decode_tiles(z, step))
     }
+    pub(crate) fn decoder_window(&self, step: usize) -> usize {
+        if self.decoder_math() == "tf32"
+            && step >= 4096
+            && self.compact_tail(step)
+            && std::env::var("IRO_TF32_WINDOW").as_deref() != Ok("0")
+        {
+            120
+        } else {
+            0
+        }
+    }
     fn decode_tiles(&self, z: &T, step: usize) -> Result<T> {
         ensure!(z.d == 32, "decoder expects 32 channels");
         // Bound the im2col workspace of stage 2. Inverting the two earlier
@@ -211,19 +241,37 @@ impl Device {
         if step == 0 {
             return self.decode_part(z, usize::MAX, 0, z.rows);
         }
-        let block = step.div_ceil(120) * 3;
+        // Use real neighbouring frames for the last window. Varying the
+        // row count can change how cuBLAS reduces the same dot products.
+        // Preserve both physical ends and at least eight frames per halo.
+        let width = self.decoder_window(step);
+        let block = if width > 0 {
+            width
+        } else {
+            step.div_ceil(120) * 3
+        };
         if z.rows <= block {
             return self.decode_part(z, step, 0, z.rows);
         }
         // Do not upsample the discarded eight-frame halo. Align the useful
         // interval to at most three tiles while retaining full upstream context.
         let compact = self.compact_tail(step);
-        let block = if compact { step * 3 / 120 } else { block };
+        let block = if width > 0 {
+            (step * 3 / 120).min(width - 16)
+        } else if compact {
+            step * 3 / 120
+        } else {
+            block
+        };
         let out = self.empty(z.rows * 1920, 1)?;
         for start in (0..z.rows).step_by(block) {
-            let left = start.saturating_sub(8);
             let end = (start + block).min(z.rows);
-            let right = (end + 8).min(z.rows);
+            let (left, right) = if width > 0 {
+                let left = fixed_interval(z.rows, width, start);
+                (left, left + width)
+            } else {
+                (start.saturating_sub(8), (end + 8).min(z.rows))
+            };
             let count = block.min(z.rows - start);
             let (skip, keep, crop) = if compact {
                 (start - left, count, 0)

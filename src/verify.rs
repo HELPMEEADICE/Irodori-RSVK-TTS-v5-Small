@@ -80,14 +80,16 @@ fn decode_seams_for(bf16: bool, failures: &mut Vec<(bool, usize)>) -> Result<()>
     let mut d = device::Device::open(backend(&name, 0)?, &root, bf16, 6144, None)?;
     d.configure_decoder(name == "cuda" && std::env::var("IRO_CUDA_TF32").as_deref() == Ok("1"))?;
     eprintln!("seams bf16={bf16} decoder_math={}", d.decoder_math());
-    for frames in [103, 106, 449, 1500] {
+    for frames in [103, 106, 119, 120, 121, 207, 208, 209, 449, 1500] {
         let z = d.normal(frames, 32, 531, 0)?;
         let y = d.read(&d.decode(&z, 4096)?)?;
-        let direct = d.read(&d.decode(&z, if frames <= 106 { 0 } else { 6912 })?)?;
+        let direct = d.read(&d.decode(&z, if frames <= 120 { 0 } else { 6912 })?)?;
         assert_eq!(y.len(), frames * 1920);
         assert_eq!(direct.len(), y.len());
         let mut peak = 0f32;
-        let outer = if d.compact_tail(4096) && frames > 105 {
+        let outer = if d.decoder_window(4096) > 0 && frames <= 120 {
+            frames
+        } else if d.compact_tail(4096) && frames > 105 {
             102
         } else {
             105

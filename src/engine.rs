@@ -433,8 +433,15 @@ impl Engine {
         }
         let total = ms(start);
         self.last = json!({"tile":tile,"decode_extra":decode_extra,"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
+        let window = self.d.decoder_window(tile);
+        self.last["decoder_window"] = json!(window);
+        let limit = if window > 0 {
+            window
+        } else {
+            tile.div_ceil(120) * 3
+        };
         self.last["compact_tail"] =
-            json!(self.d.compact_tail(tile) && frames + skip / 1920 > tile.div_ceil(120) * 3);
+            json!(self.d.compact_tail(tile) && frames + skip / 1920 > limit);
         self.last["reference_schedule"] = json!(self.d.reference_schedule());
         if let Some(mut profile) = self.d.take_profile() {
             profile["sample_active_peak"] = json!(sample_peak);
