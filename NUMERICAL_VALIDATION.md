@@ -68,3 +68,7 @@ Sway 在两端 FP32 的 cosf 与参考设备有舍入差异。audit_cfg.py --sch
 ### 前缀 SDPA 取证
 
 a5f847c 的 tools/golden/probe_prefix.py 使用实际 13×768 单条有效 patch，PyTorch 2.10.0+cu128、cuDNN 91002，关闭 TF32。默认补齐到 64 和不分桶均实测调用 cuDNN，首块 9984 项全同。强制 Efficient Attention 时，Q/K/V 和 gate 相同，SDPA 第 9 行第 0 头通道 29 从 0.2177734375 变为 0.21875。输出投影、MLP 归一化及首块末分别偏离 47、8、235 项。注入相同参考 latent 后 Vulkan 旧实验路径与 Efficient 首块逐位一致。该结果只适用于上述前缀形状，不能从纯文本 RF 的 SDPA 后端推断。
+
+### 9109bdc 全套重跑
+
+用 SHA256 为 `fcb64239b125be817b423e759aaeb9b80d2c28d0902277b3be984f2fda428965` 的双端发行程序另起输出目录。20 项套件、10 项额外 BF16 和 2 项长句的 run.json 均与该程序一致。20 项由 fce8c58 在每次合成前后复核。32 项共 5012 对，原阈值全部通过，未跳过。由实际结果独立生成的 [发行回归表](benchmarks/phase2-release-regression.csv) 与 [15f7524 回归表](benchmarks/phase2-regression.csv) 逐字节相同，包括相对 Python 的误差、个别追踪与生产差异以及生产 WAV 的 SHA256。两次均保留上述瞬态候选。
