@@ -23,6 +23,13 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
     // this range use the original direct BF16 projection path.
     let (tile, stages, splits) = match (n, k, rows) {
+        // ModernBERT MLP.Wo, with M determined by tokenizer output.
+        (768, 3072, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 9),
+        (768, 3072, 17..=29) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 2),
+        (768, 3072, 30..=32) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 5),
+        (768, 3072, 33..=64) => (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
+        (768, 3072, 65..=128) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
+        (768, 3072, 129..=160) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 3),
         (1280, 1280 | 3680, 161..=256) => {
             (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
         }
@@ -72,6 +79,7 @@ struct Plan {
 pub struct Velocity {
     plans: std::collections::HashMap<(usize, usize), Plan>,
     dit: bool,
+    text: bool,
     handle: Handle,
     reference: bool,
 }
@@ -155,14 +163,15 @@ impl Velocity {
     }
 
     pub fn dit(&self, m: usize, n: usize, k: usize) -> bool {
-        self.dit && self.reference && projection(m, n, k).is_some()
+        self.dit && self.reference && (self.text || n != 768) && projection(m, n, k).is_some()
     }
 
-    pub fn new(reference: bool, dit: bool) -> Result<Self> {
+    pub fn new(reference: bool, mode: &str) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
         Ok(Self {
             plans: std::collections::HashMap::new(),
-            dit,
+            dit: matches!(mode, "bf16dit" | "bf16text"),
+            text: mode == "bf16text",
             handle: Handle(lt::create_handle()?),
             reference,
         })

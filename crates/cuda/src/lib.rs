@@ -185,13 +185,12 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
             gemm.as_deref(),
-            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit")
+            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
         velocity: match gemm.as_deref() {
-            Ok("bf16lt") => Some(lt::Velocity::new(false, false)?),
-            Ok(mode @ ("bf16ref" | "bf16dit")) => Some(lt::Velocity::new(
-                (major, minor) == (12, 0),
-                mode == "bf16dit",
+            Ok(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => Some(lt::Velocity::new(
+                (major, minor) == (12, 0) && mode != "bf16lt",
+                mode,
             )?),
             _ => None,
         },
