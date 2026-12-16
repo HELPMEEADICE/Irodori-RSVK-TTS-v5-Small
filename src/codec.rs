@@ -1,6 +1,6 @@
 use crate::{
     device::{Device, T},
-    tiles,
+    tail_tiles,
 };
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
@@ -123,7 +123,7 @@ impl Device {
         y = self.conv(&y, "decoder.wm_model.encoder_block.pre.1", 1, 1)?;
         self.unary(&y, 6)
     }
-    fn decode_part(&self, z: &T, step: usize) -> Result<T> {
+    fn decode_part(&self, z: &T, step: usize, skip: usize, keep: usize) -> Result<T> {
         let mut x = self.conv(z, "quantizer.out_proj", 1, 1)?;
         self.dump("out_proj", &x)?;
         x = self.conv(&x, "decoder.model.0", 1, 1)?;
@@ -131,12 +131,12 @@ impl Device {
         for i in 1..=2 {
             x = self.decode_stage(x, i)?;
         }
-        if x.rows <= step {
+        if x.rows <= step && skip == 0 && keep == z.rows {
             return self.decode_tail(x);
         }
-        let output = self.empty(x.rows * 16, 1)?;
+        let output = self.empty(keep * 1920, 1)?;
         let mut offset = 0;
-        for (left, width, crop, n) in tiles(x.rows, step)? {
+        for (left, width, crop, n) in tail_tiles(x.rows, step, skip * 120, keep * 120)? {
             let audio = self.decode_tail(self.range(&x, left, width)?)?;
             self.copy(&output, &audio, crop, offset, n)?;
             offset += n;
@@ -148,25 +148,29 @@ impl Device {
         // Bound the im2col workspace of stage 2. Inverting the two earlier
         // strides adds ceil((9+39+5)/10)=6, then 5, and 3 for the stem.
         if step == 0 {
-            return self.decode_part(z, usize::MAX);
+            return self.decode_part(z, usize::MAX, 0, z.rows);
         }
         let block = step.div_ceil(120) * 3;
         if z.rows <= block {
-            return self.decode_part(z, step);
+            return self.decode_part(z, step, 0, z.rows);
         }
+        // Do not upsample the discarded eight-frame halo. Align the useful
+        // interval to at most three tiles while retaining full upstream context.
+        let compact = step >= 1024 && std::env::var("IRO_COMPACT_TAIL").as_deref() == Ok("1");
+        let block = if compact { step * 3 / 120 } else { block };
         let out = self.empty(z.rows * 1920, 1)?;
         for start in (0..z.rows).step_by(block) {
             let left = start.saturating_sub(8);
             let end = (start + block).min(z.rows);
             let right = (end + 8).min(z.rows);
-            let a = self.decode_part(&self.range(z, left, right - left)?, step)?;
-            self.copy(
-                &out,
-                &a,
-                (start - left) * 1920,
-                start * 1920,
-                (end - start) * 1920,
-            )?;
+            let count = block.min(z.rows - start);
+            let (skip, keep, crop) = if compact {
+                (start - left, count, 0)
+            } else {
+                (0, right - left, start - left)
+            };
+            let a = self.decode_part(&self.range(z, left, right - left)?, step, skip, keep)?;
+            self.copy(&out, &a, crop * 1920, start * 1920, count * 1920)?;
         }
         Ok(out)
     }

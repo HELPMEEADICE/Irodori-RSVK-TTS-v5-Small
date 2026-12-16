@@ -71,14 +71,25 @@ fn decode_seams() -> Result<()> {
         assert_eq!(y.len(), frames * 1920);
         assert_eq!(direct.len(), y.len());
         let mut peak = 0f32;
+        let outer = if std::env::var("IRO_COMPACT_TAIL").as_deref() == Ok("1") && frames > 105 {
+            102
+        } else {
+            105
+        };
         let mut seam = 0f32;
         let mut mse = 0.;
         let mut energy = 0.;
         for (i, (x, y)) in direct.iter().zip(y).enumerate() {
             let delta = (x - y).abs();
             peak = peak.max(delta);
-            let j = i % (105 * 1920);
-            if !(32..105 * 1920 - 32).contains(&j) || !(32..65536 - 32).contains(&(j % 65536)) {
+            let j = i % (outer * 1920);
+            let inner = if outer == 105 && i >= outer * 1920 {
+                j + 8 * 1920
+            } else {
+                j
+            };
+            if !(32..outer * 1920 - 32).contains(&j) || !(32..65536 - 32).contains(&(inner % 65536))
+            {
                 seam = seam.max(delta)
             }
             mse += (delta as f64).powi(2);
