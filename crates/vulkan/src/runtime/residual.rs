@@ -33,6 +33,14 @@ impl Vulkan {
         channels: usize,
         dilation: usize,
     ) -> Result<bool> {
+        let diagnostic = std::env::var("IRO_VULKAN_RESIDUAL_STATS").as_deref() == Ok("1");
+        let status = |reason: &str| {
+            if diagnostic {
+                eprintln!(
+                    "vk_residual rows={rows} channels={channels} dilation={dilation} {reason}"
+                );
+            }
+        };
         // Descriptor spans can cover several allocations. Never expose
         // them to graph alias analysis, which keys by allocation start.
         if rows <= 1
@@ -43,6 +51,7 @@ impl Vulkan {
             || !matches!(dilation, 1 | 3 | 9)
             || std::env::var_os("IRO_VULKAN_NO_CONV7").is_some()
         {
+            status("unsupported");
             return Ok(false);
         }
         ensure!(
@@ -71,19 +80,21 @@ impl Vulkan {
         let tmp = view(temp, len)?;
         let w1 = view(w1, channels * channels * 7)?;
         let limit = self.adapter.props.limits.max_storage_buffer_range;
-        let Some((params, offsets)) = combine(
+        let params = combine(
             [
                 view(a0, channels)?,
                 view(b1, channels)?,
                 view(a2, channels)?,
             ],
             limit,
-        ) else {
-            return Ok(false);
-        };
-        let Some((pointwise, matrix)) =
-            combine([view(w3, channels * channels)?, view(b3, channels)?], limit)
-        else {
+        );
+        let linear = combine([view(w3, channels * channels)?, view(b3, channels)?], limit);
+        let (Some((params, offsets)), Some((pointwise, matrix))) = (params, linear) else {
+            status(match (params.is_none(), linear.is_none()) {
+                (true, true) => "both_spans_unavailable",
+                (false, true) => "linear_span_unavailable",
+                _ => "snake_span_unavailable",
+            });
             return Ok(false);
         };
         let mut first = Grid::conv7(rows, channels, dilation, true)?;
@@ -94,6 +105,7 @@ impl Vulkan {
         second.constants[3..5].copy_from_slice(&matrix);
         self.enqueue(first, [tmp, x, w1, params])?;
         self.enqueue(second, [y, tmp, pointwise, x])?;
+        status("fused");
         Ok(true)
     }
 }
