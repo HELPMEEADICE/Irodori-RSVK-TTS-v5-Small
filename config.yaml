@@ -7,7 +7,7 @@ model:
   directory: models
   device: auto
   dtype: bf16
-  decoder_math: fp32
+  decoder_math: auto
   warmup: false
 inference:
   num_steps: null

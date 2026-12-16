@@ -17,7 +17,7 @@ struct Opt {
     device: usize,
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
-    /// Decoder GEMM math. TF32 is CUDA only, with FP32 accumulation and storage.
+    /// Decoder math. Auto selects TF32 on supported CUDA GPUs, FP32 elsewhere.
     #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32"])]
     decoder_math: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
@@ -148,7 +148,7 @@ fn main() -> Result<()> {
         Some(value) => value
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("model.decoder_math must be a string")),
-        None => Ok("fp32"),
+        None => Ok("auto"),
     };
     let requested = match o.decoder_math.as_deref() {
         Some(mode) => mode,
