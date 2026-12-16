@@ -233,3 +233,30 @@ $extra = "golden/phase2/rf-bf16"
 - `candidates.py` 和 `long.py` 先清除继承的 `IRO_*` 变量，再从 `--variant 名称:IRO_变量=值,IRO_变量=值` 设置明确候选，未指定时走编译版本默认路径。两者禁止从候选参数注入、改追踪范围或强制关图。短句及 177 帧矩阵使用无图整段解码，长句使用无图分块解码，各自另跑一次生产路径。生产结果单独与 Python 比较。
 - `ablate.py` 继承后端实验选项，自行设置 `IRO_TRACE_STEP`、`IRO_TRACE_FILTER` 和临时 `IRO_INJECT_DIR`。仅用于无图归因。不得将手动注入和图优化混用。每步使用同一份 Python 输入可能掩盖前序误差，须同时查看未注入的基线。
 - `probe_dit.py` 与 `probe_output.py --profile-rows` 只在各自进程内启用库日志。行数扫描重用真实输入，适合对照分段归约，不能代表该长度的完整推理。所有带追踪、剖析、导出或注入的耗时均不用于性能验收。
+
+### 复测文本、单行投影与实际分块
+
+~~~powershell
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $base --out golden/phase2/ffn20 --step 20 --rf-mlp 0 --also golden/suite/python/bf16 golden/phase2/ffn-short 0
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base golden/phase2/long60 --out golden/phase2/long-blocks --blocks 2
+& $py -B -X utf8 tools/golden/probe_text.py --reference $ref --golden golden/phase2/long60 --out golden/phase2/long-text
+& $py -B -X utf8 tools/golden/probe_dit.py --log golden/phase2/long-text/text.log --csv golden/phase2/long-text/text.csv
+& $py -B -X utf8 tools/golden/audit_mma.py --models "$ref/models" --golden golden/phase2/long-text --rust $rustLongTrace --all
+& $py -B -X utf8 tools/golden/probe_gemv.py --models "$ref/models" --out golden/phase2/gemv --activations
+& $py -B -X utf8 tools/golden/probe_gemv.py --out golden/phase2/gemv --check-activations golden/phase2/norm-bf16 golden/phase2/long-text
+~~~
+
+- `--also BASE OUT STEP` 在同一精度的模型上追加一个文本请求，每次重新注册并清除追踪钩子，逐次核验 noise、latent、audio。短句 0 步与三句 20 步实测均逐位通过。`--blocks 2` 只限制详细导出的块数，模型仍执行完整 40 步、12 个 RF 块。60 秒实测保存 127 个附加张量。
+- `probe_text.py` 复用真实 token ID，先核验文本编码与投影结果，再扫描 M=1–256 的 7 组矩阵。输出 304 个张量及调度日志。25 层 110 行文本的 GeGLU 输出投影均为算法 21、128×64、32×6、拆分 5 路。该矩阵 M=2–16、17–29、30–128、129–160 分别报告 9、2、5、3 路，其余实测行数未拆分。包含 Wi 6144×768 在内的另 6 组均未拆分。
+- `audit_mma.py` 仅在 CPU 对已知投影的数值做离线验证，要求两端输入相同。每组对齐到最大指数并保留 26 个有效位，再向零舍入为 FP32。修复前的 CUDA 对照，首层 QKV 253440 个值有 57 处差异。按 K16 顺序单累加的模拟结果与 Python 全同，每组 32 项拆为两个 K16 交错累加再相加与该次 Rust 全同。K8 单累加模拟与 Python 差 40、与 Rust 差 96。这些数据是对舍入顺序的实验判别，实际指令序列须另行验证。
+- `probe_gemv.py` 生成 5 种单行矩阵、每种独立 16 次的本机测试数据。所有结果与 FP32 输出加偏置再转 BF16 一致。直接导出的权重不得分发。`--activations` 按全部 BF16 位模式检查 GELU 和 SiLU，非有限输入位置填零并排除在有效域外。以真实 Wi 激活做 GELU 查表、乘门值再舍入，25 层三句 1075200 个值、长句 8448000 个值均与实际 GeGLU 输出逐位相同。
+- `benchmark.py --no-cudnn-tf32` 只关闭 PyTorch 的 cuDNN TF32 许可。每行记录 `matmul_tf32`、`cudnn_tf32` 和 `cudnn_version`。许可状态无法证明某次卷积采用何种指令，默认与关闭组应分别保存、同输入交替测量。
+
+### 导出可提交的数值汇总
+
+~~~powershell
+& $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --models "$ref/models" --exe $exe --backend cuda --out golden/phase2/long-matrix --variant default --variant "compact:IRO_COMPACT_TAIL=1"
+& $py -B -X utf8 tools/golden/summarize.py --run short=$suiteDir --run passage=$candidateDir --run long=golden/phase2/long-matrix --out benchmarks/numerical-check.csv
+~~~
+
+`summarize.py` 只用 CPU，按 `--run 标签=目录` 读取带 `summary.json` 的 suite 批次、带 `run.json` 的候选矩阵或单次 60 秒结果，也支持多组长句的 `results.csv` 目录。重新核对实际 WAV 的 SHA256。CSV 仅含便携标签、指标、状态和摘要值，不拷贝异常文本或本地路径。未测量项目留空，原报告超限标为 `fail`，缺少文件或 WAV 损坏标为 `incomplete`，任一情况均返回非零。长句的 `first_step_diff` 和 `first_velocity_diff` 仅指已保存步骤中的首处差异。`pcm_path` 与 `lsd_path` 分别注明 PCM 指标与频谱来源。新版 `long.py` 优先按 `last.compact_tail` 选取实际分块接缝。

@@ -14,6 +14,7 @@ def main():
     p.add_argument("--reference", type=Path, required=True)
     p.add_argument("--golden", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--final-only", action="store_true", help="skip per-block dumps and the shape sweep")
     args = p.parse_args()
     root = args.reference.resolve()
     if args.out.exists() or args.out.resolve().is_relative_to(root):
@@ -36,6 +37,10 @@ def main():
     tensors = {}
 
     def save(name, x):
+        if args.final_only and name not in ("ids", "projected_text", "text", "text_final_norm",
+                                           "text_residual_norm", "text_residual_up", "text_residual_silu",
+                                           "text_residual_down", "text_projector"):
+            return
         a = x.detach().float().cpu().contiguous().numpy()
         digest = hashlib.sha256(a).hexdigest()
         if name in base["tensors"] and digest != base["tensors"][name]["sha256"]:
@@ -70,7 +75,13 @@ def main():
             return y
 
         save("ids", ids)
-        hook(model.text_encoder, "projected_text")
+        projector = model.text_encoder
+        hook(tower.final_norm, "text_final_norm")
+        for name in ("residual_norm", "residual_up", "residual_down", "projector"):
+            hook(getattr(projector, name), "text_" + name)
+        stack.callback(projector.residual_down.register_forward_pre_hook(
+            lambda mod, inp: save("text_residual_silu", inp[0])).remove)
+        hook(projector, "projected_text")
         with patch.object(torch.nn.functional, "scaled_dot_product_attention", trace):
             save("text", model.encode_text(ids, torch.ones_like(ids, dtype=torch.bool)))
         if calls != 25:
@@ -78,6 +89,8 @@ def main():
         (args.out / "manifest.json").write_text(json.dumps(tensors, indent=2), "utf8")
         print(f"Verified {ids.shape[1]} IDs and text. {len(tensors)} tensors.", flush=True)
 
+    if args.final_only:
+        return
     with torch.inference_mode():
         layer = tower.layers[0]
         for proj in (layer.attn.Wqkv, layer.attn.Wo, layer.mlp.Wi, layer.mlp.Wo, model.text_encoder.projector,
