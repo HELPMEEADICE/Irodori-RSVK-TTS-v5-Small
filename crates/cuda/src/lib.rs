@@ -185,11 +185,14 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
             gemm.as_deref(),
-            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref")
+            Ok("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit")
         ),
         velocity: match gemm.as_deref() {
-            Ok("bf16lt") => Some(lt::Velocity::new(false)?),
-            Ok("bf16ref") => Some(lt::Velocity::new((major, minor) == (12, 0))?),
+            Ok("bf16lt") => Some(lt::Velocity::new(false, false)?),
+            Ok(mode @ ("bf16ref" | "bf16dit")) => Some(lt::Velocity::new(
+                (major, minor) == (12, 0),
+                mode == "bf16dit",
+            )?),
             _ => None,
         },
         bf16_rf_bias: gemm.as_deref() == Ok("bf16bias"),
@@ -824,8 +827,16 @@ impl Cuda {
                     && self.mixed
                     && !self.fp16
                     && (bias == 0 || (rf_bias && (self.bf16_rf_bias || self.velocity.is_some())));
-                let use_lt = direct && rf_bias && self.velocity.is_some();
-                let fused_bias = use_lt && !self.velocity.as_ref().unwrap().deferred_bias(m);
+                let dit =
+                    direct && bias == 0 && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
+                let use_lt = direct && rf_bias && self.velocity.is_some() || dit;
+                let capacity = if dit {
+                    lt::DIT_WORKSPACE
+                } else {
+                    lt::WORKSPACE
+                };
+                let fused_bias =
+                    use_lt && rf_bias && !self.velocity.as_ref().unwrap().deferred_bias(m);
                 let mut lt_bias = 0;
                 let mut dst = y;
                 let dt = if bf16 {
@@ -835,7 +846,7 @@ impl Cuda {
                         let offset = (xlen * 2).next_multiple_of(256);
                         let used = offset + len * 2;
                         let tmp = self.workspace(if use_lt {
-                            used.next_multiple_of(256) + 256 + lt::WORKSPACE
+                            used.next_multiple_of(256) + 256 + capacity
                         } else {
                             used
                         })?;
@@ -869,15 +880,17 @@ impl Cuda {
                     if fused_bias {
                         launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
                     }
-                    measure!(self, "lt_velocity", Call::Blas, unsafe {
+                    let name = if dit { "lt_dit" } else { "lt_velocity" };
+                    measure!(self, name, Call::Blas, unsafe {
                         self.velocity.as_mut().unwrap().run(
                             &self.stream,
-                            m,
+                            [m, n, k],
                             w,
                             x,
                             dst,
-                            lt_bias,
+                            if dit { 0 } else { lt_bias },
                             lt_bias + 256,
+                            capacity,
                         )?;
                     });
                 } else {

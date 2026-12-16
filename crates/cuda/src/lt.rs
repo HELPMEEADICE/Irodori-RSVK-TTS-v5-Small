@@ -7,6 +7,33 @@ use cudarc::driver::CudaStream;
 use std::ptr::from_ref;
 
 pub const WORKSPACE: usize = 1 << 20;
+pub const DIT_WORKSPACE: usize = 8 << 20;
+
+#[derive(Clone, Copy)]
+struct Config {
+    tile: cublasLtMatmulTile_t,
+    stages: cublasLtMatmulStages_t,
+    splits: u32,
+}
+
+fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
+    use cublasLtMatmulStages_t::*;
+    use cublasLtMatmulTile_t::*;
+    let (tile, stages, splits) = match (n, k) {
+        (1280, 1280 | 3680) if (129..=192).contains(&rows) => {
+            (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
+        }
+        (3680, 1280) if (129..=192).contains(&rows) => {
+            (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, 0)
+        }
+        _ => return None,
+    };
+    Some(Config {
+        tile,
+        stages,
+        splits,
+    })
+}
 
 macro_rules! owned {
     ($name:ident, $ty:ty, $destroy:ident) => {
@@ -37,7 +64,8 @@ struct Plan {
 }
 
 pub struct Velocity {
-    plan: Option<Plan>,
+    plans: std::collections::HashMap<(usize, usize), Plan>,
+    dit: bool,
     handle: Handle,
     reference: bool,
 }
@@ -51,19 +79,14 @@ impl Velocity {
         w: &Layout,
         x: &Layout,
         y: &Layout,
-        split: bool,
+        config: Config,
+        workspace: usize,
     ) -> Result<cublasLtMatmulAlgo_t> {
         use cublasLtMatmulAlgoConfigAttributes_t::*;
-        use cublasLtMatmulStages_t::*;
         use cudaDataType::{CUDA_R_16BF, CUDA_R_32F};
         use std::mem::MaybeUninit;
         let mut algo = MaybeUninit::uninit();
         let mut result = MaybeUninit::uninit();
-        let stages = if split {
-            CUBLASLT_MATMUL_STAGES_128x1
-        } else {
-            CUBLASLT_MATMUL_STAGES_128x2
-        };
         unsafe {
             cublasLtMatmulAlgoInit(
                 self.handle.0,
@@ -87,13 +110,10 @@ impl Velocity {
                 )
                 .result()
             };
-            set(
-                CUBLASLT_ALGO_CONFIG_TILE_ID,
-                cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_32x32 as u32,
-            )?;
-            set(CUBLASLT_ALGO_CONFIG_STAGES_ID, stages as u32)?;
-            if split {
-                set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, 9)?;
+            set(CUBLASLT_ALGO_CONFIG_TILE_ID, config.tile as u32)?;
+            set(CUBLASLT_ALGO_CONFIG_STAGES_ID, config.stages as u32)?;
+            if config.splits > 0 {
+                set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, config.splits)?;
                 set(
                     CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
                     cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_OUTPUT_TYPE as u32,
@@ -113,7 +133,7 @@ impl Velocity {
             let result = result.assume_init();
             result.state.result()?;
             ensure!(
-                result.workspaceSize <= WORKSPACE,
+                result.workspaceSize <= workspace,
                 "velocity workspace limit"
             );
             Ok(algo)
@@ -128,26 +148,41 @@ impl Velocity {
         self.reference && (52..=532).contains(&rows)
     }
 
-    pub fn new(reference: bool) -> Result<Self> {
+    pub fn dit(&self, m: usize, n: usize, k: usize) -> bool {
+        self.dit && self.reference && projection(m, n, k).is_some()
+    }
+
+    pub fn new(reference: bool, dit: bool) -> Result<Self> {
         ensure!(unsafe { is_culib_present() }, "cuBLASLt unavailable");
         Ok(Self {
-            plan: None,
+            plans: std::collections::HashMap::new(),
+            dit,
             handle: Handle(lt::create_handle()?),
             reference,
         })
     }
 
-    fn prepare(&self, rows: usize, bias: u64) -> Result<Plan> {
+    fn prepare(&self, [rows, n, k]: [usize; 3], bias: u64, workspace: usize) -> Result<Plan> {
         use cublasLtMatmulDescAttributes_t::*;
         use cudaDataType::{CUDA_R_16BF, CUDA_R_32F};
-        let w = Layout(lt::create_matrix_layout(CUDA_R_16BF, 1280, 32, 1280)?);
+        let w = Layout(lt::create_matrix_layout(
+            CUDA_R_16BF,
+            k as u64,
+            n as u64,
+            k as i64,
+        )?);
         let x = Layout(lt::create_matrix_layout(
             CUDA_R_16BF,
-            1280,
+            k as u64,
             rows as u64,
-            1280,
+            k as i64,
         )?);
-        let y = Layout(lt::create_matrix_layout(CUDA_R_16BF, 32, rows as u64, 32)?);
+        let y = Layout(lt::create_matrix_layout(
+            CUDA_R_16BF,
+            n as u64,
+            rows as u64,
+            n as i64,
+        )?);
         let desc = Desc(lt::create_matmul_desc(
             cublasComputeType_t::CUBLAS_COMPUTE_32F,
             CUDA_R_32F,
@@ -155,7 +190,7 @@ impl Velocity {
         let pref = Pref(lt::create_matmul_pref()?);
         let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
         let epilogue = cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
-        let budget = WORKSPACE as u64;
+        let budget = workspace as u64;
         // Attribute values are copied into the descriptors. The packed bias
         // pointer is checked every time the cached plan is used.
         let split = self.deferred_bias(rows);
@@ -166,7 +201,7 @@ impl Velocity {
                 from_ref(&op).cast(),
                 size_of_val(&op),
             )?;
-            if !split {
+            if !split && bias != 0 {
                 lt::set_matmul_desc_attribute(
                     desc.0,
                     CUBLASLT_MATMUL_DESC_EPILOGUE,
@@ -189,7 +224,22 @@ impl Velocity {
             lt::get_matmul_algo_heuristic(self.handle.0, desc.0, w.0, x.0, y.0, y.0, pref.0)?.algo
         };
         let algo = if self.reference {
-            self.candidate(&desc, &w, &x, &y, split).unwrap_or(algo)
+            use cublasLtMatmulStages_t::*;
+            let config = if bias == 0 {
+                projection(rows, n, k).unwrap()
+            } else {
+                Config {
+                    tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_32x32,
+                    stages: if split {
+                        CUBLASLT_MATMUL_STAGES_128x1
+                    } else {
+                        CUBLASLT_MATMUL_STAGES_128x2
+                    },
+                    splits: if split { 9 } else { 0 },
+                }
+            };
+            self.candidate(&desc, &w, &x, &y, config, workspace)
+                .unwrap_or(algo)
         } else {
             algo
         };
@@ -204,27 +254,30 @@ impl Velocity {
         })
     }
 
-    /// Caller validates 1280-wide BF16 rows of X, 32x1280 W, 32-wide Y,
-    /// 32-element bias and WORKSPACE scratch, live on this stream.
+    /// Caller validates BF16 X[m,k], W[n,k], Y[m,n], an optional 32-element
+    /// bias and the specified scratch capacity, live on this stream.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run(
         &mut self,
         stream: &CudaStream,
-        rows: usize,
+        shape: [usize; 3],
         w: u64,
         x: u64,
         y: u64,
         bias: u64,
         scratch: u64,
+        workspace: usize,
     ) -> Result<()> {
+        let [rows, n, k] = shape;
         if self
-            .plan
-            .as_ref()
+            .plans
+            .get(&(n, k))
             .is_none_or(|p| p.rows != rows || p.bias != bias)
         {
-            self.plan = Some(self.prepare(rows, bias)?);
+            self.plans
+                .insert((n, k), self.prepare(shape, bias, workspace)?);
         }
-        let p = self.plan.as_ref().unwrap();
+        let p = &self.plans[&(n, k)];
         lt::matmul(
             self.handle.0,
             p.desc.0,
@@ -240,7 +293,7 @@ impl Velocity {
             p.y.0,
             &p.algo,
             scratch as _,
-            WORKSPACE,
+            workspace,
             stream.cu_stream() as _,
         )?;
         Ok(())
