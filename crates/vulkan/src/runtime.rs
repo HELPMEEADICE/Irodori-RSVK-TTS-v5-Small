@@ -1,7 +1,8 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, RMS1280, SHADERS, SHUFFLE,
+        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, RES1, RES7, RMS1280, SHADERS,
+        SHUFFLE,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -11,6 +12,7 @@ use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
 mod graph;
 mod profile;
+mod residual;
 #[cfg(test)]
 mod tail;
 use graph::{Node, Replay};
@@ -344,19 +346,30 @@ impl Vulkan {
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
+                || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", false))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
             let specialize = (i == SHADERS.len() && self.mma_tail)
                 || (i == EFFICIENT && self.split_k)
-                || (i == FMA_MLP && self.wide_mlp);
+                || (i == FMA_MLP && self.wide_mlp)
+                || i == RES7;
             match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
                     if matches!(
                         i,
-                        SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO | CONV96 | LAYER768 | RMS1280
+                        SHUFFLE
+                            | NORM64
+                            | FMA_MLP
+                            | EFFICIENT
+                            | MONO
+                            | CONV96
+                            | LAYER768
+                            | RMS1280
+                            | RES7
+                            | RES1
                     ) || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
@@ -365,7 +378,7 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 | LAYER768 | RMS1280 => {}
+                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -526,6 +539,18 @@ impl Backend for Vulkan {
         let wide = self.pipelines[CONV96] != vk::Pipeline::null();
         self.enqueue(Grid::conv7(rows, channels, dilation, wide)?, views)?;
         Ok(true)
+    }
+    fn residual7(
+        &mut self,
+        out: Id,
+        temp: Id,
+        x: Id,
+        weights: [Id; 6],
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        self.residual([out, temp, x], weights, rows, channels, dilation)
     }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         if self.pipelines[MONO] == vk::Pipeline::null() {

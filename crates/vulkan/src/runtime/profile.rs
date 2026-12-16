@@ -84,6 +84,8 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::LAYER768 => "layer768",
         crate::dispatch::RMS1280 if p[1] == 512 => "rms512",
         crate::dispatch::RMS1280 => "rms1280",
+        crate::dispatch::RES7 => "residual7",
+        crate::dispatch::RES1 => "residual1",
         i if i == crate::dispatch::SHADERS.len() => "mma",
         i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",

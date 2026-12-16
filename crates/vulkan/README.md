@@ -64,6 +64,8 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## FP32 残差卷积
 
+`IRO_RESIDUAL7=1` 实验在两次调度中完成两次 Snake、七点卷积、逐点卷积及残差。利用同一 GPU 页内的只读参数和偏移量，沿用四个描述符。参数跨页或范围超限时自动回到原实现。测试时设置 `IRO_VULKAN_PROFILE=1` 并执行 `cargo test --offline --release -p iro-vulkan --test conv7 residual_pair -- --ignored --nocapture` 验证小块和长句尺寸并交替计时。
+
 设置 `IRO_VULKAN_CONV96=1` 试用 64×96 输出分块的七点膨胀卷积。四种通道数恰好都整除为 96 列的工作组，每组向量化读取输入和连续权重，保留按通道再按核位置的累加顺序。设置 `IRO_VULKAN_PROFILE=1` 后运行 `cargo test --offline --release -p iro-vulkan --test conv7 residuals -- --ignored --nocapture` 对照 im2col 与 GEMM。
 
 ## 末端单声道投影

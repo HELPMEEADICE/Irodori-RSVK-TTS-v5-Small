@@ -5,6 +5,99 @@ use std::time::Instant;
 
 #[test]
 #[ignore = "scheduled Vulkan device required"]
+fn residual_pair() -> Result<()> {
+    if std::env::var("IRO_RESIDUAL7").as_deref() != Ok("1") {
+        eprintln!("skip residual_pair: requires IRO_RESIDUAL7=1");
+        return Ok(());
+    }
+    let mut g = iro_vulkan::open(0)?;
+    let profile = std::env::var("IRO_VULKAN_PROFILE").as_deref() == Ok("1");
+    let mut cases = vec![(2, 96, 9), (63, 192, 1), (65, 384, 3), (257, 96, 3)];
+    if profile {
+        cases.extend([
+            (66048, 96, 1),
+            (66048, 96, 9),
+            (33024, 192, 3),
+            (8192, 384, 9),
+        ]);
+    }
+    for (rows, n, d) in cases {
+        let len = rows * n;
+        let mut put = |count, offset| -> Result<_> {
+            let x = g.alloc(count * 4)?;
+            g.normal(x, count, 321, offset)?;
+            Ok(x)
+        };
+        let a = put(n, 1)?;
+        let b = put(n, 2)?;
+        let a2 = put(n, 3)?;
+        let w2 = put(n * n, 4)?;
+        let b2 = put(n, 5)?;
+        let w = put(n * n * 7, 6)?;
+        let x = put(len, 7)?;
+        let temp = g.alloc(len * 4)?;
+        let y = g.alloc(len * 4)?;
+        let map = |kind, d| Op::Map {
+            len,
+            d,
+            kind,
+            scale: 1.,
+        };
+        let run = |g: &mut dyn Backend, fused| -> Result<()> {
+            if fused {
+                assert!(g.residual7(y, temp, x, [a, w, b, a2, w2, b2], rows, n, d)?);
+            } else {
+                g.run(map(7, n), y, x, a, 0)?;
+                assert!(g.conv7(temp, y, w, b, rows, n, d)?);
+                g.run(map(7, n), y, temp, a2, 0)?;
+                g.run(
+                    Op::Linear {
+                        m: rows,
+                        n,
+                        k: n,
+                        bf16: false,
+                    },
+                    temp,
+                    y,
+                    w2,
+                    b2,
+                )?;
+                g.run(map(0, len), y, temp, x, 0)?;
+            }
+            Ok(())
+        };
+        let mut data = [vec![0u32; len], vec![0u32; len]];
+        for fused in [false, true] {
+            run(g.as_mut(), fused)?;
+            g.download(y, bytemuck::cast_slice_mut(&mut data[fused as usize]))?;
+        }
+        assert!(data[0].iter().all(|&v| f32::from_bits(v).is_finite()));
+        let mismatches = data[0].iter().zip(&data[1]).filter(|(a, b)| a != b).count();
+        println!("T={rows} C={n} d={d} diff={mismatches}/{len}");
+        assert_eq!(mismatches, 0);
+        if profile && rows > 1024 {
+            for fused in [false, true, true, false] {
+                g.sync()?;
+                let start = Instant::now();
+                for _ in 0..9 {
+                    run(g.as_mut(), fused)?;
+                }
+                g.sync()?;
+                println!(
+                    "T={rows} C={n} d={d} residual7={fused} {:.3} ms",
+                    start.elapsed().as_secs_f64() * 1000. / 9.
+                );
+            }
+        }
+        for id in [a, b, a2, w2, b2, w, x, temp, y] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "scheduled Vulkan device required"]
 fn residuals() -> Result<()> {
     let index = std::env::var("IRO_VULKAN_DEVICE")
         .unwrap_or_else(|_| "0".into())

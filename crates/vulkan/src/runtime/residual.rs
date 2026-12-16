@@ -1,0 +1,117 @@
+use super::{vk, Grid, Id, Vulkan, RES1, RES7};
+use anyhow::{ensure, Context, Result};
+use vk::DescriptorBufferInfo as View;
+
+// Coalesce read-only tensors on the same allocation page into one binding.
+// The shaders access only the validated slices, never gaps or padding.
+fn combine<const N: usize>(views: [View; N], limit: u32) -> Option<(View, [u32; N])> {
+    let mut merged = views[0];
+    let mut end = 0;
+    for v in views {
+        if v.buffer != merged.buffer || v.offset % 16 != 0 {
+            return None;
+        }
+        merged.offset = merged.offset.min(v.offset);
+        end = end.max(v.offset.checked_add(v.range)?);
+    }
+    merged.range = end - merged.offset;
+    if merged.range > u64::from(limit) {
+        return None;
+    }
+    Some((
+        merged,
+        views.map(|v| ((v.offset - merged.offset) / 4) as u32),
+    ))
+}
+
+impl Vulkan {
+    pub(super) fn residual(
+        &mut self,
+        [out, temp, x]: [Id; 3],
+        weights: [Id; 6],
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        // Descriptor spans can cover several allocations. Never expose
+        // them to graph alias analysis, which keys by allocation start.
+        if rows <= 1
+            || self.capture.is_some()
+            || self.pipelines[RES7] == vk::Pipeline::null()
+            || self.pipelines[RES1] == vk::Pipeline::null()
+            || !matches!(channels, 96 | 192 | 384)
+            || !matches!(dilation, 1 | 3 | 9)
+            || std::env::var_os("IRO_VULKAN_NO_CONV7").is_some()
+        {
+            return Ok(false);
+        }
+        ensure!(
+            out != temp
+                && temp != x
+                && out != x
+                && !weights.contains(&out)
+                && !weights.contains(&temp),
+            "residual buffer alias"
+        );
+        let len = rows.checked_mul(channels).context("residual size")?;
+        ensure!(
+            len > 0 && len <= u32::MAX as usize,
+            "invalid residual length"
+        );
+        let view = |id, count: usize| -> Result<View> {
+            let mut v = self.arena.view(id)?;
+            let bytes = count as u64 * 4;
+            ensure!(v.range >= bytes, "undersized residual buffer");
+            v.range = bytes;
+            Ok(v)
+        };
+        let [a0, w1, b1, a2, w3, b3] = weights;
+        let x = view(x, len)?;
+        let y = view(out, len)?;
+        let tmp = view(temp, len)?;
+        let w1 = view(w1, channels * channels * 7)?;
+        let limit = self.adapter.props.limits.max_storage_buffer_range;
+        let Some((params, offsets)) = combine(
+            [
+                view(a0, channels)?,
+                view(b1, channels)?,
+                view(a2, channels)?,
+            ],
+            limit,
+        ) else {
+            return Ok(false);
+        };
+        let Some((pointwise, matrix)) =
+            combine([view(w3, channels * channels)?, view(b3, channels)?], limit)
+        else {
+            return Ok(false);
+        };
+        let mut first = Grid::conv7(rows, channels, dilation, true)?;
+        let mut second = Grid::conv7(rows, channels, 1, true)?;
+        first.shader = RES7;
+        first.constants[3..6].copy_from_slice(&offsets);
+        second.shader = RES1;
+        second.constants[3..5].copy_from_slice(&matrix);
+        self.enqueue(first, [tmp, x, w1, params])?;
+        self.enqueue(second, [y, tmp, pointwise, x])?;
+        Ok(true)
+    }
+}
+
+#[test]
+fn span_checks() {
+    use ash::vk::Handle;
+    let v = |buffer, offset, len| {
+        View::default()
+            .buffer(vk::Buffer::from_raw(buffer))
+            .offset(offset)
+            .range(len)
+    };
+    let a = v(1, 128, 64);
+    let b = v(1, 16, 80);
+    let (span, offsets) = combine([a, b], 176).unwrap();
+    assert_eq!((span.offset, span.range, offsets), (16, 176, [28, 0]));
+    assert!(combine([a, b], 175).is_none());
+    assert!(combine([a, v(2, 16, 80)], 512).is_none());
+    assert!(combine([a, v(1, 4, 80)], 512).is_none());
+}
