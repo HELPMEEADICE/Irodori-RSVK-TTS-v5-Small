@@ -173,6 +173,11 @@ pub trait Backend {
     fn prefer_residual7(&self) -> bool {
         false
     }
+    /// Match scalar rounding and projection batch sizes to the reference
+    /// when the backend selects a compatible BF16 kernel configuration.
+    fn reference_schedule(&self) -> bool {
+        false
+    }
     fn max_buffer_bytes(&self) -> usize {
         usize::MAX
     }

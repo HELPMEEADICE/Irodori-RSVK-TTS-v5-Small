@@ -252,6 +252,9 @@ impl Device {
     pub fn prefer_modulate(&self) -> bool {
         self.pool.borrow().backend.prefer_modulate()
     }
+    pub fn reference_schedule(&self) -> bool {
+        self.dtype() == "bf16" && self.pool.borrow().backend.reference_schedule()
+    }
     pub fn compact_tail(&self, step: usize) -> bool {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {

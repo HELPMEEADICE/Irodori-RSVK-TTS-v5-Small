@@ -434,23 +434,26 @@ impl Device {
             );
             self.scale_speaker(&mut kv, k, s)?;
         }
+        let reference = self.reference_schedule();
+        let bf16_flag = |key: &str| {
+            self.dtype() == "bf16" && std::env::var(key).map_or(reference, |v| v == "1")
+        };
         let (table, packed) = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
-            let batches =
-                if self.dtype() == "bf16" && std::env::var("IRO_CFG_TABLE").as_deref() == Ok("1") {
-                    ts[..s.num_steps]
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &t)| {
-                            if s.cfg_guidance_mode == "independent" {
-                                1 + s.branches(c, t as f64, i).len()
-                            } else {
-                                1
-                            }
-                        })
-                        .collect()
-                } else {
-                    vec![]
-                };
+            let batches = if bf16_flag("IRO_CFG_TABLE") {
+                ts[..s.num_steps]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &t)| {
+                        if s.cfg_guidance_mode == "independent" {
+                            1 + s.branches(c, t as f64, i).len()
+                        } else {
+                            1
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
             self.measured("time_and_modulations", || {
                 self.precompute_modulations(&ts, batches)
             })?
@@ -470,8 +473,7 @@ impl Device {
         let deltas = self.put(&ts.windows(2).map(|v| v[1] - v[0]).collect::<Vec<_>>(), 1)?;
         // PyTorch multiplies a BF16 tensor by a zero-dimensional scalar.
         // Cast the difference, not the two endpoints, at the velocity precision.
-        let deltas = if self.dtype() == "bf16" && std::env::var("IRO_BF16_DT").as_deref() == Ok("1")
-        {
+        let deltas = if bf16_flag("IRO_BF16_DT") {
             self.round(deltas)?
         } else {
             deltas
@@ -483,8 +485,7 @@ impl Device {
             && !self.profiling()
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
-        let batch_cfg =
-            self.dtype() == "bf16" && std::env::var("IRO_BATCH_CFG").as_deref() == Ok("1");
+        let batch_cfg = bf16_flag("IRO_BATCH_CFG");
         let trace_step = if self.trace.is_some() {
             Some(std::env::var("IRO_TRACE_STEP").map_or(Ok(0), |value| value.parse::<usize>())?)
         } else {
