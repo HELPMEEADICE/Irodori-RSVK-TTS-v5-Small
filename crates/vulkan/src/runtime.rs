@@ -9,6 +9,8 @@ use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
 mod graph;
 mod profile;
+#[cfg(test)]
+mod tail;
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
@@ -38,6 +40,7 @@ struct Vulkan {
     round_linear: bool,
     fp16: bool,
     small_mma: bool,
+    mma_tail: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -132,6 +135,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             round_linear: false,
             fp16: false,
             small_mma,
+            mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -242,7 +246,7 @@ impl Vulkan {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
-            match self.create_pipeline(bytes) {
+            match self.create_pipeline(bytes, i == SHADERS.len() && self.mma_tail) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error) if i == SHUFFLE || i == SHADERS.len() => {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
@@ -257,7 +261,7 @@ impl Vulkan {
             }
         }
         if self.adapter.mma && !super::coop::SHORT_SHADER.is_empty() && self.small_mma {
-            match self.create_pipeline(super::coop::SHORT_SHADER) {
+            match self.create_pipeline(super::coop::SHORT_SHADER, false) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error) => eprintln!("Vulkan small matrix pipeline disabled: {error}"),
             }
@@ -265,15 +269,23 @@ impl Vulkan {
         Ok(())
     }
 
-    unsafe fn create_pipeline(&self, bytes: &[u8]) -> Result<vk::Pipeline> {
+    unsafe fn create_pipeline(&self, bytes: &[u8], tail: bool) -> Result<vk::Pipeline> {
         let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
         let d = &self.dev;
         let module =
             d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .module(module)
             .stage(COMPUTE)
             .name(c"main");
+        let entries = [vk::SpecializationMapEntry::default().constant_id(0).size(4)];
+        let enabled = vk::TRUE.to_ne_bytes();
+        let spec = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&enabled);
+        if tail {
+            stage = stage.specialization_info(&spec);
+        }
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(self.layout);
@@ -586,7 +598,7 @@ impl Backend for Vulkan {
             if !self.fp16
                 && self.adapter.mma
                 && m > 1
-                && n % 64 == 0
+                && (n % 64 == 0 || (self.mma_tail && n % 16 == 0))
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
@@ -596,7 +608,7 @@ impl Backend for Vulkan {
                     && n / 16 <= 65535;
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.shader = SHADERS.len() + usize::from(short);
-                grid.groups = [(n / tn) as u32, m.div_ceil(tm) as u32, 1];
+                grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
             }
         }
         self.enqueue(grid, buffers)

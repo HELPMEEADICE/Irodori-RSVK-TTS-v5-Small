@@ -7,6 +7,7 @@
 // Single subgroup, two M and four N fragments. Pack A directly in shared
 // memory, reuse B across both input tiles, accumulate in FP32.
 layout(local_size_x=32) in;
+layout(constant_id=0) const bool tail=false;
 layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
@@ -37,6 +38,9 @@ void main(){
         coopMatLoad(x,X,0,16,gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(x2,X,256,16,gl_CooperativeMatrixLayoutRowMajor);
         [[unroll]] for(uint s=0;s<4;s++) {
+            // N is a multiple of 16. Skip whole B fragments uniformly when
+            // the last workgroup spans fewer than 64 output columns.
+            if(tail && col+16*s>=n) continue;
             coopMatLoad(w,b,((col+16*s)*k+t)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
             accum[s]=coopMatMulAdd(x,w,accum[s]);
             accum[s+4]=coopMatMulAdd(x2,w,accum[s+4]);
@@ -48,13 +52,14 @@ void main(){
         coopMatStore(accum[2*s+1],T,16,32,gl_CooperativeMatrixLayoutRowMajor);
         subgroupBarrier();
         uint j=col+(s%2)*32+lane;
-        float bias=p[4]!=0?c[j]:0.;
+        bool valid=!tail || j<n;
+        float bias=p[4]!=0 && valid?c[j]:0.;
         [[unroll]] for(uint i=0;i<16;i++) {
             uint r=row+i+(s/2)*16;
             float z=T[i*32+lane]+bias;
             uint bits=floatBitsToUint(z);
             if(p[5]!=0 && !isnan(z)) z=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
-            if(r<m) y[r*n+j]=z;
+            if(valid && r<m) y[r*n+j]=z;
         }
         subgroupBarrier();
     }

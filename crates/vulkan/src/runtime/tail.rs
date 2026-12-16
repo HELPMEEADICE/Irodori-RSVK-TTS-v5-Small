@@ -1,0 +1,78 @@
+//! Compare compact tail loads with the same weights extended to full tiles.
+//! The generic GEMM uses scalar FMA, and MMA changes the summation order.
+use anyhow::Result;
+use iro_gpu::{Backend, Op};
+
+#[test]
+#[ignore = "scheduled BF16 cooperative matrix device required"]
+fn mma_tail() -> Result<()> {
+    let mut gpu = super::open_device(0, true)?;
+    anyhow::ensure!(
+        gpu.mma_tail && gpu.adapter.mma,
+        "set IRO_VULKAN_MMA_TAIL=1 on a supported device"
+    );
+    for (m, n, k) in [
+        (2usize, 16usize, 64usize),
+        (25, 3680, 1280),
+        (129, 16, 64),
+        (131, 48, 128),
+        (177, 3680, 1280),
+        (1500, 3680, 1280),
+    ] {
+        let full = n.next_multiple_of(64);
+        let x = gpu.alloc(m * k * 4)?;
+        let w = gpu.alloc(full * k * 4)?;
+        let b = gpu.alloc(full * 4)?;
+        let packed = gpu.alloc(full * k * 2)?;
+        let y = gpu.alloc(m * full * 4)?;
+        gpu.normal(x, m * k, 42, 0)?;
+        gpu.normal(w, full * k, 42, 1)?;
+        gpu.normal(b, full, 42, 2)?;
+        gpu.run(Op::Pack { len: full * k }, packed, w, 0, 0)?;
+        for rounded in [false, true] {
+            gpu.set_bf16(rounded);
+            let mut compute = |width, tail| -> Result<Vec<f32>> {
+                gpu.mma_tail = tail;
+                gpu.run(
+                    Op::Linear {
+                        m,
+                        n: width,
+                        k,
+                        bf16: true,
+                    },
+                    y,
+                    x,
+                    packed,
+                    b,
+                )?;
+                let mut v = vec![0f32; m * width];
+                gpu.download(y, bytemuck::cast_slice_mut(&mut v))?;
+                assert!(v.iter().all(|f| f.is_finite()));
+                Ok(v)
+            };
+            let scalar = compute(n, false)?;
+            let padded = compute(full, true)?;
+            let compact = compute(n, true)?;
+            let mut different = 0;
+            let mut max_abs = 0.0f32;
+            let mut diff = 0.0;
+            let mut norm = 0.0;
+            for (i, (&a, &b)) in scalar.iter().zip(&compact).enumerate() {
+                assert_eq!(
+                    padded[i / n * full + i % n].to_bits(),
+                    b.to_bits(),
+                    "MMA mismatch at {i} on {m}x{n}x{k}"
+                );
+                max_abs = max_abs.max((a - b).abs());
+                diff += f64::from(a - b).powi(2);
+                norm += f64::from(a).powi(2);
+                different += usize::from(a.to_bits() != b.to_bits());
+            }
+            println!("{m}x{n}x{k}, rounded={rounded}, padded=exact scalar={different}/{} max_abs={max_abs:.6e} relL2={:.6e}",scalar.len(),(diff/norm).sqrt());
+        }
+        for id in [x, w, b, packed, y] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
+}

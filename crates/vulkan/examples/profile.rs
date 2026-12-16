@@ -16,6 +16,8 @@ fn main() -> Result<()> {
         g.upload(*id, bytemuck::cast_slice(&data))?;
     }
     let [out, a, w, c] = ids;
+    let mlp = std::env::args().any(|a| a == "--mlp");
+    let out = if mlp { g.alloc(3000 * 3680 * 4)? } else { out };
     let packed = g.alloc(data.len() * 2)?;
     g.run(Op::Pack { len: data.len() }, packed, w, 0, 0)?;
     let short = std::env::args().any(|a| a == "--short");
@@ -64,8 +66,20 @@ fn main() -> Result<()> {
             window: 0,
         },
     ];
+    let tail = [50, 177, 750, 1500, 3000].map(|m| Op::Linear {
+        m,
+        n: 3680,
+        k: 1280,
+        bf16: true,
+    });
     let repeat = if short { 32 } else { 1 };
-    for op in if short { small } else { large } {
+    for op in if mlp {
+        tail
+    } else if short {
+        small
+    } else {
+        large
+    } {
         let (b, c, len) = match op {
             Op::Linear { bf16, m, n, .. } => (if bf16 { packed } else { w }, 0, m * n),
             Op::Attn { rows, heads, .. } => (w, c, rows * heads * 64),

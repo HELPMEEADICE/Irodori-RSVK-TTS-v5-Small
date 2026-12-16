@@ -50,6 +50,18 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## BF16 非整块列宽实验
+
+速度场 MLP 的 w1 和 w3 输出宽度为 3680，末块有 32 列。设置 `IRO_VULKAN_MMA_TAIL=1` 在支持 BF16 MMA 的设备上将可选列宽放宽至 16 的倍数。普通管线仍按 32×64 分块，在最后一块对每个 16 列权重片、偏置及输出做边界保护，不分配填充张量。短句的 16×16 管线按实际列数分发。MMA 累加顺序不同于通用着色器，逐层与波形回归前保持显式开启。
+
+~~~powershell
+cargo run --offline --release -p iro-vulkan --example profile -- --mlp
+$env:IRO_VULKAN_MMA_TAIL = "1"
+cargo test --offline -p iro-vulkan --lib mma_tail -- --ignored --nocapture
+cargo run --offline --release -p iro-vulkan --example profile -- --mlp
+Remove-Item Env:IRO_VULKAN_MMA_TAIL
+~~~
+
 ## 计算路径
 
 - 通用路径要求 Vulkan 1.1、计算队列、四个 storage buffer 绑定、128 个工作组线程和至少 16 KiB 工作组共享内存。枚举时排除 CPU 设备，优先独显。每个张量须满足该设备的 `maxStorageBufferRange`，超限会返回错误。
