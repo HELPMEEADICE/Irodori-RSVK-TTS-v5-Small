@@ -498,7 +498,7 @@ impl Device {
                     None,
                 )?;
             }
-            if packed.is_none() || step == 0 {
+            if packed.is_none() || step == 0 || detail {
                 self.copy(&time, &table, step * 3840, 0, 3840)?;
             }
             self.copy(&dt, &deltas, step, 0, 1)?;
