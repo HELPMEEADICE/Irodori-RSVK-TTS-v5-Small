@@ -137,3 +137,70 @@ fn fma_mlp() -> Result<()> {
     }
     Ok(())
 }
+#[test]
+#[ignore = "scheduled Vulkan GPU required"]
+fn packed_projection() -> anyhow::Result<()> {
+    let mut g = super::open_device(0, true)?;
+    g.set_bf16(true);
+    if !g.reference_schedule()
+        || g.pipelines[super::PROJECTION] == ash::vk::Pipeline::null()
+        || g.pipelines[super::PACK_ROWS] == ash::vk::Pipeline::null()
+    {
+        eprintln!("skip packed_projection: requires IRO_VULKAN_PROJECT=1");
+        return Ok(());
+    }
+    let dim = 1280;
+    let count = dim * dim;
+    let w = g.alloc(count * 4)?;
+    let packed = g.alloc(count * 2)?;
+    g.normal(w, count, 37, 0)?;
+    g.run(Op::Pack { len: count }, packed, w, 0, 0)?;
+    for m in [1024, 1500, 3000] {
+        let len = m * dim;
+        let x = g.alloc(len * 4)?;
+        let y = g.alloc(len * 4)?;
+        g.normal(x, len, 13, 1)?;
+        let op = Op::Linear {
+            m,
+            n: dim,
+            k: dim,
+            bf16: true,
+        };
+        let mut expected = vec![0u32; len];
+        let mut got = expected.clone();
+        g.reference_rf = false;
+        g.run(op, y, x, packed, 0)?;
+        g.download(y, bytemuck::cast_slice_mut(&mut expected))?;
+        g.reference_rf = true;
+        g.graph_begin();
+        g.run(op, y, x, packed, 0)?;
+        g.graph_end()?;
+        for replay in [false, true] {
+            if replay {
+                g.upload(y, &vec![0; len * 4])?;
+                assert!(g.graph_replay()?);
+            }
+            g.download(y, bytemuck::cast_slice_mut(&mut got))?;
+            let diff = expected.iter().zip(&got).filter(|(a, b)| a != b).count();
+            println!("M={m} replay={replay} diff={diff}/{len}");
+            assert_eq!(diff, 0);
+        }
+        for fast in [false, true, true, false] {
+            g.reference_rf = fast;
+            g.sync()?;
+            let t = std::time::Instant::now();
+            for _ in 0..20 {
+                g.run(op, y, x, packed, 0)?;
+            }
+            g.sync()?;
+            println!(
+                "M={m} packed={fast} {:.3} us",
+                t.elapsed().as_secs_f64() * 1e6 / 20.
+            );
+        }
+        g.free(x)?;
+        g.free(y)?;
+    }
+    g.free(w)?;
+    g.free(packed)
+}

@@ -1,0 +1,17 @@
+#version 450
+// Pack eight activations per invocation, including zero padding for
+// the projection's final cooperative-matrix tile.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { uvec4 y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+uvec2 pack4(vec4 v) {
+    uvec4 bits=floatBitsToUint(v);
+    bits+=0x7fffu+((bits>>16)&1u);
+    bits=mix(bits,uvec4(0x7fc00000u),isnan(v));
+    return (bits.xz>>16)|(bits.yw&0xffff0000u);
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    y[i]=i*8<p[0]*1280 ? uvec4(pack4(a[2*i]),pack4(a[2*i+1])) : uvec4(0u);
+}

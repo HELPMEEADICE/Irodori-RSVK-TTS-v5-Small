@@ -1,8 +1,8 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64, RES1, RES7,
-        RMS1280, SHADERS, SHUFFLE,
+        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64, PACK_ROWS,
+        PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -348,6 +348,10 @@ impl Vulkan {
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
                 || (matches!(i, RES7 | RES1) && !option("IRO_RESIDUAL7", false))
+                || (matches!(i, PACK_ROWS | PROJECTION)
+                    && (!self.reference_rf
+                        || bytes.is_empty()
+                        || !option("IRO_VULKAN_PROJECT", false)))
                 || (matches!(i, MLP_GATE | MLP_DOWN)
                     && (!self.reference_rf
                         || !self.mma_tail
@@ -360,7 +364,7 @@ impl Vulkan {
             let specialize = (i == SHADERS.len() && self.mma_tail)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
-                || i == RES7;
+                || matches!(i, RES7 | PROJECTION);
             match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
@@ -378,6 +382,8 @@ impl Vulkan {
                             | RES1
                             | MLP_GATE
                             | MLP_DOWN
+                            | PACK_ROWS
+                            | PROJECTION
                     ) || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
@@ -386,7 +392,8 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN => {}
+                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
+                        | PACK_ROWS | PROJECTION => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -401,6 +408,28 @@ impl Vulkan {
             }
         }
         Ok(())
+    }
+
+    fn packed_buffer(&mut self) -> Result<Option<vk::DescriptorBufferInfo>> {
+        let bytes = if self.prefer_packed_mlp() {
+            MLP_BYTES
+        } else {
+            3008 * 1280 * 2
+        };
+        let id = match self.mlp_scratch {
+            Some(id) => id,
+            None => match self.alloc(bytes) {
+                Ok(id) => {
+                    self.mlp_scratch = Some(id);
+                    id
+                }
+                Err(err) => {
+                    eprintln!("Vulkan packed workspace unavailable: {err}");
+                    return Ok(None);
+                }
+            },
+        };
+        Ok(Some(self.arena.view(id)?))
     }
 
     unsafe fn create_pipeline(&self, bytes: &[u8], specialize: bool) -> Result<vk::Pipeline> {
@@ -490,20 +519,9 @@ impl Backend for Vulkan {
                 && [gate, up, down].iter().all(|v| v.range >= 3680 * 1280 * 2),
             "undersized packed MLP buffer"
         );
-        let id = match self.mlp_scratch {
-            Some(id) => id,
-            None => match self.alloc(MLP_BYTES) {
-                Ok(id) => {
-                    self.mlp_scratch = Some(id);
-                    id
-                }
-                Err(error) => {
-                    eprintln!("Vulkan packed MLP workspace unavailable: {error}");
-                    return Ok(false);
-                }
-            },
+        let Some(hidden) = self.packed_buffer()? else {
+            return Ok(false);
         };
-        let hidden = self.arena.view(id)?;
         let grid = |shader, n, k, columns| {
             let mut constants = [0; 12];
             constants[..3].copy_from_slice(&[rows as u32, n, k]);
@@ -897,6 +915,29 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
+            if self.reference_schedule()
+                && n == 1280
+                && k == 1280
+                && c == 0
+                && (1024..=3000).contains(&m)
+                && self.pipelines[PACK_ROWS] != vk::Pipeline::null()
+                && self.pipelines[PROJECTION] != vk::Pipeline::null()
+            {
+                if let Some(packed) = self.packed_buffer()? {
+                    // Each 32-row tile has exactly 40 groups of 128x8 values.
+                    let tiles = m.div_ceil(32) as u32;
+                    let pack = Grid {
+                        shader: PACK_ROWS,
+                        groups: [tiles * 40, 1, 1],
+                        constants: grid.constants,
+                    };
+                    self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
+                    grid.shader = PROJECTION;
+                    grid.groups = [1280 / 64, tiles, 1];
+                    buffers[1] = packed;
+                    return self.enqueue(grid, buffers);
+                }
+            }
             if self.gemv_pair && self.round_linear && !self.fp16 && m == 1 {
                 grid.constants[7] = match (n, k) {
                     (3840, 1280) => 1,

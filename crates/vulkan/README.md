@@ -64,7 +64,9 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## 打包 MLP 实验
 
-`IRO_VULKAN_MLP=1` 在 BF16 参考调度和 MMA 尾块都可用时，对 1024–3000 行采用两次调度。首个着色器同时计算 w1、w3，保留两次投影、SiLU 及门控乘积的 BF16 舍入。第二个着色器直接读取打包的门控乘积。仅初次使用时从设备页分配固定地址工作区，按最大行数向上补齐到 3008 行，共 22,138,880 字节。该工作区计入 Vulkan 页和 `vk_workspace mlp_bytes`，未计入共享层应用池。关闭开关可避免保留工作区。
+`IRO_VULKAN_MLP=1` 在 BF16 参考调度和 MMA 尾块都可用时，对 1024–3000 行采用两次调度。首个着色器同时计算 w1、w3，保留两次投影、SiLU 及门控乘积的 BF16 舍入。第二个着色器直接读取打包的门控乘积。仅初次使用时从设备页分配固定地址工作区，按最大行数向上补齐到 3008 行，共 22,138,880 字节。该工作区计入 Vulkan 页和 `vk_workspace packed_bytes`，未计入共享层应用池。
+
+`IRO_VULKAN_PROJECT=1` 在 BF16 参考调度下对 1024–3000 行无偏置 1280→1280 的投影先打包一次，再由协作矩阵直接读取。工作区 7,700,480 字节；同时启用 MLP 时复用同一工作区，两个开关都关闭时无此额外开销。使用 `cargo test --offline --release -p iro-vulkan --lib packed_projection -- --ignored --nocapture` 校验输出与重放。
 
 运行 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 检查 1024、1500、3000 行的逐位输出与重放，并在 fence 同步后交替计时。
 

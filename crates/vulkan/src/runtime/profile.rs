@@ -88,6 +88,8 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::RES1 => "residual1",
         crate::dispatch::MLP_GATE => "mlp_gate",
         crate::dispatch::MLP_DOWN => "mlp_down",
+        crate::dispatch::PACK_ROWS => "pack_rows",
+        crate::dispatch::PROJECTION => "projection",
         i if i == crate::dispatch::SHADERS.len() => "mma",
         i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",
@@ -206,8 +208,10 @@ impl Profile {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
         eprintln!(
-            "vk_workspace mlp_bytes={}",
-            gpu.mlp_scratch.map_or(0, |_| super::MLP_BYTES)
+            "vk_workspace packed_bytes={}",
+            gpu.mlp_scratch
+                .and_then(|id| gpu.arena.view(id).ok())
+                .map_or(0, |v| v.range)
         );
         eprintln!(
             "vk_timing serial={} extra_memory_barriers={}",
