@@ -1,0 +1,2 @@
+"engine","scenario","sec","n","warmups","mean_ms","min_ms","max_ms","std_ms","first_ms","p50_ms","p95_ms","p99_ms","rf_ms","decode_ms","rtf","active_mib","reserved_mib","driver_mib","cuda_reserved_mib","rss_mib","peak_working_set_mib","retries"
+"cuda","long","60","10","3","2124.243","2106.1052999999997","2138.0051","10.556","3844.074","2126.988","2138.005","2138.005","1426.885","698.614","0.035","1601.21","2209.71","3582.75","2304","893.03","3294.32","0"

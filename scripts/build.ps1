@@ -21,7 +21,10 @@ try {
     $files=@("README.md","PROGRESS.md","ARCHITECTURE.md","PERFORMANCE.md","models-lock.json",
              "crates/cuda/README.md","crates/vulkan/README.md","tools/verify-models.ps1",
              "tools/golden/README.md","benchmarks/results.csv","benchmarks/accuracy.csv","benchmarks/replay.csv",
-             "benchmarks/optimized.csv","benchmarks/passage.csv")
+             "benchmarks/optimized.csv","benchmarks/passage.csv",
+             "PROFILING.md","OPTIMIZATION.md","NUMERICAL_VALIDATION.md",
+             "benchmarks/phase2-base.csv","benchmarks/phase2-cuda-ref.csv",
+             "benchmarks/phase2-vk.csv","benchmarks/phase2-wide.csv","benchmarks/long.txt")
     foreach($item in $files) {
         New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
         Copy-Item -LiteralPath $item -Destination "$dest/$item"

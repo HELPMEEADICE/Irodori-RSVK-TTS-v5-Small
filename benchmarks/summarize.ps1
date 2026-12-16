@@ -34,6 +34,12 @@ foreach($backend in 'python','cuda','vulkan','flash'){
         foreach($m in $data) {
             $n=if($py){$m.samples}else{$m.last.samples}
             if($n -ne [int]($m.seconds*48000)){throw "Unexpected length $n in $file"}
+            if($py){
+                if($m.steps -ne 40 -or $m.gpu_steps -ne 40){throw "Unexpected Python step count in $file"}
+            } elseif($m.last.steps -ne 40 -or $m.sample_rate -ne 48000 -or
+                     $m.dtype -ne 'bf16' -or $m.codec -ne 'fp32' -or $m.last.diagnostic){
+                throw "Expected a production BF16/FP32 run at 48 kHz and 40 steps in $file"
+            }
         }
         $summary=$times | Measure-Object -Minimum -Maximum -Average
         $squares=0.0

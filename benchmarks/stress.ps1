@@ -33,6 +33,9 @@ if ($Case -eq 'reference'){
     else{$argumentsList+=@('--reference-audio',$Voice)}
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
+foreach($flag in 'IRO_CUDA_EVENTS','IRO_VULKAN_TIMESTAMPS','IRO_STAGE_PROFILE','IRO_NO_GRAPH','IRO_INJECT_DIR'){
+    if(Test-Path "Env:$flag"){throw "Unset diagnostic option $flag for a production benchmark"}
+}
 $dest=Join-Path $Out "$Backend-$Case.jsonl"
 if(Test-Path -LiteralPath $dest){throw "Choose a fresh -Out directory to preserve $dest"}
 $argumentsList+=@('--seconds',$seconds,'--warmup',$Warmup,'--runs',$Runs,'--budget-mib',6144)
