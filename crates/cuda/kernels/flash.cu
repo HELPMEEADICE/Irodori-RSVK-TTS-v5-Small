@@ -222,8 +222,12 @@ __device__ __forceinline__ void flash(
                     value.y=round_mixed(0,value.y);
                     if(gate) {
                         ushort2 z=*(const ushort2*)(gate+row*stride+head*64+8*j+2*c);
-                        value.x=round_mixed(0,value.x*(1.f/(1.f+expf(-unpack_value(z.x,0)))));
-                        value.y=round_mixed(0,value.y*(1.f/(1.f+expf(-unpack_value(z.y,0)))));
+                        // Mixed point op 105 rounds the sigmoid independently
+                        // before multiplying the already rounded SDPA result.
+                        float gx=round_mixed(0,1.f/(1.f+expf(-unpack_value(z.x,0))));
+                        float gy=round_mixed(0,1.f/(1.f+expf(-unpack_value(z.y,0))));
+                        value.x=round_mixed(0,value.x*gx);
+                        value.y=round_mixed(0,value.y*gy);
                     }
                 }
                 *(float2*)(y+row*stride+8*j+2*c)=value;
