@@ -24,9 +24,11 @@ def schedule():
     return (1 - u) * np.float32(0.999)
 
 
-def audit(root, precision):
+def audit(root, precision, *, tag=False, extra=None):
     def load(key):
         path = root / (key + ".f32")
+        if not path.is_file() and extra is not None:
+            path = extra / path.name
         x = np.fromfile(path, "<f4")
         if not x.size or x.nbytes != path.stat().st_size or not np.isfinite(x).all():
             raise ValueError(f"invalid trace {path}")
@@ -39,11 +41,16 @@ def audit(root, precision):
     x = load("step_0")
     for i, dt in enumerate(np.diff(times)):
         y = load(f"step_{i + 1}")
-        count = 2 if times[i] >= 0.5 else 1
+        count = (3 if tag else 2) if times[i] >= 0.5 else 1
         v = load(f"velocity_{i}").reshape(count, x.size)
         if x.shape != y.shape or x.size % 32:
             raise ValueError(f"invalid latent shape at step {i}")
         velocity = v[0] if count == 1 else cast(v[0] + cast(3 * cast(v[0] - v[1])))
+        if count == 3:
+            # Default independent guidance. The plain-text branch uses the
+            # difference between the active tag and text scales, not a fixed 5.
+            tag_coef = (5 if times[i] >= 0.7 else 0) - 3
+            velocity = cast(velocity + cast(tag_coef * cast(v[0] - v[2])))
         errors = {}
         for name, delta in [("fp32_dt", dt), ("bf16_dt", bf16(np.array([dt])))]:
             pred = cast(x + cast(delta * velocity))
@@ -57,13 +64,17 @@ def main():
     parser.add_argument("trace", nargs="+", type=Path)
     parser.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     parser.add_argument("--per-step", action="store_true")
+    parser.add_argument("--tag", action="store_true", help="default tag/text guidance with untagged branch")
+    parser.add_argument("--extra", type=Path, help="fill compact Python trace from capture_rf.py --all-steps")
     args = parser.parse_args()
+    if args.extra and len(args.trace) != 1:
+        parser.error("use --extra only with its matching compact capture")
     writer = csv.DictWriter(sys.stdout, fieldnames=["trace", "step", "elements", "fp32_dt", "bf16_dt"],
                             lineterminator="\n")
     writer.writeheader()
     failed = False
     for root in args.trace:
-        rows = list(audit(root, args.precision))
+        rows = list(audit(root, args.precision, tag=args.tag, extra=args.extra))
         if args.per_step:
             for row in rows:
                 writer.writerow(dict(trace=root.name, **row))

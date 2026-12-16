@@ -28,6 +28,7 @@ def sdpa(prefix, n):
 
 
 KV = [f"kv_{i}_text_{kind}" for i in range(12) for kind in "kv"]
+PLAIN = [f"kv_{i}_plain_{kind}" for i in range(12) for kind in "kv"]
 MOD = ["modulations"]
 STEPS = layers("step", 40)
 BLOCKS = layers("block_all")
@@ -40,6 +41,7 @@ MODES = {
     "text_layers": ["text_embeddings", *TEXT_LAYERS],
     "kv": KV, "timestep": ["timestep"], "time": ["time_table"], "mods": MOD,
     "kv_mods": KV + MOD, "steps": STEPS, "step_inputs": KV + MOD + STEPS,
+    "tag_inputs": KV + PLAIN + MOD + STEPS,
     "velocity": STEPS + layers("velocity", 40),
     "blocks": KV + MOD + ["in_proj"] + BLOCKS,
     "attention": KV + layers("attention_in"), "attn_qkv": sdpa("attn", 12),
@@ -76,6 +78,11 @@ def run(args, mode, dst, base, extra, options):
         keys.add("time")
         names = extra.get("tensors", {})
         keys.update(name for name in (*BLOCKS, "rf_out_norm", "rf_out_proj") if name in names)
+    if args.temporal:
+        keys = {"ids", "text", "projected_text", "noise", "latent", *STEPS, "step_40",
+                *layers("velocity", 40), *inject}
+        keys.update(k for k in ("plain_ids", "plain", "duration") if k in base["tensors"])
+        keys.update(k for k in ("timestep", "time_table", "modulations", *KV, *PLAIN) if k in extra["tensors"])
     inputs = {}
     selected = {"time", "in_proj", *layers("attention"), *layers("block")} if detail else set()
     for name in keys | {"audio"}:
@@ -95,9 +102,9 @@ def run(args, mode, dst, base, extra, options):
            "--text", options["text"], "--trace", dst, "--tile", "0", "--output", dst / "audio.wav"]
     if not auto:
         cmd += ["--noise", inputs["noise"]]
-        if not options["predict"]:
+        if not options.get("predict"):
             cmd += ["--seconds", str(options["seconds"])]
-    if options["ref_wav"]:
+    if options.get("ref_wav"):
         cmd += ["--reference-audio", options["ref_wav"]]
     env = os.environ.copy()
     env.pop("IRO_INJECT_DIR", None)
@@ -125,6 +132,9 @@ def run(args, mode, dst, base, extra, options):
         if "max_abs" not in pair or (name in {"ids", "noise"} and not pair["bitwise_file"]):
             raise ValueError(f"invalid {name} comparison: {pair}")
     row = dict(mode=mode, frames=stats["last"]["frames"], text_l2=pairs.get("text", {}).get("relative_l2"))
+    for kind, count in (("step", 41), ("velocity", 40)):
+        row[f"first_{kind}_diff"] = next((i for i in range(count)
+           if not pairs.get(f"{kind}_{i}", {}).get("bitwise_file", True)), None)
     if auto:
         row["predicted_frames"] = math.expm1(float(np.fromfile(dst / "duration.f32", "<f4")[0]))
     else:
@@ -150,6 +160,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", required=True, type=Path)
     p.add_argument("--extra", type=Path, help="matching capture_rf.py directory")
+    p.add_argument("--temporal", action="store_true", help="focus on 40 RF evaluations and compact captures")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--backend", required=True, choices=("cuda", "vulkan"))
     p.add_argument("--models", type=Path, default=Path("models"))
@@ -164,7 +175,7 @@ def main():
             or base["sample_rate"] != 48000
             or base["matmul_tf32"] or base["cudnn_tf32"] or digest(args.base / "audio.wav") != base["wav_sha256"]):
         p.error("expected a valid seed 42 reference, 40 steps, 48 kHz, no trim or TF32")
-    if opts["ref_wav"] and args.modes != ["reference"]:
+    if opts.get("ref_wav") and args.modes != ["reference"]:
         p.error("for a reference WAV use --modes reference")
     extra = {}
     if args.extra:
@@ -176,6 +187,13 @@ def main():
                 p.error("inconsistent base and extra captures")
     elif any(set(watched(m, MODES[m])) - set(base["tensors"]) for m in args.modes):
         p.error("missing --extra for these modes")
+    if args.temporal:
+        if not args.extra or any(m.startswith("duration") for m in args.modes):
+            p.error("--temporal requires a matching --extra and non-duration modes")
+        need = {*STEPS, "step_40", *layers("velocity", 40)}
+        need.update(name for mode in args.modes for name in MODES[mode])
+        if missing := need - set(base["tensors"]) - set(extra["tensors"]):
+            p.error(f"missing --all-steps or injection inputs: {sorted(missing)}")
     if "out_proj" in args.modes and "rf_out_norm" not in extra.get("tensors", {}):
         p.error("out_proj requires capture_rf.py with rf_out_norm")
     args.out.mkdir(parents=True)
@@ -186,6 +204,7 @@ def main():
     failed = False
     with (args.out / "results.csv").open("w", encoding="utf8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["mode", "frames", "predicted_frames", "text_l2",
+            "first_step_diff", "first_velocity_diff",
             "latent_l2", "wav_max_abs", "wav_snr_db", "wav_cosine", "lsd_db", "wav_within_limits"])
         writer.writeheader()
         for mode in args.modes:

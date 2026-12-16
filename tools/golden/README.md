@@ -275,3 +275,16 @@ $extra = "golden/phase2/rf-bf16"
 `--plan` 和 `--verify` 仅用 CPU。首次 `--capture` 在新目录内用临时完整追踪验证后，按用例保留 30–35 个张量及 PCM16 波形，随后释放临时文件。两端回放依次运行无图整段及生产分块，核验同一噪声、条件、步状态、最终 latent、FP32 音频和两份 WAV。时长跨帧导致无法对齐时保留失败。全部指标直接调用原 `suite.compare` 与 `LIMITS["bf16"]`，同样支持 `summarize.py --run extra=golden/phase2/bf16-eval` 汇总。
 
 文本末端定位可在 `probe_text.py` 追加 `--final-only`，仅存 9 个张量，含 final norm、两个残差投影、SiLU、主投影和残差归一化，跳过逐层导出和行数扫描。核对条件 KV 投影时使用 `probe_dit.py --models "$ref/models" --trace golden/phase2/long60 --kv --rows @(1..256) --log golden/phase2/textkv.log`，日志与 M=110、220 的主分支输入重复投影仅用于检查调度及舍入差异。
+
+### 标签分支的完整轨迹
+
+~~~powershell
+$tag = "golden/phase2/bf16-extra/python/tag"
+$extra = "golden/phase2/tag-rf"
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $tag --out $extra --all-steps
+& $py -B -X utf8 tools/golden/audit_euler.py $tag --extra $extra --tag --per-step
+& $py -B -X utf8 tools/golden/ablate.py --models "$ref/models" --exe $exe --base $tag --extra $extra --out golden/phase2/tag-cuda --backend cuda --temporal --modes baseline steps tag_inputs
+& $py -B -X utf8 tools/golden/audit_euler.py golden/phase2/tag-cuda/baseline --tag --per-step
+~~~
+
+先核对 `bf16_cases.py` 目录 `run.json` 的二进制哈希。更换二进制或后端时选择新目录。第一条命令补齐 40 次实际速度评估与 41 个步边界，重复的记录必须与基础捕获的哈希一致。索引从 0 开始。每步 CFG 行数记录于 `cfg_rows`。独立标签分支使用带标签文本、无文本、去标签文本三种条件。参考实现先应用文本差值，再应用标签与文本系数之差。默认线性调度下，该系数在第 0–11 步为 2，第 12–19 步为 −3，随后不启用两种引导。离线 `audit_euler.py --tag` 用本端记录的每步速度验证 CFG 与更新次序。注入模式 `steps` 每步固定输入，`tag_inputs` 再固定两类文本 KV 与调制表。注入后的波形只能用于误差归因。

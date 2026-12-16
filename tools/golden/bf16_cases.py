@@ -40,6 +40,8 @@ def verify(args, case):
     cfg = m["args"]
     if (cfg["precision"] != "bf16" or cfg["steps"] != 40 or cfg["seed"] != 42 or cfg["trim_tail"]
             or m["matmul_tf32"] or m["cudnn_tf32"] or m["sample_rate"] != 48000
+            or cfg["predict"] != suite.CASES[case].get("predict", False)
+            or not cfg["predict"] and cfg["seconds"] != 2
             or cfg["text"] != suite.CASES[case].get("text", suite.TEXT)
             or m["wav_sha256"] != suite.digest(ref / "audio.wav")):
         raise ValueError(f"incorrect settings or audio in {case}")
@@ -66,7 +68,12 @@ def capture(args):
             batch.append(py)
         jobs = Path(temp) / "jobs.json"
         suite.write(jobs, batch)
-        suite.run([sys.executable, "-B", "-X", "utf8", HERE / "capture.py", "--batch", jobs])
+        env = os.environ.copy()
+        for name in ("HF_HOME", "TORCH_HOME", "CUDA_CACHE_PATH", "TRITON_CACHE_DIR",
+                     "TORCH_EXTENSIONS_DIR", "XDG_CACHE_HOME"):
+            env[name] = str(Path(temp).resolve() / name.lower())
+        subprocess.run([sys.executable, "-B", "-X", "utf8", HERE / "capture.py", "--batch", jobs],
+                       env=env, check=True)
         for case in args.cases:
             src = Path(temp) / case
             dst = args.golden / "python" / case

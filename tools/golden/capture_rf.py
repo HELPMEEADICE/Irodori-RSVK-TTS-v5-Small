@@ -1,4 +1,4 @@
-"""Supplement a fixed-duration text-only capture with RF inputs for isolated replay."""
+"""Supplement a default-guidance text-only capture with RF inputs for isolated replay."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
     parser.add_argument("--step", type=int, default=0, help="zero-based RF step for block and SDPA traces")
+    parser.add_argument("--all-steps", action="store_true", help="also save every RF input, velocity and CFG batch")
     parser.add_argument("--rf-mlp", type=int, help="export inputs, weights and outputs for one RF MLP block")
     parser.add_argument("--blocks", type=int, choices=range(1, 13), default=12,
                         help="store only the first N RF blocks while evaluating all 12")
@@ -36,12 +37,13 @@ def main():
             parser.error("step must be between 0 and 39")
         base = json.loads((Path(src) / "manifest.json").read_text("utf8"))
         opts = base["args"]
-        if (base["matmul_tf32"] or base["cudnn_tf32"] or opts.get("predict") or opts["trim_tail"]
+        if (base["matmul_tf32"] or base["cudnn_tf32"] or opts["trim_tail"]
+                or opts.get("cfg_guidance_mode") not in (None, "independent")
                 or opts["steps"] != 40 or any(opts.get(k) for k in ("ref_wav", "continuation_wav",
                                                               "voice_caption", "style_caption"))):
-            parser.error("expected fixed duration, text only, 40 steps, no trim, no TF32")
+            parser.error("expected default guidance, text only, 40 steps, no trim, no TF32")
         jobs.append((base, argparse.Namespace(out=dest, step=int(step), rf_mlp=args.rf_mlp,
-                                               text_mlp=args.text_mlp, blocks=args.blocks)))
+                                               text_mlp=args.text_mlp, blocks=args.blocks, all_steps=args.all_steps)))
     if len({base["args"]["precision"] for base, _ in jobs}) != 1:
         parser.error("all captures must use the same precision")
     sys.dont_write_bytecode = True
@@ -119,7 +121,10 @@ def capture(rt, base, args, stack):
             if len(times) == args.step + 1:
                 save(f"attention_in_{i}", inputs[0])
                 for name, t in zip("kv", inputs[3][:2], strict=True):
-                    save(f"kv_{i}_text_{name}", t[0])
+                    mask = inputs[1].text_mask
+                    save(f"kv_{i}_text_{name}", t[0, mask[0]])
+                    if "plain_ids" in base["tensors"] and t.shape[0] == 3:
+                        save(f"kv_{i}_plain_{name}", t[2, mask[2]])
         def after(_, inputs, output):
             if len(times) == args.step + 1:
                 save(f"block_all_{i}", output)
@@ -199,17 +204,31 @@ def capture(rt, base, args, stack):
         for layer in (mlp.w1, mlp.w2, mlp.w3):
             hook(layer, trace_mlp)
     hook(model.cond_module, trace_time)
+    if args.all_steps:
+        velocity = model.velocity
+
+        def trace_velocity(x, t, *a, **kw):
+            step = len(times)
+            save(f"step_{step}", x[0])
+            save(f"t_{step}", t)
+            result = velocity(x, t, *a, **kw)
+            save(f"velocity_{step}", result)
+            return result
+
+        stack.enter_context(patch.object(model, "velocity", trace_velocity))
     sample = generation.sample_euler_rf_cfg
 
     def trace_sample(*a, **kw):
         save("noise", kw["initial_noise"])
         out = sample(*a, **kw)
+        if args.all_steps:
+            save("step_40", out)
         save("latent", out)
         return out
 
     with patch.object(torch.nn.functional, "scaled_dot_product_attention", trace_sdpa), \
             patch.object(generation, "sample_euler_rf_cfg", trace_sample):
-        result = rt.synthesize(SamplingRequest(text=opts["text"], seconds=opts["seconds"],
+        result = rt.synthesize(SamplingRequest(text=opts["text"], seconds=None if opts.get("predict") else opts["seconds"],
             seed=opts["seed"], num_steps=opts["steps"], trim_tail=False))
     save("audio", result.audio)
     if (len(times), len(mods), text_layers, rf_layers) != (40, 40 * 72, 25, args.blocks):
