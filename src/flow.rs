@@ -189,18 +189,33 @@ impl Device {
                     None
                 });
             }
+            if self.trace.is_some() {
+                for (label, kv) in [
+                    "text", "speaker", "voice", "style", "latent", "plain", "noise",
+                ]
+                .iter()
+                .zip(&ctx)
+                {
+                    if let Some((k, v)) = kv {
+                        self.dump(&format!("kv_{i}_{label}_k"), k)?;
+                        self.dump(&format!("kv_{i}_{label}_v"), v)?;
+                    }
+                }
+            }
             layers.push(ctx);
         }
         Ok(layers)
     }
     fn time_table(&self, times: &[f32]) -> Result<T> {
         let mut h = self.timestep(times)?;
+        self.dump("timestep", &h)?;
         for i in [0, 2, 4] {
             h = self.linear(&h, &format!("cond_module.{i}"))?;
             if i != 4 {
                 h = self.silu(&h)?
             }
         }
+        self.dump("time_table", &h)?;
         Ok(h)
     }
     fn modulation(&self, time: &T, p: &str) -> Result<Mod> {
@@ -274,6 +289,7 @@ impl Device {
                 }
             }
         }
+        self.dump("modulations", &packed)?;
         *self.schedule_cache.borrow_mut() =
             Some((schedule.to_vec(), table.clone(), packed.clone()));
         Ok((table, Some(packed)))
@@ -443,6 +459,9 @@ impl Device {
                     fused,
                 )?;
                 let h = self.adaln(&x, &m)?;
+                if step == 0 && self.trace.is_some() {
+                    self.dump(&format!("attention_in_{i}"), &h)?;
+                }
                 let mut a = vec![];
                 for j in 0..count {
                     let skip = if j == 0 {
@@ -468,7 +487,14 @@ impl Device {
                     } else {
                         self.range(&h, j * z.rows, z.rows)?
                     };
-                    a.push(self.joint(&row, &format!("{key}.attention"), &parts, c.offset)?);
+                    let trace_layer = (step == 0 && j == 0 && self.trace.is_some()).then_some(i);
+                    a.push(self.joint(
+                        &row,
+                        &format!("{key}.attention"),
+                        &parts,
+                        c.offset,
+                        trace_layer,
+                    )?);
                 }
                 if step == 0 {
                     self.dump(&format!("attention_{i}"), &a[0])?
@@ -488,7 +514,8 @@ impl Device {
                 )?;
                 x = self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))?;
                 if step == 0 && self.trace.is_some() {
-                    self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?
+                    self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?;
+                    self.dump(&format!("block_all_{i}"), &x)?;
                 }
             }
             let all = self.linear(&self.norm(&x, "out_norm", false)?, "out_proj")?;

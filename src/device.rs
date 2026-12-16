@@ -120,6 +120,8 @@ pub struct Device {
     pub schedule_cache: RefCell<Option<(Vec<f32>, T, T)>>,
     pub bf: bool,
     pub trace: Option<PathBuf>,
+    inject: Option<PathBuf>,
+    trace_filter: Option<Vec<String>>,
 }
 impl Device {
     #[cfg(test)]
@@ -157,8 +159,19 @@ impl Device {
                 && codec.config["sample_rate"] == 48000,
             "unsupported model"
         );
+        let inject = std::env::var_os("IRO_INJECT_DIR").map(PathBuf::from);
+        ensure!(
+            inject.is_none() || trace.is_some(),
+            "injection requires --trace"
+        );
         if let Some(dir) = &trace {
-            std::fs::create_dir_all(dir)?
+            std::fs::create_dir_all(dir)?;
+            if let Some(src) = &inject {
+                ensure!(
+                    src.is_dir() && src.canonicalize()? != dir.canonicalize()?,
+                    "injection requires a separate input directory"
+                );
+            }
         }
         Ok(Self {
             main,
@@ -173,6 +186,10 @@ impl Device {
             })),
             bf,
             trace,
+            inject,
+            trace_filter: std::env::var("IRO_TRACE_FILTER")
+                .ok()
+                .map(|s| s.split(',').map(|s| s.trim().to_owned()).collect()),
         })
     }
     pub fn stats(&self) -> Stats {
@@ -290,10 +307,31 @@ impl Device {
     }
     pub fn dump(&self, name: &str, t: &T) -> Result<()> {
         if let Some(dir) = &self.trace {
-            std::fs::write(
-                dir.join(format!("{name}.f32")),
-                bytemuck::cast_slice(&self.read(t)?),
-            )?
+            let file = format!("{name}.f32");
+            if self
+                .trace_filter
+                .as_ref()
+                .is_none_or(|v| v.iter().any(|key| key == name))
+            {
+                std::fs::write(dir.join(&file), bytemuck::cast_slice(&self.read(t)?))?;
+            }
+            // Preserve the computed value on disk before replacing the live activation.
+            if let Some(src) = &self.inject {
+                let path = src.join(file);
+                if path.try_exists()? {
+                    ensure!(
+                        name != "ids"
+                            && !name.ends_with("_ids")
+                            && name != "duration"
+                            && (!name.starts_with("block_") || name.starts_with("block_all_")),
+                        "{name} is a snapshot, not a live activation"
+                    );
+                    let data = std::fs::read(path)?;
+                    validate_injection(&data, t.len()).with_context(|| format!("inject {name}"))?;
+                    self.upload(t, &data)?;
+                    eprintln!("injected {name} {}x{}", t.rows, t.d);
+                }
+            }
         }
         Ok(())
     }
@@ -496,6 +534,24 @@ impl Device {
             None,
         )?)
     }
+}
+fn validate_injection(data: &[u8], elements: usize) -> Result<()> {
+    ensure!(data.len() == elements * 4, "injection shape mismatch");
+    ensure!(
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&b| f32::from_le_bytes(b).is_finite()),
+        "nonfinite injection"
+    );
+    Ok(())
+}
+#[test]
+fn injection_checks() {
+    assert!(validate_injection(&1.0f32.to_le_bytes(), 1).is_ok());
+    assert!(validate_injection(&[0; 5], 1).is_err());
+    assert!(validate_injection(&f32::INFINITY.to_le_bytes(), 1).is_err());
+    assert!(validate_injection(&f32::NAN.to_le_bytes(), 1).is_err());
 }
 impl Device {
     pub fn graph_begin(&self) {

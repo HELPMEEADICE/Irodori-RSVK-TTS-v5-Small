@@ -93,12 +93,16 @@ impl Device {
             let theta = if local { 10000. } else { 160000. };
             let q = self.rope(&self.slice(&qkv, 0, 768)?, 12, theta, true, 0., 1.)?;
             let k = self.rope(&self.slice(&qkv, 768, 768)?, 12, theta, true, 0., 1.)?;
-            let a = self.attention(
-                &q,
-                &k,
-                &self.slice(&qkv, 1536, 768)?,
-                if local { 64 } else { 0 },
-            )?;
+            let v = self.slice(&qkv, 1536, 768)?;
+            if self.trace.is_some() {
+                for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
+                    self.dump(&format!("{kind}_{name}_{i}"), t)?;
+                }
+            }
+            let a = self.attention(&q, &k, &v, if local { 64 } else { 0 })?;
+            if self.trace.is_some() {
+                self.dump(&format!("{kind}_y_{i}"), &a)?;
+            }
             let a = self.linear(&a, &format!("{p}.attn.Wo"))?;
             self.dump(&format!("{kind}_layers.{i}.attn"), &a)?;
             x = self.add(&x, &a)?;
@@ -148,7 +152,7 @@ impl Device {
         for i in 0..8 {
             let k = format!("{p}.blocks.{i}");
             let h = self.norm(&x, &format!("{k}.attention_norm"), false)?;
-            let a = self.joint(&h, &format!("{k}.attention"), &[], 0)?;
+            let a = self.joint(&h, &format!("{k}.attention"), &[], 0, None)?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{k}.mlp_norm"), false)?;
             x = self.add(&x, &self.mlp(&h, &k)?)?;
@@ -161,7 +165,14 @@ impl Device {
         self.dump(name, &x)?;
         Ok(x)
     }
-    pub fn joint(&self, x: &T, p: &str, ctx: &[&(T, T)], offset: usize) -> Result<T> {
+    pub fn joint(
+        &self,
+        x: &T,
+        p: &str,
+        ctx: &[&(T, T)],
+        offset: usize,
+        trace_layer: Option<usize>,
+    ) -> Result<T> {
         let project = |s: &str| self.linear(x, &format!("{p}.{s}"));
         let qk = |s: &str| -> Result<T> {
             let y = self.norm(&project(&format!("w{s}"))?, &format!("{p}.{s}_norm"), false)?;
@@ -189,7 +200,15 @@ impl Device {
                     .collect::<Vec<_>>(),
             )?;
         }
+        if let Some(i) = trace_layer {
+            for (name, t) in [("q", &q), ("k", &k), ("v", &v)] {
+                self.dump(&format!("attn_{name}_{i}"), t)?;
+            }
+        }
         let y = self.attention(&q, &k, &v, 0)?;
+        if let Some(i) = trace_layer {
+            self.dump(&format!("attn_y_{i}"), &y)?;
+        }
         let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
         self.linear(&h, &format!("{p}.wo"))
     }
