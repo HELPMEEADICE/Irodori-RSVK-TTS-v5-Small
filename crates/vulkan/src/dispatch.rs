@@ -36,6 +36,20 @@ fn split(n: usize) -> [usize; 2] {
     [n.div_ceil(y), y]
 }
 
+// Measured cuBLASLt OUTPUT_TYPE reductions for the three DiT projection
+// shapes (SM120). Align each partial dot product to the 32-wide K tile.
+pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
+    let splits = match (m, n, k) {
+        (65..=96, 3680, 1280) => 2,
+        (97..=128, 1280, 3680) => 6,
+        (129..=160, 1280, 3680) => 4,
+        (161..=256, 1280, 1280 | 3680) => 3,
+        (257..=288, 1280, 1280 | 3680) => 2,
+        _ => return 0,
+    };
+    k.div_ceil(splits).next_multiple_of(32)
+}
+
 // The shader indices are 32-bit. Check products before any shape is
 // flattened, including the products used solely for bounds checks.
 fn elements(dims: &[usize]) -> Result<usize> {
@@ -314,6 +328,26 @@ fn modulation_bounds() {
     for index in [1, 70, 72, usize::MAX] {
         assert!(Grid::for_op(op(index, false), affine).is_err());
     }
+}
+
+#[test]
+fn dit_interval_boundaries() {
+    let intervals =
+        |m| [(1280, 1280), (3680, 1280), (1280, 3680)].map(|(n, k)| dit_interval(m, n, k));
+    for m in [1, 64, 289, 768, 1500, 3000] {
+        assert_eq!(intervals(m), [0; 3]);
+    }
+    for (start, end, expected) in [
+        (65, 96, [0, 640, 0]),
+        (97, 128, [0, 0, 640]),
+        (129, 160, [0, 0, 928]),
+        (161, 256, [448, 0, 1248]),
+        (257, 288, [640, 0, 1856]),
+    ] {
+        assert_eq!(intervals(start), expected);
+        assert_eq!(intervals(end), expected);
+    }
+    assert_eq!(dit_interval(177, 32, 1280), 0);
 }
 
 #[test]

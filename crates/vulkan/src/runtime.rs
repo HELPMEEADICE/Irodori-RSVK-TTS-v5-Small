@@ -50,6 +50,7 @@ struct Vulkan {
     rf_split: bool,
     text_split: bool,
     dit_rope: bool,
+    dit_split: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -157,6 +158,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             rf_split: std::env::var("IRO_VULKAN_RF_SPLIT").as_deref() == Ok("1"),
             text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
             dit_rope: std::env::var("IRO_VULKAN_ROPE").as_deref() == Ok("1"),
+            dit_split: std::env::var("IRO_VULKAN_DIT_SPLIT").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -754,6 +756,11 @@ impl Backend for Vulkan {
             // Other biased projections still add the bias to FP32 accumulators.
             let rf_output = c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280;
             let short_mma = self.small_mma && self.pipelines.len() > SHADERS.len() + 1;
+            let interval = if self.dit_split && short_mma && self.round_linear && c == 0 {
+                super::dispatch::dit_interval(m, n, k)
+            } else {
+                0
+            };
             let rf_split = self.rf_split
                 && rf_output
                 && short_mma
@@ -763,11 +770,11 @@ impl Backend for Vulkan {
             if !self.fp16
                 && self.adapter.mma
                 && m > 1
-                && (n % 64 == 0 || (self.mma_tail && n % 16 == 0) || rf_split)
+                && (n % 64 == 0 || (self.mma_tail && n % 16 == 0) || rf_split || interval != 0)
                 && k % 16 == 0
                 && m.div_ceil(32) <= 65535
             {
-                let short = rf_split || (short_mma && m <= 128 && n / 16 <= 65535);
+                let short = rf_split || interval != 0 || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
                 grid.constants[7] = if rf_split {
                     192
@@ -780,7 +787,7 @@ impl Backend for Vulkan {
                 {
                     384
                 } else {
-                    0
+                    interval as u32
                 };
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
