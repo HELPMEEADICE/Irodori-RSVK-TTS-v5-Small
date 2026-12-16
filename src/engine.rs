@@ -327,7 +327,12 @@ impl Engine {
             .min((max * 48000.) as usize))
         })?;
         let frames = samples.div_ceil(1920);
-        if let Some(plain) = iro_weights::tag_dropout(combined.trim()) {
+        if let Some(plain) = r
+            .sampler
+            .needs_tag_branch()
+            .then(|| iro_weights::tag_dropout(combined.trim()))
+            .flatten()
+        {
             let ids = self.tok.encode_raw(&plain, 1024)?;
             c.plain = Some(d.text(&ids, "plain")?);
         }

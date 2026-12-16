@@ -62,6 +62,12 @@ impl Default for Sampling {
     }
 }
 impl Sampling {
+    /// The plain text branch has coefficient tag - text. Equal scales
+    /// alone are insufficient when the tag has a later activation threshold.
+    pub(crate) fn needs_tag_branch(&self) -> bool {
+        let text = self.cfg_scale_text.max(0.);
+        self.cfg_scale_tag != text || (text > 0. && self.cfg_min_t_tag > self.cfg_min_t)
+    }
     fn schedule(&self) -> Result<Vec<f32>> {
         ensure!((1..=1000).contains(&self.num_steps), "invalid steps");
         ensure!(
@@ -172,6 +178,23 @@ fn key_gaps(rows: usize, active: [usize; 5], widths: [usize; 5]) -> Vec<(usize, 
         pending += width - len;
     }
     spans
+}
+
+#[test]
+fn plain_branch_can_only_be_elided_at_zero_weight() {
+    let mut s = Sampling {
+        cfg_scale_tag: 3.,
+        cfg_min_t_tag: 0.,
+        ..Default::default()
+    };
+    assert!(!s.needs_tag_branch());
+    s.cfg_min_t_tag = s.cfg_min_t + 0.1;
+    assert!(s.needs_tag_branch());
+    s.cfg_scale_text = -1.;
+    s.cfg_scale_tag = 0.;
+    assert!(!s.needs_tag_branch());
+    s.cfg_scale_tag = 1.;
+    assert!(s.needs_tag_branch());
 }
 
 #[test]
