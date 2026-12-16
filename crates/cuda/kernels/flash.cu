@@ -95,7 +95,22 @@ __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsi
             : "r"(a[2*i]),"r"(a[2*i+1]),"r"(i ? b1 : b0));
 }
 
-template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,typename Input>
+__device__ __forceinline__ void copy_tile(unsigned tile[64][36],
+        const unsigned short *src,int stride,int start,int keys) {
+    // Eight lanes copy one aligned 128-byte row. Out-of-bounds lanes
+    // use a valid pointer and a zero source size to zero-fill the tail.
+    #pragma unroll
+    for(int t=0;t<64;t+=16) {
+        int r=t+threadIdx.x/8, col=threadIdx.x%8;
+        bool valid=start+r<keys;
+        unsigned shared=(unsigned)__cvta_generic_to_shared(&tile[r][4*col]);
+        const unsigned short *p=src+(valid ? (start+r)*stride+8*col : 0);
+        asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;"
+                     :: "r"(shared),"l"(p),"r"(valid ? 16:0) : "memory");
+    }
+}
+
+template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,typename Input>
 __device__ __forceinline__ void flash(
     float *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr) {
@@ -116,15 +131,26 @@ __device__ __forceinline__ void flash(
     float acc[8][4]={}, den[2]={};
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
     // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
-    __shared__ unsigned K[64][36], V[64][36];
+    __shared__ __align__(16) unsigned K[64][36], V[64][36];
     const float log2e=1.4426950408889634f;
+    static_assert(!Prefetch || sizeof(Input)==2, "prefetch requires packed inputs");
+    if(Prefetch) {
+        copy_tile(K,(const unsigned short*)k,stride,0,keys);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
     for(int start=0;start<keys;start+=64) {
         __syncthreads();
-        #pragma unroll
-        for(int r=threadIdx.x/32;r<64;r+=4){
-            int i=(start+r)*stride+2*lane;
-            K[r][lane]=start+r<keys?load_pair<HalfQK>(k+i):0;
-            V[r][lane]=start+r<keys?load_pair<HalfPV>(v+i):0;
+        if(Prefetch) {
+            // Retire this tile's K. V can still be arriving during QK.
+            copy_tile(V,(const unsigned short*)v,stride,start,keys);
+            asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
+        } else {
+            #pragma unroll
+            for(int r=threadIdx.x/32;r<64;r+=4){
+                int i=(start+r)*stride+2*lane;
+                K[r][lane]=start+r<keys?load_pair<HalfQK>(k+i):0;
+                V[r][lane]=start+r<keys?load_pair<HalfPV>(v+i):0;
+            }
         }
         __syncthreads();
         float logits[8][4]={};
@@ -135,6 +161,14 @@ __device__ __forceinline__ void flash(
                 unsigned b0=K[j*8+g][i*8+c], b1=K[j*8+g][i*8+c+4];
                 if(K8) mma8(logits[j],Q[i],b0,b1);
                 else mma<HalfQK>(logits[j],Q[i],b0,b1);
+            }
+        }
+        if(Prefetch) {
+            // All four warps must finish reading K before reusing it.
+            __syncthreads();
+            if(start+64<keys) {
+                copy_tile(K,(const unsigned short*)k,stride,start+64,keys);
+                asm volatile("cp.async.commit_group;" ::: "memory");
             }
         }
         #pragma unroll
@@ -183,6 +217,12 @@ __device__ __forceinline__ void flash(
                     den[r]+=s;
                 }
             }
+        }
+        if(Prefetch) {
+            // Retire V before PV. Only the next block's K may be pending.
+            if(start+64<keys) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
         }
         #pragma unroll
         for(int depth=0;depth<4;depth++){
@@ -255,6 +295,11 @@ extern "C" __global__ void __launch_bounds__(128) gated_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) prefetch_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 #endif
 
