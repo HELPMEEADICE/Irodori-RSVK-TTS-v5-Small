@@ -756,7 +756,11 @@ impl Backend for Vulkan {
             // Other biased projections still add the bias to FP32 accumulators.
             let rf_output = c != 0 && self.round_linear && !self.fp16 && n == 32 && k == 1280;
             let short_mma = self.small_mma && self.pipelines.len() > SHADERS.len() + 1;
-            let interval = if self.dit_split && short_mma && self.round_linear && c == 0 {
+            let interval = if !short_mma || !self.round_linear || c != 0 {
+                0
+            } else if self.text_split && n == 768 {
+                super::dispatch::text_interval(m, n, k)
+            } else if self.dit_split {
                 super::dispatch::dit_interval(m, n, k)
             } else {
                 0
@@ -776,19 +780,7 @@ impl Backend for Vulkan {
             {
                 let short = rf_split || interval != 0 || (short_mma && m <= 128 && n / 16 <= 65535);
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
-                grid.constants[7] = if rf_split {
-                    192
-                } else if short
-                    && self.text_split
-                    && self.round_linear
-                    && m <= 16
-                    && n == 768
-                    && k == 3072
-                {
-                    384
-                } else {
-                    interval as u32
-                };
+                grid.constants[7] = if rf_split { 192 } else { interval as u32 };
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
             } else if self.fma_mlp && !self.fp16 {

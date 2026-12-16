@@ -52,6 +52,17 @@ pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
     k.div_ceil(splits).next_multiple_of(32)
 }
 
+pub fn text_interval(m: usize, n: usize, k: usize) -> usize {
+    match (m, n, k) {
+        // 9 requested splits yield 8 nonempty 384-element partials.
+        (2..=16, 768, 3072) => 384,
+        (17..=29, 768, 3072) => 1536,
+        (30..=128, 768, 3072) => 640,
+        (129..=160, 768, 3072) => 1024,
+        _ => 0,
+    }
+}
+
 // The shader indices are 32-bit. Check products before any shape is
 // flattened, including the products used solely for bounds checks.
 fn elements(dims: &[usize]) -> Result<usize> {
@@ -330,6 +341,22 @@ fn modulation_bounds() {
     for index in [1, 70, 72, usize::MAX] {
         assert!(Grid::for_op(op(index, false), affine).is_err());
     }
+}
+
+#[test]
+fn text_interval_boundaries() {
+    for (start, end, width) in [
+        (2, 16, 384),
+        (17, 29, 1536),
+        (30, 128, 640),
+        (129, 160, 1024),
+    ] {
+        assert_eq!(text_interval(start, 768, 3072), width);
+        assert_eq!(text_interval(end, 768, 3072), width);
+    }
+    assert_eq!(text_interval(1, 768, 3072), 0);
+    assert_eq!(text_interval(161, 768, 3072), 0);
+    assert_eq!(text_interval(110, 768, 768), 0);
 }
 
 #[test]
