@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// A 32x64 projection tile. The padded input follows Q,K,V,Gate in the
+// same storage allocation. Output offsets exclude padded rows.
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) buffer Branch { uint data[]; };
+layout(set=0,binding=1,std430) readonly buffer B { uint w[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float S[512];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+void main(){
+    uint lane=gl_SubgroupInvocationID,row=gl_WorkGroupID.y*32,col=gl_WorkGroupID.x*64;
+    ACC acc[8];
+    [[unroll]] for(uint i=0;i<8;i++) acc[i]=ACC(0.);
+    for(uint t=0;t<1280;t+=16){
+        coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x0,x1;
+        coopMatLoad(x0,data,(row+p[3])*640+t/2,640,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(x1,data,(row+16+p[3])*640+t/2,640,gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for(uint j=0;j<4;j++){
+            coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b;
+            coopMatLoad(b,w,(col+16*j)*640+t/2,640,gl_CooperativeMatrixLayoutColumnMajor);
+            acc[j]=coopMatMulAdd(x0,b,acc[j]);
+            acc[4+j]=coopMatMulAdd(x1,b,acc[4+j]);
+        }
+    }
+    [[unroll]] for(uint i=0;i<4;i++){
+        coopMatStore(acc[2*i],S,0,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*i+1],S,16,32,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        [[unroll]] for(uint r=0;r<8;r++){
+            uint m=row+(i/2)*16+2*r+lane/16;
+            uint j=r*64+lane*2;
+            vec2 value=vec2(S[j],S[j+1]);
+            uvec2 bits=floatBitsToUint(value);
+            bits+=0x7fffu+((bits>>16)&1u);
+            bits=mix(bits,uvec2(0x7fc00000u),isnan(value));
+            if(m<p[0]) data[(m+p[4])*640+col/2+(i%2)*16+lane%16]=(bits.x>>16)|(bits.y&0xffff0000u);
+        }
+        subgroupBarrier();
+    }
+}

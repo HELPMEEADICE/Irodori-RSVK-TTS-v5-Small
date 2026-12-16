@@ -15,6 +15,7 @@ fn main() {
             || path.ends_with("mma16.comp")
             || path.ends_with("mlp_gate.comp")
             || path.ends_with("mlp_down.comp")
+            || path.ends_with("attn_proj.comp")
             || path.ends_with("attention_mma.comp");
         let api = if mma { "vulkan1.2" } else { "vulkan1.1" };
         let status = Command::new(&compiler)

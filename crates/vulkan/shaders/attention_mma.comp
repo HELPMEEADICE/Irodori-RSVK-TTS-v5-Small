@@ -10,7 +10,7 @@
 // Mode 2 uses the same K=8 arithmetic on a prepacked CFG branch.
 layout(constant_id=0) const uint mode=0;
 const bool splitK=mode!=0;
-const bool joint=mode==2;
+const bool joint=mode==2 || mode==3;
 const bool masked=mode==4;
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
@@ -181,7 +181,19 @@ void main() {
                 uint word=packPair(outVal);
                 outVal=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
             }
-            if(first+row<n) y[((first+row+(joint?p[4]:0u))*heads+head)*32+z/2]=outVal;
+            if(first+row<n){
+                uint idx=((first+row)*heads+head)*32+z/2;
+                if(mode==3) {
+                    // The gate follows V. Round sigmoid before the product.
+                    uint i=(n+2*keys)*heads*32+idx;
+                    uint u=floatBitsToUint(q[i/2][i%2]);
+                    vec2 gate=uintBitsToFloat(uvec2(u<<16,u&0xffff0000u));
+                    u=packPair(1./(1.+exp(-gate)));
+                    u=packPair(outVal*uintBitsToFloat(uvec2(u<<16,u&0xffff0000u)));
+                    outVal=uintBitsToFloat(uvec2(u<<16,u&0xffff0000u));
+                }
+                y[idx+(joint?p[4]*heads*32:0u)]=outVal;
+            }
         }
     }
 }

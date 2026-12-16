@@ -1,0 +1,40 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "dit.glsl"
+// One subgroup per 64-channel head. Each lane reads and replaces only
+// its own packed pair. Preserve the D64 reduction and pre-RoPE rounding.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) buffer Branch { uint qkv[]; };
+layout(set=0,binding=1,std430) readonly buffer QNorm { vec2 wq[]; };
+layout(set=0,binding=2,std430) readonly buffer KNorm { vec2 wk[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+
+uvec2 rounded(vec2 v) {
+    uvec2 u=floatBitsToUint(v);
+    u+=0x7fffu+((u>>16)&1u);
+    return mix(u,uvec2(0x7fc00000u),isnan(v))&0xffff0000u;
+}
+void main() {
+    uint lane=gl_SubgroupInvocationID, head=gl_WorkGroupID.x*4+gl_SubgroupID;
+    uint col=(head%20)*32+lane;
+    uint idx=gl_WorkGroupID.y*p[0]*640+head*32+lane;
+    uint word=qkv[idx];
+    vec2 v=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
+    precise vec2 ss=v*v;
+    [[unroll]] for(uint step=16;step!=0;step>>=1) ss+=subgroupShuffleXor(ss,step);
+    precise float sum=ss.x+ss.y;
+    float inv=inversesqrt(sum/64.+1e-5);
+    vec2 weight=gl_WorkGroupID.y==0?wq[col]:wk[col];
+    uvec2 norm=rounded((v*inv)*weight);
+    if(head%20<10) {
+        vec2 x=uintBitsToFloat(norm);
+        vec2 trig=ditRotation(float(p[2]+head/20)*ditFreq[lane]);
+        precise float re=x.x*trig.y-x.y*trig.x;
+        precise float im=x.y*trig.y+x.x*trig.x;
+        norm=rounded(vec2(re,im));
+    }
+    qkv[idx]=(norm.x>>16)|norm.y;
+}

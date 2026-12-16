@@ -80,6 +80,8 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## CFG 分支注意力
 
+`IRO_VULKAN_PACKED_ATTN=1` 在参考调度中试验每个分支 1024–1500 行时的 BF16 打包投影。Q、K、V、gate 和补齐后的输入共用现有 22,138,880 字节工作区。Q/K 的 RMSNorm、位置旋转和输出 sigmoid 门控均保留 BF16 中间舍入。超出容量或存在内部掩码时由共享层和后端回退。使用 `cargo test --release --offline -p iro-vulkan --test attention -- --ignored --nocapture` 比较单分支、双分支和更新输入后的命令重放。
+
 在参考调度中，`IRO_VULKAN_MASKED=1` 可在不填充 K/V 缓冲的情况下按原始逻辑位置切分 64 列块。最多支持六组按紧排偏移排序的空洞，保留被掩盖的键在分母和 PV 累加中的位置。验证命令为 `cargo test --release --offline -p iro-vulkan --test masked -- --ignored --nocapture`。
 
 `IRO_VULKAN_PREFIX=1` 试验在条件编码器的 1996 维 FFN 中暂存不完整的协作矩阵片段。针对 2–160 行的 768→1996 投影与已核对的 2–16 行 1996→768 分段投影。后者每 256 个输入通道先舍入至 BF16，再以 FP32 累加各段。用含 `prefix_w{1,2,3}_weight_0.f32` 的逐层捕获目录运行 `cargo run --release --offline -p iro-vulkan --example mlp -- golden/phase2/cont-rf --prefix --exact`。每次投影和门控均使用各自的参考输入。

@@ -1,8 +1,9 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO,
-        NORM64, PACK_ROWS, PREFIX, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        Grid, ADALN, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT, FMA_MLP,
+        JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM64, PACK_ROWS, PREFIX, PROJECTION,
+        RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -10,6 +11,7 @@ use anyhow::{ensure, Context, Result};
 use ash::{vk, Device};
 use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
+mod attention;
 mod graph;
 mod profile;
 mod residual;
@@ -349,6 +351,14 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
+                || (matches!(i, ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE)
+                    && (!self.reference_rf
+                        || !self.efficient
+                        || !self.split_k
+                        || !self.norm64
+                        || !self.dit_rope
+                        || bytes.is_empty()
+                        || !option("IRO_VULKAN_PACKED_ATTN", false)))
                 || (i == PREFIX
                     && (!self.reference_rf
                         || bytes.is_empty()
@@ -392,9 +402,10 @@ impl Vulkan {
                 || (i == MLP_GATE && self.pack_gate)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
-                || matches!(i, RES7 | PROJECTION | UP96 | PREFIX);
+                || matches!(i, RES7 | PROJECTION | UP96 | PREFIX | ATTN_INPUT);
             let mode = match i {
                 JOINT => 2,
+                ATTN_GATE => 3,
                 MASKED => 4,
                 _ => u32::from(specialize),
             };
@@ -412,6 +423,10 @@ impl Vulkan {
                             | UP96
                             | MASKED
                             | PREFIX
+                            | ATTN_INPUT
+                            | ATTN_PROJ
+                            | ATTN_NORM
+                            | ATTN_GATE
                             | MONO
                             | CONV96
                             | LAYER768
@@ -431,7 +446,8 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | PREFIX => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | PREFIX
+                        | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -449,7 +465,10 @@ impl Vulkan {
     }
 
     fn packed_buffer(&mut self) -> Result<Option<vk::DescriptorBufferInfo>> {
-        let bytes = if self.prefer_packed_mlp() || self.prefer_joint_attention() {
+        let bytes = if self.prefer_packed_mlp()
+            || self.prefer_joint_attention()
+            || self.prefer_packed_attention()
+        {
             MLP_BYTES
         } else {
             3008 * 1280 * 2
@@ -608,6 +627,26 @@ impl Backend for Vulkan {
     }
     fn prefer_joint_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[JOINT] != vk::Pipeline::null()
+    }
+    fn prefer_packed_attention(&self) -> bool {
+        self.reference_schedule()
+            && [ATTN_INPUT, ATTN_PROJ, ATTN_NORM, ATTN_GATE]
+                .iter()
+                .all(|&i| self.pipelines[i] != vk::Pipeline::null())
+    }
+    fn packed_attention(
+        &mut self,
+        out: Id,
+        x: Id,
+        weights: [Id; 6],
+        branches: &[Vec<(Id, Id, usize)>],
+        rows: usize,
+        start: usize,
+    ) -> Result<bool> {
+        if !self.prefer_packed_attention() {
+            return Ok(false);
+        }
+        self.packed_branches(out, x, weights, branches, rows, start)
     }
     fn joint_attention(
         &mut self,
