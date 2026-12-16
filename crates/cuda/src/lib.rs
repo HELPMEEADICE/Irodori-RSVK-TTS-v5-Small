@@ -5,7 +5,7 @@ use cudarc::{
     cublas::{
         self,
         sys::{
-            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasComputeType_t::{CUBLAS_COMPUTE_32F, CUBLAS_COMPUTE_32F_FAST_TF32},
             cublasGemmAlgo_t,
             cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T},
             cudaDataType::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F},
@@ -257,6 +257,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
+        decoder_tf32: false,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -385,6 +386,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
+    decoder_tf32: bool,
     fast_decode: bool,
     mixed: bool,
     fp16: bool,
@@ -876,10 +878,36 @@ impl Cuda {
             }
             // Seven interleaved output columns share W. A reads [out,K,C],
             // B_k starts k rows later and advances seven at a time. C writes
-            // every seventh row. Use the standard SGEMM implementation to
-            // retain its fast large-matrix path with interleaved outputs.
+            // every seventh row. Preserve the strict SGEMM path. In TF32
+            // mode only the products change; all three buffers stay FP32.
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
+                if self.decoder_tf32 {
+                    measure!(self, "conv7_tf32", Call::Blas, unsafe {
+                        cublas::result::gemm_ex(
+                            *self.blas.handle(),
+                            T,
+                            N,
+                            c,
+                            groups as i32,
+                            7 * c,
+                            (&1f32 as *const f32).cast(),
+                            weights as _,
+                            CUDA_R_32F,
+                            7 * c,
+                            (packed + offset) as _,
+                            CUDA_R_32F,
+                            7 * c,
+                            (&0f32 as *const f32).cast(),
+                            (temp + offset) as _,
+                            CUDA_R_32F,
+                            7 * c,
+                            CUBLAS_COMPUTE_32F_FAST_TF32,
+                            cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                        )?;
+                    });
+                    continue;
+                }
                 measure!(self, "sgemm", Call::Blas, unsafe {
                     cublas::result::sgemm(
                         *self.blas.handle(),
@@ -1072,6 +1100,28 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            ensure!(
+                self.sm80,
+                "CUDA decoder TF32 requires compute capability 8.0 or newer"
+            );
+            ensure!(
+                std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() != Ok("0"),
+                "CUDA decoder TF32 disabled by NVIDIA_TF32_OVERRIDE=0"
+            );
+        }
+        if self.decoder_tf32 != enabled {
+            // Graph nodes capture the compute type. Never reuse a recording
+            // made under a different mode or change handle-wide math state.
+            self.graph_abort();
+            self.decoder_tf32 = enabled;
+        }
+        Ok(())
+    }
+    fn decoder_tf32(&self) -> bool {
+        self.decoder_tf32
+    }
     fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()> {
         self.packed = None;
         use driver::sys::CUdevice_attribute::{
@@ -1173,8 +1223,13 @@ impl Backend for Cuda {
         let skip = self.fp(x, len)?;
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
-        // Keep the original FP32 GEMM call and order of the two additions.
-        measure!(self, "gemm_ex", Call::Blas, unsafe {
+        // Preserve the FP32 bias and skip order for both compute modes.
+        let (name, compute) = if self.decoder_tf32 {
+            ("conv1_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
+        } else {
+            ("gemm_ex", CUBLAS_COMPUTE_32F)
+        };
+        measure!(self, name, Call::Blas, unsafe {
             cublas::result::gemm_ex(
                 *self.blas.handle(),
                 T,
@@ -1193,7 +1248,7 @@ impl Backend for Cuda {
                 dst as _,
                 CUDA_R_32F,
                 c,
-                CUBLAS_COMPUTE_32F,
+                compute,
                 cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )?;
         });
@@ -1807,7 +1862,13 @@ impl Cuda {
                     CUDA_R_32F
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
-                let kernel = if direct { "gemm_bf16out" } else { "gemm_ex" };
+                let (kernel, compute) = if self.decoder_tf32 && !bf16 {
+                    ("gemm_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
+                } else if direct {
+                    ("gemm_bf16out", CUBLAS_COMPUTE_32F)
+                } else {
+                    ("gemm_ex", CUBLAS_COMPUTE_32F)
+                };
                 if use_lt {
                     if fused_bias {
                         launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
@@ -1851,7 +1912,7 @@ impl Cuda {
                             dst as _,
                             if direct { CUDA_R_16BF } else { CUDA_R_32F },
                             n as i32,
-                            CUBLAS_COMPUTE_32F,
+                            compute,
                             cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                         )?;
                     });

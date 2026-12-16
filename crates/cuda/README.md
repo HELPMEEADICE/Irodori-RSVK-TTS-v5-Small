@@ -1,6 +1,12 @@
 # CUDA 后端
 
-使用 cudarc 动态加载 Driver API 与 cuBLAS，在单个私有流上执行。所有卷积、权重归一化、类型转换、采样、噪声生成都由 GPU 完成。模型层保持时间轴在前的连续布局。权重投影使用行主序 X[m,k]、W[n,k]，按列主序 Wᵀ X 交给 cuBLAS。DACVAE 始终用 FP32 计算，未请求 TF32 快速数学模式。
+使用 cudarc 动态加载 Driver API 与 cuBLAS，在单个私有流上执行。所有卷积、权重归一化、类型转换、采样、噪声生成都由 GPU 完成。模型层保持时间轴在前的连续布局。权重投影使用行主序 X[m,k]、W[n,k]，按列主序 Wᵀ X 交给 cuBLAS。DACVAE 使用 FP32 存储与累加，解码可单独选择乘法精度。
+
+### 解码乘法精度
+
+`--decoder-math fp32` 保持原严格路径。`--decoder-math tf32` 或 `IRO_CUDA_TF32=1` 在解码期为七点分相卷积、融合残差的 1×1 投影和普通 FP32 矩阵乘法请求 `CUBLAS_COMPUTE_32F_FAST_TF32`。cuBLAS 按形状选择算法，可将乘数舍入到 TF32。该模式会改变波形，需要与严格 FP32 分开报告。专用末端单声道卷积、Snake、偏置、残差加法、编码器和 RF 维持原精度。切换时作废旧图，未修改句柄全局数学模式。显式请求 TF32 需要 SM80 或更新架构，设置 `NVIDIA_TF32_OVERRIDE=0` 时返回错误。
+
+设置 `IRO_CUDA_EVENTS=shapes` 可检查 `conv7_tf32`、`conv1_tf32`、`gemm_tf32` 调用，它们记录请求类型，不能据此推断 Tensor Core 实际利用率。独立测试 `cargo test --release -p iro-cuda --test conv -- decoder_tf32 --ignored --nocapture` 检查误差、切换后的图和恢复严格路径时的逐位一致性。设置 `IRO_CUDA_PROFILE=1` 可对 96、192、384 通道的长句形状做同步 A/B/B/A 测量。
 
 ## 构建和运行
 

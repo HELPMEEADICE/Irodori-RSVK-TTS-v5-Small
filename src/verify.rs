@@ -60,19 +60,26 @@ fn components() -> Result<()> {
 #[test]
 #[ignore = "real model and GPU, up to 60 s"]
 fn decode_seams() -> Result<()> {
-    // Codec arithmetic remains FP32 in both modes. Dispatching the codec
-    // from the BF16 model additionally exercises the specialized pipelines.
+    // Exercise both model dispatch paths even if a numerical limit fails.
+    // A device/IO error still aborts immediately.
+    let mut failures = Vec::new();
     for bf16 in [false, true] {
-        decode_seams_for(bf16)?;
+        decode_seams_for(bf16, &mut failures)?;
     }
+    ensure!(
+        failures.is_empty(),
+        "DACVAE tile deviation (bf16, frames): {failures:?}"
+    );
     Ok(())
 }
 
-fn decode_seams_for(bf16: bool) -> Result<()> {
+fn decode_seams_for(bf16: bool, failures: &mut Vec<(bool, usize)>) -> Result<()> {
     use std::path::PathBuf;
     let root = PathBuf::from(std::env::var("IRODORI_MODELS")?);
-    let backend = backend(&std::env::var("BACKEND")?, 0)?;
-    let d = device::Device::open(backend, &root, bf16, 6144, None)?;
+    let name = std::env::var("BACKEND")?;
+    let mut d = device::Device::open(backend(&name, 0)?, &root, bf16, 6144, None)?;
+    d.configure_decoder(name == "cuda" && std::env::var("IRO_CUDA_TF32").as_deref() == Ok("1"))?;
+    eprintln!("seams bf16={bf16} decoder_math={}", d.decoder_math());
     for frames in [103, 106, 449, 1500] {
         let z = d.normal(frames, 32, 531, 0)?;
         let y = d.read(&d.decode(&z, 4096)?)?;
@@ -106,7 +113,9 @@ fn decode_seams_for(bf16: bool) -> Result<()> {
         }
         let snr = 10. * (energy / mse).log10();
         eprintln!("bf16={bf16} frames={frames} max={peak:e} seam={seam:e} snr={snr:.2}");
-        ensure!(peak < 1e-4 && snr > 95., "DACVAE tile deviation");
+        if !(peak < 1e-4 && snr > 95.) {
+            failures.push((bf16, frames));
+        }
     }
     Ok(())
 }

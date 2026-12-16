@@ -156,6 +156,7 @@ pub(crate) struct ScheduleCache {
     pub packed: T,
 }
 pub struct Device {
+    decoder_tf32: bool,
     pub(crate) early_release: bool,
     stages: Option<RefCell<BTreeMap<&'static str, (usize, f64)>>>,
     pool: Rc<RefCell<Pool>>,
@@ -219,6 +220,7 @@ impl Device {
             }
         }
         Ok(Self {
+            decoder_tf32: false,
             early_release: std::env::var("IRO_EARLY_RELEASE")
                 .map_or_else(|_| bf && backend.reference_schedule(), |v| v == "1"),
             stages: (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1"))
@@ -297,6 +299,35 @@ impl Device {
     }
     pub fn reference_schedule(&self) -> bool {
         self.dtype() == "bf16" && self.pool.borrow().backend.reference_schedule()
+    }
+    pub fn configure_decoder(&mut self, tf32: bool) -> Result<()> {
+        if tf32 {
+            let mut pool = self.pool.borrow_mut();
+            pool.backend.set_decoder_tf32(true)?;
+            let supported = pool.backend.decoder_tf32();
+            pool.backend.set_decoder_tf32(false)?;
+            ensure!(supported, "TF32 decoder unavailable");
+        }
+        self.decoder_tf32 = tf32;
+        Ok(())
+    }
+    pub fn decoder_math(&self) -> &'static str {
+        if self.decoder_tf32 {
+            "tf32"
+        } else {
+            "fp32"
+        }
+    }
+    pub(crate) fn with_decoder_math<R>(&self, decode: impl FnOnce() -> Result<R>) -> Result<R> {
+        if !self.decoder_tf32 {
+            return decode();
+        }
+        // No outstanding RefMut while decoding. Restore before propagating
+        // errors so that a failed HTTP request cannot change the next RF.
+        self.pool.borrow_mut().backend.set_decoder_tf32(true)?;
+        let result = decode();
+        self.pool.borrow_mut().backend.set_decoder_tf32(false)?;
+        result
     }
     pub fn compact_tail(&self, step: usize) -> bool {
         step >= 1024

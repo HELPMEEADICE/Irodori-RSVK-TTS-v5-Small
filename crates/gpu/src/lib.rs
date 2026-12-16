@@ -294,6 +294,15 @@ pub trait Backend {
     fn reference_schedule(&self) -> bool {
         false
     }
+    /// Change only the decoder's eligible FP32 matrix multiplications.
+    /// Implementations must not change stored data or the RF math mode.
+    fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
+        anyhow::ensure!(!enabled, "TF32 decoder is not supported on this backend");
+        Ok(())
+    }
+    fn decoder_tf32(&self) -> bool {
+        false
+    }
     fn max_buffer_bytes(&self) -> usize {
         usize::MAX
     }

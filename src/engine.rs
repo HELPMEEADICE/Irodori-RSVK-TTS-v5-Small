@@ -176,9 +176,16 @@ impl Engine {
             last: Value::Null,
         })
     }
+    /// Tensor storage and accumulators stay FP32 in both modes.
+    pub fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
+        self.d.configure_decoder(enabled)
+    }
+    pub fn backend_name(&self) -> &str {
+        &self.backend
+    }
     pub fn info(&self) -> Value {
-        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
         let mut info = json!({"host":rss(),"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":self.d.dtype(),"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
+        info["codec_math"] = json!(self.d.decoder_math());
         #[cfg(feature = "cuda")]
         if self.backend == "cuda" {
             if let Ok(m) = iro_cuda::memory(self.index) {

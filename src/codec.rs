@@ -202,6 +202,9 @@ impl Device {
         Ok(output)
     }
     pub fn decode(&self, z: &T, step: usize) -> Result<T> {
+        self.with_decoder_math(|| self.decode_tiles(z, step))
+    }
+    fn decode_tiles(&self, z: &T, step: usize) -> Result<T> {
         ensure!(z.d == 32, "decoder expects 32 channels");
         // Bound the im2col workspace of stage 2. Inverting the two earlier
         // strides adds ceil((9+39+5)/10)=6, then 5, and 3 for the stem.

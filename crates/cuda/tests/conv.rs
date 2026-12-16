@@ -22,6 +22,105 @@ fn download(g: &mut dyn Backend, y: Id, n: usize) -> Result<Vec<u8>> {
 }
 
 #[test]
+#[ignore = "requires CUDA SM80+"]
+fn decoder_tf32() -> Result<()> {
+    let mut backend = iro_cuda::open(0)?;
+    let g = &mut *backend;
+    assert!(!g.decoder_tf32());
+    if std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() == Ok("0") {
+        assert!(g.set_decoder_tf32(true).is_err());
+        assert!(!g.decoder_tf32());
+        return Ok(());
+    }
+    let mut seed = 0xdec031;
+    let profile = std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
+    let shapes = if profile {
+        [(66048, 96), (33024, 192), (14520, 384)]
+    } else {
+        [(22001, 96), (11001, 192), (5501, 384)]
+    };
+    for (rows, c) in shapes {
+        let len = rows * c;
+        let x = random(g, len, &mut seed)?;
+        let w = random(g, 7 * c * c, &mut seed)?;
+        let b = random(g, c, &mut seed)?;
+        let y = g.alloc(len * 4)?;
+        for taps in [1, 7] {
+            let run = |g: &mut dyn Backend| -> Result<()> {
+                if taps == 7 {
+                    assert!(g.conv7(y, x, w, b, rows, c, 3)?);
+                } else {
+                    g.run(
+                        Op::Linear {
+                            m: rows,
+                            n: c,
+                            k: c,
+                            bf16: false,
+                        },
+                        y,
+                        x,
+                        w,
+                        b,
+                    )?;
+                }
+                Ok(())
+            };
+            run(g)?;
+            let expected = download(g, y, len)?;
+            g.graph_begin();
+            run(g)?;
+            g.graph_end()?;
+            g.set_decoder_tf32(true)?;
+            assert!(g.decoder_tf32());
+            assert!(!g.graph_replay()?);
+            run(g)?;
+            let actual = download(g, y, len)?;
+            let (mut energy, mut diff) = (0f64, 0f64);
+            for (a, b) in expected
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(actual.as_chunks::<4>().0)
+            {
+                let expected = f64::from(f32::from_le_bytes(*a));
+                let actual = f64::from(f32::from_le_bytes(*b));
+                energy += expected * expected;
+                diff += (expected - actual).powi(2);
+            }
+            let rel_l2 = (diff / energy).sqrt();
+            eprintln!("TF32 T={rows} C={c} taps={taps} rel_l2={rel_l2:.8}");
+            assert!(rel_l2 < 0.001);
+            if profile {
+                for enabled in [false, true, true, false] {
+                    g.set_decoder_tf32(enabled)?;
+                    for _ in 0..3 {
+                        run(g)?;
+                    }
+                    g.sync()?;
+                    let t = Instant::now();
+                    for _ in 0..10 {
+                        run(g)?;
+                    }
+                    g.sync()?;
+                    eprintln!(
+                        "T={rows} C={c} taps={taps} tf32={enabled} ms={:.5}",
+                        t.elapsed().as_secs_f64() * 100.
+                    );
+                }
+            }
+            g.set_decoder_tf32(false)?;
+            assert!(!g.decoder_tf32());
+            run(g)?;
+            assert!(expected == download(g, y, len)?);
+        }
+        for id in [x, w, b, y] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn fused_residual() -> Result<()> {
     std::env::set_var("IRO_CUDA_CONV7", "1");
