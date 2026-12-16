@@ -415,9 +415,10 @@ KERNEL conv7_snake_out(float *y,const float *x,const float *bias,const float *al
     y[i]=snake(x[row*channels+col]+bias[col],alpha[col]);
 }
 
-KERNEL conv7_skip(float4 *y,const float4 *x,const float4 *bias,int length,int channels) {
+KERNEL conv7_skip(float4 *y,const float4 *projection,const float4 *x,const float4 *bias,
+                  int length,int channels) {
     INDEX;
-    float4 a=y[i], b=bias[i%channels], s=x[i];
+    float4 a=projection[i], b=bias[i%channels], s=x[i];
     y[i]=make_float4(a.x+b.x+s.x,a.y+b.y+s.y,a.z+b.z+s.z,a.w+b.w+s.w);
 }
 

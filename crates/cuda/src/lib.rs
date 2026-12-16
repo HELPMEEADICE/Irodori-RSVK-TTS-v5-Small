@@ -878,6 +878,13 @@ impl Backend for Cuda {
     ) -> Result<bool> {
         self.residual_conv7(out, x, w, b, rows, channels, dilation, None)
     }
+    fn reuse_residual7_output(&self, rows: usize, channels: usize) -> bool {
+        self.sm120
+            && self.conv7 != Some(false)
+            && matches!(channels, 96 | 192 | 384)
+            && ((2 << 20)..=(8 << 20)).contains(&rows.saturating_mul(channels))
+            && std::env::var("IRO_CUDA_RESIDUAL_REUSE").as_deref() == Ok("1")
+    }
     #[allow(clippy::too_many_arguments)]
     fn residual7(
         &mut self,
@@ -893,12 +900,12 @@ impl Backend for Cuda {
             return Ok(false);
         }
         ensure!(
-            temp != out
+            (temp != out || self.reuse_residual7_output(rows, channels))
                 && temp != x
                 && out != x
                 && !weights.contains(&temp)
                 && !weights.contains(&out),
-            "CUDA residual requires separate output and temporary storage"
+            "unsupported CUDA residual buffer alias"
         );
         self.stream.context().bind_to_thread()?;
         let [a0, w1, b1, a2, w3, b3] = weights;
@@ -913,6 +920,19 @@ impl Backend for Cuda {
         let w = self.fp(w3, channels * channels)?;
         let h = self.fp(temp, len)?;
         let y = self.fp(out, len)?;
+        // The 7-tap kernel has finished using its packed windows on this
+        // stream. Reuse that space for the 1x1 GEMM, keeping A/B/C disjoint.
+        // Never grow the scratch or let cuBLAS write on top of its input.
+        let dst = if temp == out {
+            self.scratch
+                .as_ref()
+                .filter(|s| s.len() >= len * 4)
+                .context("insufficient residual workspace")?
+                .device_ptr(&self.stream)
+                .0
+        } else {
+            y
+        };
         let skip = self.fp(x, len)?;
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
@@ -933,7 +953,7 @@ impl Backend for Cuda {
                 CUDA_R_32F,
                 c,
                 (&0f32 as *const f32).cast(),
-                y as _,
+                dst as _,
                 CUDA_R_32F,
                 c,
                 CUBLAS_COMPUTE_32F,
@@ -945,6 +965,7 @@ impl Backend for Cuda {
             "conv7_skip",
             len / 4,
             y,
+            dst,
             skip,
             bias,
             (len / 4) as u32,

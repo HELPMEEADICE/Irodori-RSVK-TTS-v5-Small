@@ -173,6 +173,11 @@ pub trait Backend {
     fn prefer_residual7(&self) -> bool {
         false
     }
+    /// True only if residual7 can use out as its temporary at this shape.
+    /// Unsupported calls must return false before touching the input.
+    fn reuse_residual7_output(&self, _rows: usize, _channels: usize) -> bool {
+        false
+    }
     fn prefer_packed_mlp(&self) -> bool {
         false
     }

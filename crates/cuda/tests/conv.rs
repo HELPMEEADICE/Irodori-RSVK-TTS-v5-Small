@@ -25,6 +25,7 @@ fn download(g: &mut dyn Backend, y: Id, n: usize) -> Result<Vec<u8>> {
 #[ignore = "requires CUDA"]
 fn fused_residual() -> Result<()> {
     std::env::set_var("IRO_CUDA_CONV7", "1");
+    std::env::set_var("IRO_CUDA_RESIDUAL_REUSE", "1");
     let mut backend = iro_cuda::open(0)?;
     let g = &mut *backend;
     let mut seed = 0x525306;
@@ -80,6 +81,14 @@ fn fused_residual() -> Result<()> {
             let expected = download(g, y, len)?;
             run(g, true)?;
             assert!(expected == download(g, y, len)?, "T={rows} C={c} d={d}");
+            if g.reuse_residual7_output(rows, c) {
+                assert!(g.residual7(y, y, x, weights, rows, c, d)?);
+                assert!(
+                    expected == download(g, y, len)?,
+                    "reuse T={rows} C={c} d={d}"
+                );
+                assert!(g.residual7(x, x, x, weights, rows, c, d).is_err());
+            }
             if profile {
                 for _ in 0..5 {
                     run(g, false)?;

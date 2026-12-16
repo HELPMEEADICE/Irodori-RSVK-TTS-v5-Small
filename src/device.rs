@@ -752,7 +752,16 @@ impl Device {
             "invalid residual weight shape"
         );
         let out = self.empty(x.rows, x.d)?;
-        let temp = self.empty(x.rows, x.d)?;
+        let temp = if self
+            .pool
+            .borrow()
+            .backend
+            .reuse_residual7_output(x.rows, x.d)
+        {
+            out.clone()
+        } else {
+            self.empty(x.rows, x.d)?
+        };
         let used = self.pool.borrow_mut().backend.residual7(
             out.id(),
             temp.id(),
