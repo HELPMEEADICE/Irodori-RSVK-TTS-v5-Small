@@ -1,0 +1,130 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// BF16 D64 Efficient SDPA candidate. Each of four subgroups owns 16
+// queries and shares 64 K/V rows. Never materialise a full score matrix.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec2 q[]; };
+layout(set=0,binding=2,std430) readonly buffer B { vec2 k[]; };
+layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared uint QP[64*32],K[64*32],V[64*32];
+shared float S[64*64],adjust[64];
+
+uint packPair(vec2 pair) {
+    uvec2 bits=floatBitsToUint(pair);
+    bits+=0x7fffu+((bits>>16)&1u);
+    bits=mix(bits,uvec2(0x7fc00000u),isnan(pair));
+    return (bits.x>>16)|(bits.y&0xffff0000u);
+}
+#define MAT_A coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+void main() {
+    uint lane=gl_SubgroupInvocationID, base=gl_SubgroupID*16;
+    uint n=p[0], keys=p[1], heads=p[2], window=p[3];
+    uint first=gl_WorkGroupID.x*64,head=gl_WorkGroupID.y;
+    MAT_A Q[4];
+    ACC acc[4];
+    // Obtain per-element row indices from the device's actual fragment
+    // distribution. KHR cooperative matrices do not mandate a lane layout.
+    ACC rowMap;
+    [[unroll]] for(uint i=0;i<16;i++){
+        uint r=base+i;
+        QP[r*32+lane]=first+r<n?packPair(q[((first+r)*heads+head)*32+lane]):0u;
+        S[r*64+lane]=float(r);
+    }
+    subgroupBarrier();
+    coopMatLoad(rowMap,S,base*64,64,gl_CooperativeMatrixLayoutRowMajor);
+    [[unroll]] for(uint i=0;i<4;i++){
+        coopMatLoad(Q[i],QP,base*32+i*8,32,gl_CooperativeMatrixLayoutRowMajor);
+        acc[i]=ACC(0.);
+    }
+    const float low=-3.402823466e38;
+    const float scale=.125*1.4426950408889634;
+    vec2 peak=vec2(low);
+    precise vec2 den=vec2(0.);
+    uint g=lane/4,c=lane%4;
+    for(uint t=0;t<keys;t+=64) {
+        barrier();
+        [[unroll]] for(uint i=0;i<16;i++){
+            uint r=base+i, j=((t+r)*heads+head)*32+lane;
+            K[r*32+lane]=t+r<keys?packPair(k[j]):0u;
+            V[r*32+lane]=t+r<keys?packPair(v[j]):0u;
+        }
+        barrier();
+        [[unroll]] for(uint j=0;j<4;j++){
+            ACC logits=ACC(0.);
+            [[unroll]] for(uint i=0;i<4;i++){
+                MAT_B kt;
+                coopMatLoad(kt,K,j*16*32+i*8,32,gl_CooperativeMatrixLayoutColumnMajor);
+                logits=coopMatMulAdd(Q[i],kt,logits);
+            }
+            coopMatStore(logits,S,base*64+j*16,64,gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupBarrier();
+        [[unroll]] for(uint r=0;r<2;r++) {
+            uint row=base+g+8*r;
+            float best=peak[r];
+            vec2 score[8];
+            [[unroll]] for(uint j=0;j<8;j++){
+                uint z=8*j+2*c;
+                [[unroll]] for(uint u=0;u<2;u++) {
+                    uint key=t+z+u;
+                    bool visible=key<keys && (window==0 || uint(abs(int(first+row)-int(key)))<=window);
+                    precise float scaled=S[row*64+z+u]*scale;
+                    score[j][u]=visible?scaled:low;
+                    best=max(best,score[j][u]);
+                }
+            }
+            best=max(best,subgroupShuffleXor(best,2));
+            best=max(best,subgroupShuffleXor(best,1));
+            float factor=exp2(peak[r]-best);
+            peak[r]=best;
+            if(c==0) adjust[row]=factor;
+            den[r]*=factor;
+            precise vec2 partial=vec2(0.);
+            [[unroll]] for(uint j=0;j<8;j++){
+                vec2 prob=mix(vec2(0.),exp2(score[j]-best),greaterThan(score[j],vec2(low)));
+                partial[j/4]+=prob.x;
+                partial[j/4]+=prob.y;
+                QP[row*32+j*4+c]=packPair(prob);
+            }
+            partial+=subgroupShuffleXor(partial,1);
+            partial+=subgroupShuffleXor(partial,2);
+            den[r]+=partial.x;
+            den[r]+=partial.y;
+        }
+        subgroupBarrier();
+        for(int e=0;e<rowMap.length();e++){
+            float factor=adjust[uint(rowMap[e])];
+            [[unroll]] for(uint j=0;j<4;j++) acc[j][e]*=factor;
+        }
+        [[unroll]] for(uint i=0;i<4;i++){
+            MAT_A probs;
+            coopMatLoad(probs,QP,base*32+i*8,32,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint j=0;j<4;j++){
+                MAT_B values;
+                coopMatLoad(values,V,i*16*32+j*8,32,gl_CooperativeMatrixLayoutRowMajor);
+                acc[j]=coopMatMulAdd(probs,values,acc[j]);
+            }
+        }
+    }
+    [[unroll]] for(uint j=0;j<4;j++) coopMatStore(acc[j],S,base*64+j*16,64,gl_CooperativeMatrixLayoutRowMajor);
+    subgroupBarrier();
+    [[unroll]] for(uint r=0;r<2;r++) {
+        uint row=base+g+8*r;
+        float inv=den[r]>0.?1./den[r]:0.;
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uint z=8*j+2*c;
+            vec2 outVal=vec2(S[row*64+z],S[row*64+z+1])*inv;
+            if(first+row<n) y[((first+row)*heads+head)*32+z/2]=outVal;
+        }
+    }
+}

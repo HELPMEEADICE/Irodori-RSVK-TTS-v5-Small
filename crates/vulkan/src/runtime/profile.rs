@@ -78,6 +78,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
         6 => "attention_sg",
         crate::dispatch::NORM64 => "norm64",
         crate::dispatch::FMA_MLP => "fma_mlp",
+        crate::dispatch::EFFICIENT => "sdpa_mma",
         i if i == crate::dispatch::SHADERS.len() => "mma",
         i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",

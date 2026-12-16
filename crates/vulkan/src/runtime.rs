@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, FMA_MLP, NORM64, SHADERS, SHUFFLE},
+    dispatch::{Grid, EFFICIENT, FMA_MLP, NORM64, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -43,6 +43,7 @@ struct Vulkan {
     mma_tail: bool,
     norm64: bool,
     fma_mlp: bool,
+    efficient: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -140,6 +141,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             norm64: std::env::var("IRO_VULKAN_NORM64").as_deref() == Ok("1"),
             fma_mlp: std::env::var("IRO_VULKAN_FMA_MLP").as_deref() == Ok("1"),
+            efficient: std::env::var("IRO_VULKAN_SDPA").as_deref() == Ok("efficient"),
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -249,18 +251,34 @@ impl Vulkan {
             if i == NORM64 {
                 self.norm64 &= self.adapter.shuffle;
             }
+            if i == EFFICIENT && self.efficient {
+                self.efficient = self.adapter.shuffle
+                    && self.adapter.mma
+                    && !bytes.is_empty()
+                    && self.adapter.props.limits.max_compute_shared_memory_size >= 41216;
+                if !self.efficient {
+                    eprintln!("Vulkan BF16 SDPA unavailable, using FP32 attention");
+                }
+            }
             if (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
+                || (i == EFFICIENT && !self.efficient)
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
             match self.create_pipeline(bytes, i == SHADERS.len() && self.mma_tail) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
-                Err(error) if matches!(i, SHUFFLE | NORM64 | FMA_MLP) || i == SHADERS.len() => {
+                Err(error)
+                    if matches!(i, SHUFFLE | NORM64 | FMA_MLP | EFFICIENT)
+                        || i == SHADERS.len() =>
+                {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
-                    if i == FMA_MLP {
+                    if i == EFFICIENT {
+                        self.efficient = false;
+                        self.pipelines.push(vk::Pipeline::null());
+                    } else if i == FMA_MLP {
                         self.fma_mlp = false;
                         self.pipelines.push(vk::Pipeline::null());
                     } else if i == NORM64 {
@@ -608,7 +626,10 @@ impl Backend for Vulkan {
             grid.groups[0] = grid.groups[0].div_ceil(4);
         }
         if let Op::Attn { rows, .. } = op {
-            if self.adapter.shuffle {
+            if self.efficient && self.round_linear && !self.fp16 {
+                grid.shader = EFFICIENT;
+                grid.groups[0] = rows.div_ceil(64) as u32;
+            } else if self.adapter.shuffle {
                 grid.shader = SHUFFLE;
                 grid.groups[0] = rows.div_ceil(32) as u32;
             }

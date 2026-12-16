@@ -11,7 +11,9 @@ fn main() {
             continue;
         }
         let dest = out.join(path.file_name().unwrap()).with_extension("spv");
-        let mma = path.ends_with("mma.comp") || path.ends_with("mma16.comp");
+        let mma = path.ends_with("mma.comp")
+            || path.ends_with("mma16.comp")
+            || path.ends_with("attention_mma.comp");
         let api = if mma { "vulkan1.2" } else { "vulkan1.1" };
         let status = Command::new(&compiler)
             .args(["-V", "--target-env", api, "-o"])
