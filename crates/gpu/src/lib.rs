@@ -187,6 +187,9 @@ pub trait Backend {
     fn prefer_packed_attention(&self) -> bool {
         false
     }
+    fn prefer_masked_attention(&self) -> bool {
+        false
+    }
     /// SDPA over compact K/V with logical masked rows before each indicated
     /// compact key. Pairs are (offset, mask length), ordered and coalesced.
     #[allow(clippy::too_many_arguments)]

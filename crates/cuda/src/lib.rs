@@ -1227,6 +1227,9 @@ impl Backend for Cuda {
         }
         Ok(true)
     }
+    fn prefer_masked_attention(&self) -> bool {
+        self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
+    }
     #[allow(clippy::too_many_arguments)]
     fn masked_attention(
         &mut self,

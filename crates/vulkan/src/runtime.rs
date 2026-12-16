@@ -554,6 +554,9 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn prefer_masked_attention(&self) -> bool {
+        self.reference_schedule() && self.pipelines[MASKED] != vk::Pipeline::null()
+    }
     fn masked_attention(
         &mut self,
         out: Id,
