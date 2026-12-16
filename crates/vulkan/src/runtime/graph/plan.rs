@@ -82,11 +82,25 @@ pub(super) fn critical(nodes: &[Node], ranges: bool) -> usize {
 pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
     let mut iter = nodes.into_iter().peekable();
     let mut result = Vec::with_capacity(iter.len());
+    // Within this command buffer Q/K/V and gate can share an input pack.
+    // Never carry contents across replays, or past any write to either
+    // allocation. MLP_GATE, for example, reuses the same scratch buffer.
+    let mut pack: Option<(DescriptorBufferInfo, DescriptorBufferInfo, u32)> = None;
     while let Some(mut node) = iter.next() {
         if iter.peek().is_some_and(|next| node.can_fuse(next)) {
             let next = iter.next().unwrap();
             node.grid.constants[10] = 1;
             node.buffers[3] = next.buffers[0];
+        }
+        if node.grid.shader == crate::dispatch::PACK_ROWS {
+            let [dst, src, ..] = node.buffers;
+            let rows = node.grid.constants[0];
+            if pack.is_some_and(|(a, b, n)| same(dst, a) && same(src, b) && rows == n) {
+                continue;
+            }
+            pack = Some((dst, src, rows));
+        } else if pack.is_some_and(|(a, b, _)| node.writes(a) || node.writes(b)) {
+            pack = None;
         }
         result.push(node);
     }
@@ -153,6 +167,29 @@ mod tests {
         )
         .unwrap();
         Node { grid, buffers }
+    }
+    #[test]
+    fn pack_reuse_observes_aliases_and_rows() {
+        let pack = |rows| {
+            let mut n = map(2, 1, 2);
+            n.grid.shader = crate::dispatch::PACK_ROWS;
+            n.grid.constants[0] = rows;
+            n
+        };
+        let count = |nodes| {
+            fuse(nodes)
+                .iter()
+                .filter(|n| n.grid.shader == crate::dispatch::PACK_ROWS)
+                .count()
+        };
+        assert_eq!(count(vec![pack(1500), map(3, 2, 2), pack(1500)]), 1);
+        assert_eq!(count(vec![pack(1500), map(1, 2, 2), pack(1500)]), 2);
+        assert_eq!(count(vec![pack(1500), map(2, 3, 2), pack(1500)]), 2);
+        assert_eq!(
+            count(vec![pack(1500), map(3, 4, 2), map(1, 3, 11), pack(1500)]),
+            2
+        );
+        assert_eq!(count(vec![pack(1500), pack(3000)]), 2);
     }
     #[test]
     fn copy_hazards() {
