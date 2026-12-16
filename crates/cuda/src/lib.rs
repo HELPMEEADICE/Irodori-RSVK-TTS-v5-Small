@@ -145,6 +145,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "slice_rows",
         "mean",
         "row_norm",
+        "layer768",
         "rope",
         "softmax",
         "im2col",
@@ -181,6 +182,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16out"),
+        welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
         sm80: major >= 8,
         mixed: false,
         fp16: major < 8,
@@ -223,6 +225,7 @@ struct Cuda {
     packed: Option<(Id, usize)>,
     reuse_input: bool,
     bf16_output: bool,
+    welford: bool,
     sm80: bool,
     mixed: bool,
     fp16: bool,
@@ -944,19 +947,23 @@ impl Cuda {
                 } else {
                     self.fp(b, size(&[groups, d])?)?
                 };
-                launch!(
-                    self,
-                    "row_norm",
-                    size(&[rows, 32])?,
-                    y,
-                    x,
-                    w,
-                    rows as u32,
-                    d as u32,
-                    groups as u32,
-                    layer as u32,
-                    rounding
-                );
+                if self.welford && layer && d == 768 && groups == 1 && w != 0 {
+                    launch!(self, "layer768", rows * 256, y, x, w, rounding);
+                } else {
+                    launch!(
+                        self,
+                        "row_norm",
+                        size(&[rows, 32])?,
+                        y,
+                        x,
+                        w,
+                        rows as u32,
+                        d as u32,
+                        groups as u32,
+                        layer as u32,
+                        rounding
+                    );
+                }
             }
             Op::WeightNorm { rows, d } => {
                 let len = size(&[rows, d])?;

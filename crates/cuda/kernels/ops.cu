@@ -155,6 +155,52 @@ KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int g
     }
 }
 
+// ModernBERT's 768-wide LayerNorm. The first two warps each reduce
+// 256 values and the next two reduce 128, preserving ATen's row order.
+KERNEL layer768(float *y,const float *x,const float *w,int rounding) {
+    __shared__ float2 partial[4];
+    int tid=threadIdx.x, warp=tid/32;
+    int base=blockIdx.x*768+4*tid;
+    if(warp<4) {
+        float mu=0.f, m2=0.f;
+        #pragma unroll
+        for(int i=0;i<8;i++) {
+            if(i>=4 && warp>=2) break;
+            float a=x[base+512*(i/4)+i%4], shift=a-mu;
+            mu=__fmaf_rn(shift,1.f/(i+1),mu);
+            m2=__fmaf_rn(shift,a-mu,m2);
+        }
+        #pragma unroll
+        for(int dist=16;dist;dist/=2) {
+            float other=__shfl_down_sync(0xffffffff,mu,dist);
+            float sum=m2+__shfl_down_sync(0xffffffff,m2,dist);
+            float delta=mu-other;
+            m2=__fmaf_rn(delta*delta,(warp<2 ? 64.f : 32.f)/dist,sum);
+            mu=(mu+other)*.5f;
+        }
+        if(!(tid%32)) partial[warp]=make_float2(mu,m2);
+    }
+    __syncthreads();
+    if(tid<2) {
+        float2 a=partial[tid], b=partial[tid+2];
+        float d=a.x-b.x;
+        partial[tid]=make_float2(__fmaf_rn(2.f/3.f,a.x,b.x*(1.f/3.f)),
+            __fmaf_rn(d*d,256.f/3.f,a.y+b.y));
+    }
+    __syncthreads();
+    if(tid<192) {
+        float2 a=partial[0], b=partial[1];
+        float mu=(a.x+b.x)*.5f, d=a.x-b.x;
+        float variance=__fmaf_rn(d*d,192.f,a.y+b.y)/768.f;
+        float inv=rsqrtf(variance+1e-5f);
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            float v=((x[base+i]-mu)*inv)*w[4*tid+i];
+            y[base+i]=rounding ? round_mixed(rounding-1,v) : v;
+        }
+    }
+}
+
 KERNEL rope(float *y, const float *x, int length, int heads, int rot, float theta,
             int split, float start, float step,int fp16,int rounding) {
     INDEX;
