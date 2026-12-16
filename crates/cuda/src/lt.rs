@@ -23,6 +23,42 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
     // this range use the original direct BF16 projection path.
     let (tile, stages, splits) = match (n, k, rows) {
+        // Non-split ModernBERT and projector shapes from probe_text.py.
+        // Algorithm 21 also fixes the single-tile BF16 accumulation order.
+        (2304, 768, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (2304, 768, 17..=32) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (2304, 768, 33..=64) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0),
+        (2304, 768, 65..=128) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (2304, 768, 129..=160) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 0),
+        (2304, 768, 161..=192) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
+        (2304, 768, 193..=224) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_32x1, 0),
+        (2304, 768, 225..=256) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
+        (768, 768, 2..=3) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (768, 768, 4..=20) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (768, 768, 21..=160) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (768, 768, 161..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0),
+        (6144, 768, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (6144, 768, 17..=19) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_32x1, 0),
+        (6144, 768, 20..=32) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (6144, 768, 33..=38) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 0),
+        (6144, 768, 39..=49) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (6144, 768, 50..=64) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 0),
+        (6144, 768, 65..=256) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
+        (768, 3072, 161..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0),
+        (512, 768, 2..=5) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (512, 768, 6..=64) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (512, 768, 65..=224) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (512, 768, 225..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (1024, 768, 3..=48) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (1024, 768, 49..=96) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (1024, 768, 97..=128) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (1024, 768, 129..=192) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0),
+        (1024, 768, 193..=224) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
+        (1024, 768, 225..=256) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
+        (512, 1024, 2..=3) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (512, 1024, 4..=80) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (512, 1024, 81..=224) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (512, 1024, 225..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0),
         // ModernBERT MLP.Wo, with M determined by tokenizer output.
         (768, 3072, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 9),
         (768, 3072, 17..=29) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 2),
@@ -163,7 +199,10 @@ impl Velocity {
     }
 
     pub fn dit(&self, m: usize, n: usize, k: usize) -> bool {
-        self.dit && self.reference && (self.text || n != 768) && projection(m, n, k).is_some()
+        self.dit
+            && self.reference
+            && (self.text || (n >= 1280 && k >= 1280))
+            && projection(m, n, k).is_some()
     }
 
     pub fn new(reference: bool, mode: &str) -> Result<Self> {
