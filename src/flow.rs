@@ -211,6 +211,18 @@ enum BlockMod<'a> {
     Packed(&'a T, usize),
 }
 impl Device {
+    fn project_branches(&self, input: &T, parts: usize, op: impl Fn(&T) -> Result<T>) -> Result<T> {
+        if parts == 1 {
+            return op(input);
+        }
+        ensure!(parts > 0 && input.rows.is_multiple_of(parts), "CFG rows");
+        let rows = input.rows / parts;
+        let mut outputs = Vec::with_capacity(parts);
+        for j in 0..parts {
+            outputs.push(op(&self.range(input, j * rows, rows)?)?);
+        }
+        self.cat(&outputs.iter().collect::<Vec<_>>())
+    }
     fn contexts(&self, c: &Conditions, speaker_noise: Option<&T>) -> Result<Kv> {
         let mut layers = vec![];
         for i in 0..12 {
@@ -555,7 +567,12 @@ impl Device {
             && !self.profiling()
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
-        let batch_cfg = bf16_flag("IRO_BATCH_CFG");
+        // alternating_velocity evaluates its two branches separately. Keep
+        // the reference GEMM row count for attention, MLP and output alike.
+        let separate = s.cfg_guidance_mode == "alternating"
+            && self.dtype() == "bf16"
+            && std::env::var("IRO_ALTERNATING_SPLIT").as_deref() == Ok("1");
+        let batch_cfg = !separate && bf16_flag("IRO_BATCH_CFG");
         let direct_branch = self.direct_branch();
         let restore_gaps = reference && self.prefer_masked_attention();
         let widths = [
@@ -578,6 +595,7 @@ impl Device {
             }
             let branches = s.branches(c, pair[0] as f64, step);
             let count = 1 + branches.len();
+            let projections = if separate { count } else { 1 };
             self.dump(&format!("step_{step}"), &z)?;
             if let (Some(p), Some(cur)) = (&packed, &current) {
                 self.dispatch(
@@ -718,7 +736,15 @@ impl Device {
                     fused,
                 )?;
                 x = self.measured("mlp_branch", || {
-                    self.apply_mod(&x, &m, Some(&self.mlp(&self.adaln(&x, &m)?, &key)?))
+                    self.apply_mod(
+                        &x,
+                        &m,
+                        Some(
+                            &self.project_branches(&self.adaln(&x, &m)?, projections, |h| {
+                                self.mlp(h, &key)
+                            })?,
+                        ),
+                    )
                 })?;
                 if detail {
                     self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?;
@@ -729,7 +755,8 @@ impl Device {
             if detail {
                 self.dump("rf_out_norm", &normalized)?;
             }
-            let all = self.linear(&normalized, "out_proj")?;
+            let all =
+                self.project_branches(&normalized, projections, |h| self.linear(h, "out_proj"))?;
             drop(normalized);
             if detail {
                 self.dump("rf_out_proj", &all)?;
