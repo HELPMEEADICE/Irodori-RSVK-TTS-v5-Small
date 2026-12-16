@@ -353,6 +353,12 @@ macro_rules! launch {
 }
 
 impl Cuda {
+    fn supports_joint_k8(&self) -> bool {
+        self.sm120
+            && self.mixed
+            && !self.fp16
+            && (self.reference_flash || self.flash == Some("flash64_k8"))
+    }
     fn run_joint(&mut self, op: &Joint) -> Result<()> {
         const D: usize = 1280;
         self.stream.context().bind_to_thread()?;
@@ -944,6 +950,9 @@ impl Backend for Cuda {
         }
         Ok(true)
     }
+    fn prefer_joint_attention(&self) -> bool {
+        self.supports_joint_k8() && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1")
+    }
     #[allow(clippy::too_many_arguments)]
     fn joint_attention(
         &mut self,
@@ -956,11 +965,7 @@ impl Backend for Cuda {
         row_offset: usize,
         start: usize,
     ) -> Result<bool> {
-        if !(self.sm120
-            && self.mixed
-            && !self.fp16
-            && (self.reference_flash || self.flash == Some("flash64_k8")))
-        {
+        if !self.supports_joint_k8() {
             return Ok(false);
         }
         ensure!(
