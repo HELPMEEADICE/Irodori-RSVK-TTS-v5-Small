@@ -15,6 +15,8 @@ p.add_argument("--matrix", action="store_true")
 p.add_argument("--repeat", type=int, default=3)
 p.add_argument("--warmup", type=int, default=1)
 p.add_argument("--source", default="golden/fp32/audio.wav")
+p.add_argument("--models", type=Path, help="read-only model directory outside the package")
+p.add_argument("--out", type=Path, help="new directory for the HTTP case matrix")
 args = p.parse_args()
 env = os.environ.copy()
 env["PATH"] = os.pathsep.join([os.path.join(env["WINDIR"], "System32"), env["WINDIR"]])
@@ -28,8 +30,12 @@ url = "http://" + address
 exe = args.exe.resolve()
 client = requests.Session()
 client.trust_env = False
-proc = subprocess.Popen([exe, "serve", "--backend", args.backend, "--bind", address],
-                        env=env, cwd=exe.parent)
+cmd = [exe, "serve", "--backend", args.backend, "--bind", address]
+if args.models:
+    cmd.extend(["--models", args.models.resolve(strict=True)])
+if args.matrix and args.out and args.out.exists():
+    p.error("--out must be a new directory")
+proc = subprocess.Popen(cmd, env=env, cwd=exe.parent)
 try:
     for _ in range(240):
         if proc.poll() is not None:
@@ -47,7 +53,7 @@ try:
                         "--url", url, *options], check=True)
     run("check.py", "--repeat", str(args.repeat), "--warmup", str(args.warmup))
     if args.matrix:
-        run("cases.py", "--source", args.source, "--out", "golden/api-" + args.backend)
+        run("cases.py", "--source", args.source, "--out", args.out or "golden/api-" + args.backend)
 finally:
     if proc.poll() is None:
         client.post(url + "/control", json={"command": "exit"}, timeout=10).raise_for_status()
