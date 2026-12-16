@@ -246,7 +246,7 @@ impl Device {
         self.pool.borrow().stats.clone()
     }
     pub fn age_idle_buffers(&self) -> Result<()> {
-        if std::env::var("IRO_POOL_TRIM").as_deref() == Ok("1") {
+        if std::env::var("IRO_POOL_TRIM").map_or_else(|_| self.reference_schedule(), |s| s == "1") {
             self.pool.borrow_mut().next_request()?;
         }
         Ok(())
