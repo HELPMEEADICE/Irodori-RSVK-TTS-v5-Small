@@ -9,8 +9,7 @@ shared float W[16][65];
 
 float weight(uint i) {
     if(p[3]==0) return b[i];
-    uint packedWord=floatBitsToUint(b[i>>1]);
-    return uintBitsToFloat((i&1u)==0 ? packedWord<<16 : packedWord&0xffff0000u);
+    return readMixed(i);
 }
 void main(){
     uint m=p[0],n=p[1],k=p[2];
@@ -23,7 +22,7 @@ void main(){
     for(uint q=0;q<k;q+=16) {
         for(uint u=ty;u<32;u+=8) {
             float x=(tileRow+u<m && q+tx<k)?a[(tileRow+u)*k+q+tx]:0;
-            X[tx][u]=p[3]==0?x:uintBitsToFloat(bf16(x)<<16);
+            X[tx][u]=p[3]==0?x:roundMixed(x);
         }
         for(uint u=ty;u<64;u+=8) W[tx][u]=(tileCol+u<n && q+tx<k)?weight((tileCol+u)*k+q+tx):0;
         barrier();
@@ -40,7 +39,7 @@ void main(){
         for(uint r=0;r<4;r++) {
             uint row=tileRow+ty+8*r;
             float z=acc[r][j]+bias;
-            if(row<m) y[row*n+col]=p[5]!=0?uintBitsToFloat(bf16(z)<<16):z;
+            if(row<m) y[row*n+col]=p[5]!=0?roundMixed(z):z;
         }
     }
 }

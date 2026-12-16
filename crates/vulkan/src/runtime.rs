@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, SHADERS},
+    dispatch::{Grid, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -34,6 +34,7 @@ struct Vulkan {
     pending: usize,
     failed: bool,
     round_linear: bool,
+    fp16: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -116,6 +117,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             pending: 0,
             failed: false,
             round_linear: false,
+            fp16: false,
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -218,6 +220,10 @@ impl Vulkan {
             .chain(self.adapter.mma.then_some(super::coop::SHADER))
             .enumerate()
         {
+            if i == SHUFFLE && !self.adapter.shuffle {
+                self.pipelines.push(vk::Pipeline::null());
+                continue;
+            }
             let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
@@ -230,6 +236,11 @@ impl Vulkan {
                 .layout(self.layout);
             let pipeline = d.create_compute_pipelines(self.cache, &[info], None);
             d.destroy_shader_module(module, None);
+            if i == SHUFFLE && pipeline.is_err() {
+                self.adapter.shuffle = false;
+                self.pipelines.push(vk::Pipeline::null());
+                continue;
+            }
             if i == SHADERS.len() && pipeline.is_err() {
                 self.adapter.mma = false;
                 break;
@@ -266,6 +277,22 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn set_fp16(&mut self) -> Result<()> {
+        ensure!(
+            self.arena.is_empty(),
+            "set precision before allocating Vulkan weights"
+        );
+        self.fp16 = true;
+        self.round_linear = true;
+        Ok(())
+    }
+    fn mixed_dtype(&self) -> &'static str {
+        if self.fp16 {
+            "fp16"
+        } else {
+            "bf16"
+        }
+    }
     fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()> {
         let y = self.arena.view(out)?;
         ensure!(len <= y.range as usize / 4, "undersized noise buffer");
@@ -449,6 +476,13 @@ impl Backend for Vulkan {
             bytes[3] = 0;
         }
         let mut grid = Grid::for_op(op, bytes)?;
+        grid.constants[9] = self.fp16 as u32;
+        if let Op::Attn { rows, .. } = op {
+            if self.adapter.shuffle {
+                grid.shader = SHUFFLE;
+                grid.groups[0] = rows.div_ceil(32) as u32;
+            }
+        }
         if matches!(op, Op::Map { .. } | Op::Rope { split: true, .. }) {
             grid.constants[8] = self.round_linear as u32;
         }
@@ -460,7 +494,13 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
-            if self.adapter.mma && m > 1 && n % 64 == 0 && k % 16 == 0 && m.div_ceil(32) <= 65535 {
+            if !self.fp16
+                && self.adapter.mma
+                && m > 1
+                && n % 64 == 0
+                && k % 16 == 0
+                && m.div_ceil(32) <= 65535
+            {
                 grid.shader = SHADERS.len();
                 grid.groups = [(n / 64) as u32, m.div_ceil(32) as u32, 1];
             }

@@ -47,7 +47,7 @@ fn decode_wav(path: &Path) -> Result<(Vec<f32>, usize)> {
     let mut mono = Vec::new();
     let mut push = |i: usize, sample: f32| -> Result<()> {
         ensure!(sample.is_finite(), "nonfinite reference sample");
-        if i % channels == 0 {
+        if i.is_multiple_of(channels) {
             mono.push(0.);
         }
         mono[i / channels] += sample;

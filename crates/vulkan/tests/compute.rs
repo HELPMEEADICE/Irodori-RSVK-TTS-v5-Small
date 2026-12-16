@@ -108,6 +108,33 @@ fn compute() -> Result<()> {
         scale: 1.,
     };
     assert!(!g.graph_replay()?);
+    let rounded = g.alloc(32)?;
+    let shift = Op::Map {
+        len: 8,
+        d: 8,
+        kind: 9,
+        scale: 0.128,
+    };
+    let convert = Op::Map {
+        len: 8,
+        d: 8,
+        kind: 11,
+        scale: 1.,
+    };
+    g.graph_begin();
+    g.run(shift, rhs, lhs, 0, 0)?;
+    g.run(convert, rounded, rhs, 0, 0)?;
+    g.graph_end()?;
+    g.upload(lhs, bytemuck::cast_slice(&[0.25f32; 8]))?;
+    assert!(g.graph_replay()?);
+    let mut tmp = [0f32; 8];
+    g.download(rhs, bytemuck::cast_slice_mut(&mut tmp))?;
+    assert_eq!(tmp, [0.25 + 0.128; 8]);
+    g.download(rounded, bytemuck::cast_slice_mut(&mut tmp))?;
+    assert_eq!(tmp, [bf(0.25 + 0.128); 8]);
+    g.free(rounded)?;
+    assert!(!g.graph_replay()?);
+    g.upload(lhs, bytemuck::cast_slice(&[0f32; 8]))?;
     for _ in 0..2 {
         g.graph_begin();
         g.run(add, rhs, lhs, 0, 0)?;
@@ -458,5 +485,64 @@ fn compute() -> Result<()> {
         &[],
         &[2., 8., 10., 7.],
     )?;
+    g.set_bf16(true);
+    g.set_fp16()?;
+    assert_eq!(g.mixed_dtype(), "fp16");
+    let tiny = 2f32.powi(-24);
+    check(
+        g,
+        Op::Map {
+            len: 6,
+            d: 6,
+            kind: 11,
+            scale: 1.,
+        },
+        &[tiny * 0.5, tiny, tiny * 1.5, tiny * 2.5, 65504., -65504.],
+        &[],
+        &[],
+        &[0., tiny, tiny * 2., tiny * 2., 65504., -65504.],
+    )?;
+    check(
+        g,
+        Op::Map {
+            len: 4,
+            d: 4,
+            kind: 11,
+            scale: 1.,
+        },
+        &[1.0008, -1.001, 7.997, 0.25],
+        &[],
+        &[],
+        &[1. + 1. / 1024., -1. - 1. / 1024., 8. - 1. / 256., 0.25],
+    )?;
+    let x = [1f32, -2., 0.25, 0.];
+    let id = g.alloc(16)?;
+    let w = g.alloc(8)?;
+    g.upload(id, bytemuck::cast_slice(&x))?;
+    g.run(Op::Pack { len: 4 }, w, id, 0, 0)?;
+    let mut packed = [0u16; 4];
+    g.download(w, bytemuck::cast_slice_mut(&mut packed))?;
+    assert_eq!(packed, [0x3c00, 0xc000, 0x3400, 0x0000]);
+    let y = g.alloc(16)?;
+    for m in [1, 2] {
+        g.run(
+            Op::Linear {
+                m,
+                n: 2,
+                k: 2,
+                bf16: true,
+            },
+            y,
+            id,
+            w,
+            0,
+        )?;
+        let mut p = vec![0f32; 2 * m];
+        g.download(y, bytemuck::cast_slice_mut(&mut p))?;
+        assert_eq!(&p, &[5., 0.25, 0.25, 0.0625][..2 * m]);
+    }
+    for handle in [id, w, y] {
+        g.free(handle)?;
+    }
     Ok(())
 }

@@ -1,13 +1,15 @@
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
-pub const SHADERS: [&[u8]; 6] = [
+pub const SHUFFLE: usize = 6;
+pub const SHADERS: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv7.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_sg.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -18,6 +20,20 @@ pub struct Grid {
 fn split(n: usize) -> [usize; 2] {
     let y = n.div_ceil(65535).max(1);
     [n.div_ceil(y), y]
+}
+
+// The shader indices are 32-bit. Check products before any shape is
+// flattened, including the products used solely for bounds checks.
+fn elements(dims: &[usize]) -> Result<usize> {
+    let mut len = 1usize;
+    for &d in dims {
+        ensure!(
+            d > 0 && d <= u32::MAX as usize / len,
+            "invalid Vulkan shape {dims:?}"
+        );
+        len *= d;
+    }
+    Ok(len)
 }
 
 impl Grid {
@@ -61,10 +77,11 @@ impl Grid {
         };
         match op {
             Linear { m, n, k, bf16 } => {
+                let weights = elements(&[k, n])?;
                 check(
-                    m * n,
-                    m * k,
-                    if bf16 { (k * n).div_ceil(2) } else { k * n },
+                    elements(&[m, n])?,
+                    elements(&[m, k])?,
+                    if bf16 { weights.div_ceil(2) } else { weights },
                     if c > 0 { n } else { 0 },
                 )?;
                 if n == 1 || m == 1 {
@@ -84,12 +101,9 @@ impl Grid {
                 heads,
                 window,
             } => {
-                check(
-                    rows * heads * 64,
-                    rows * heads * 64,
-                    keys * heads * 64,
-                    keys * heads * 64,
-                )?;
+                let q = elements(&[rows, heads, 64])?;
+                let kv = elements(&[keys, heads, 64])?;
+                check(q, q, kv, kv)?;
                 Self::new(
                     3,
                     [rows.div_ceil(16), heads, 1],
@@ -103,11 +117,13 @@ impl Grid {
                 layer,
             } => {
                 ensure!(groups > 0 && d > 0, "invalid norm");
-                check(rows * d, rows * d, if b > 0 { groups * d } else { 0 }, 0)?;
+                let len = elements(&[rows, d])?;
+                check(len, len, if b > 0 { elements(&[groups, d])? } else { 0 }, 0)?;
                 Self::norm(&[rows, d, groups, layer as usize, (b > 0) as usize])
             }
             WeightNorm { rows, d } => {
-                check(rows * d, rows * d, rows, 0)?;
+                let len = elements(&[rows, d])?;
+                check(len, len, rows, 0)?;
                 Self::norm(&[rows, d, 1, 2])
             }
             Map {
@@ -134,7 +150,7 @@ impl Grid {
                 Self::element(&[1, len.div_ceil(2), len])
             }
             Gather { rows, d } => {
-                check(rows * d, d, rows, 0)?;
+                check(elements(&[rows, d])?, d, rows, 0)?;
                 Self::element(&[2, rows * d, d])
             }
             Slice {
@@ -143,11 +159,14 @@ impl Grid {
                 start,
                 d,
             } => {
-                check(rows * d, rows.saturating_sub(1) * stride + start + d, 0, 0)?;
+                let len = elements(&[rows, d])?;
+                let input = elements(&[rows, stride])?;
+                ensure!(start <= stride && d <= stride - start, "invalid slice");
+                check(len, input - stride + start + d, 0, 0)?;
                 Self::element(&[3, rows * d, d, stride, start])
             }
             Copy { src, dst, len } => {
-                check(dst + len, src + len, 0, 0)?;
+                check(dst.saturating_add(len), src.saturating_add(len), 0, 0)?;
                 Self::element(&[4, len, src, dst])
             }
             Rope {
@@ -159,7 +178,8 @@ impl Grid {
                 start,
                 step,
             } => {
-                check(rows * heads * 64, rows * heads * 64, 0, 0)?;
+                let len = elements(&[rows, heads, 64])?;
+                check(len, len, 0, 0)?;
                 Self::element(&[
                     5,
                     rows * heads * 32,
@@ -172,7 +192,7 @@ impl Grid {
                 ])
             }
             Mean { rows, d } => {
-                check(d, rows * d, 0, 0)?;
+                check(d, elements(&[rows, d])?, 0, 0)?;
                 Self::element(&[6, d, d, rows])
             }
             Im2col {
@@ -184,7 +204,12 @@ impl Grid {
                 pad,
                 dilation,
             } => {
-                check(rows * channels * k, input * channels, 0, 0)?;
+                check(
+                    elements(&[rows, channels, k])?,
+                    elements(&[input, channels])?,
+                    0,
+                    0,
+                )?;
                 Self::element(&[
                     7,
                     rows * channels * k,
@@ -204,12 +229,18 @@ impl Grid {
                 stride,
                 pad,
             } => {
-                ensure!(stride > 0, "invalid stride");
-                check(rows * channels, input * channels * k, 0, 0)?;
+                ensure!(stride > 0 && stride <= i32::MAX as usize, "invalid stride");
+                check(
+                    elements(&[rows, channels])?,
+                    elements(&[input, channels, k])?,
+                    0,
+                    0,
+                )?;
                 Self::element(&[8, rows * channels, channels, input, k, stride, pad])
             }
             Transpose { rows, d } => {
-                check(rows * d, rows * d, 0, 0)?;
+                let len = elements(&[rows, d])?;
+                check(len, len, 0, 0)?;
                 Self::element(&[9, rows * d, d, rows])
             }
         }
@@ -239,4 +270,33 @@ fn oversized_grid() {
         [24, 92, 0, 0]
     )
     .is_err());
+}
+
+#[test]
+fn overflow_is_rejected() {
+    for op in [
+        Op::Copy {
+            src: usize::MAX,
+            dst: 0,
+            len: 10,
+        },
+        Op::Attn {
+            rows: usize::MAX,
+            keys: 1,
+            heads: 8,
+            window: 0,
+        },
+        Op::Linear {
+            m: 8,
+            n: usize::MAX,
+            k: 32,
+            bf16: true,
+        },
+        Op::Transpose {
+            rows: 1 << 28,
+            d: 16,
+        },
+    ] {
+        assert!(Grid::for_op(op, [4096; 4]).is_err());
+    }
 }

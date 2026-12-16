@@ -65,7 +65,7 @@ impl Sampling {
         let step = 1. / n as f32;
         let times: Vec<_> = (0..=n)
             .map(|i| {
-                let mut u = if i < (n + 1) / 2 {
+                let mut u = if i < n.div_ceil(2) {
                     i as f32 * step
                 } else {
                     (-(n as f32 - i as f32)).mul_add(step, 1.)
@@ -213,10 +213,50 @@ impl Device {
         )?;
         self.round(self.map(&h, 8, Some(&m.scale), Some(&m.shift), 1.)?)
     }
+    // Layout [layer, sublayer, shift|scale|gate, step, channel].
+    // Only the most recent schedule survives a request. Slice selects all
+    // 72 vectors with a single dispatch before replaying the captured graph.
+    fn precompute_modulations(&self, table: &T, schedule: &[f32]) -> Result<T> {
+        if let Some((times, m)) = &*self.schedule_cache.borrow() {
+            if times == schedule {
+                return Ok(m.clone());
+            }
+        }
+        self.schedule_cache.borrow_mut().take();
+        let packed = self.empty(72, table.rows * 1280)?;
+        let mut offset = 0;
+        for i in 0..12 {
+            for name in ["attention", "mlp"] {
+                let m = self.modulation(table, &format!("blocks.{i}.{name}_adaln"))?;
+                for v in [m.shift, m.scale, m.gate] {
+                    self.copy(&packed, &v, 0, offset, v.len())?;
+                    offset += v.len();
+                }
+            }
+        }
+        *self.schedule_cache.borrow_mut() = Some((schedule.to_vec(), packed.clone()));
+        Ok(packed)
+    }
+    fn block_mod(&self, packed: Option<&T>, index: usize, time: &T, p: &str) -> Result<Mod> {
+        match packed {
+            Some(x) => Ok(Mod {
+                shift: self.range(x, index, 1)?,
+                scale: self.range(x, index + 1, 1)?,
+                gate: self.range(x, index + 2, 1)?,
+            }),
+            None => self.modulation(time, p),
+        }
+    }
     pub fn flow(&self, c: &Conditions, noise: &T, s: &Sampling) -> Result<T> {
         let ts = s.schedule()?;
         let kv = self.contexts(c)?;
         let table = self.time_table(&ts[..s.num_steps])?;
+        let packed = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
+            Some(self.precompute_modulations(&table, &ts)?)
+        } else {
+            None
+        };
+        let current = packed.as_ref().map(|_| self.empty(72, 1280)).transpose()?;
         let mut z = self.round(self.range(noise, 0, noise.rows)?)?;
         self.dump("noise", &z)?;
         if let Some(factor) = s.truncation_factor {
@@ -232,7 +272,23 @@ impl Device {
             let branches = s.branches(c, pair[0] as f64, step);
             let count = 1 + branches.len();
             self.dump(&format!("step_{step}"), &z)?;
-            self.copy(&time, &table, step * 3840, 0, 3840)?;
+            if let (Some(p), Some(cur)) = (&packed, &current) {
+                self.dispatch(
+                    Op::Slice {
+                        rows: 72,
+                        stride: p.d,
+                        start: step * 1280,
+                        d: 1280,
+                    },
+                    cur,
+                    p,
+                    None,
+                    None,
+                )?;
+            }
+            if packed.is_none() || step == 0 {
+                self.copy(&time, &table, step * 3840, 0, 3840)?;
+            }
             self.copy(&dt, &deltas, step, 0, 1)?;
             if graph && recorded.as_ref() == Some(&branches) && self.replay()? {
                 continue;
@@ -253,7 +309,12 @@ impl Device {
             };
             for (i, ctx) in kv.iter().enumerate() {
                 let key = format!("blocks.{i}");
-                let m = self.modulation(&time, &format!("{key}.attention_adaln"))?;
+                let m = self.block_mod(
+                    current.as_ref(),
+                    6 * i,
+                    &time,
+                    &format!("{key}.attention_adaln"),
+                )?;
                 let h = self.adaln(&x, &m)?;
                 let mut a = vec![];
                 for j in 0..count {
@@ -282,7 +343,12 @@ impl Device {
                     self.cat(&a.iter().collect::<Vec<_>>())?
                 };
                 x = self.gated(&x, &m.gate, &att)?;
-                let m = self.modulation(&time, &format!("{key}.mlp_adaln"))?;
+                let m = self.block_mod(
+                    current.as_ref(),
+                    6 * i + 3,
+                    &time,
+                    &format!("{key}.mlp_adaln"),
+                )?;
                 x = self.gated(&x, &m.gate, &self.mlp(&self.adaln(&x, &m)?, &key)?)?;
                 if step == 0 && self.trace.is_some() {
                     self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?

@@ -127,6 +127,9 @@ pub struct Arena {
 }
 
 impl Arena {
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
     pub fn alloc(
         &mut self,
         device: &Device,

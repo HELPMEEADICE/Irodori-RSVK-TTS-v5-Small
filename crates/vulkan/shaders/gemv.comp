@@ -15,9 +15,7 @@ void main() {
             float v=a[row*k+j];
             uint i=col*k+j;
             if(p[3]!=0) {
-                uint word=floatBitsToUint(b[i>>1]);
-                float w=uintBitsToFloat((i&1u)==0?word<<16:word&0xffff0000u);
-                sum=fma(uintBitsToFloat(bf16(v)<<16),w,sum);
+                sum=fma(roundMixed(v),readMixed(i),sum);
             } else {
                 sum=fma(v,b[i],sum);
             }
@@ -31,6 +29,6 @@ void main() {
     }
     if(x==0 && row<m && col<n) {
         float z=sums[r][0]+(p[4]==0?0.:c[col]);
-        y[id]=p[5]!=0?uintBitsToFloat(bf16(z)<<16):z;
+        y[id]=p[5]!=0?roundMixed(z):z;
     }
 }

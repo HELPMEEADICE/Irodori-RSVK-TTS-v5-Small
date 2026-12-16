@@ -1,4 +1,4 @@
-// Header-free NVRTC source. Every input and output except pack_bf16 is FP32,
+// Header-free NVRTC source. Every input and output except packing/unpacking is FP32,
 // with matching intermediate rounding handled by explicit round operations.
 #define KERNEL extern "C" __global__ void
 #define INDEX int i = blockDim.x * blockIdx.x + threadIdx.x; if(i >= length) return
@@ -13,25 +13,33 @@ __device__ __forceinline__ unsigned short to_bf(float v) {
 #endif
 }
 
-KERNEL pack_bf16(unsigned short *y, const float *x, int length) {
-    INDEX;
-    y[i] = to_bf(x[i]);
+__device__ __forceinline__ unsigned short pack_value(float x,int fp16) {
+    if (!fp16) return to_bf(x);
+    unsigned short bits;
+    asm("cvt.rn.f16.f32 %0,%1;" : "=h"(bits) : "f"(x));
+    return bits;
 }
-KERNEL unpack_bf16(float *y,const unsigned short *x,int length) {
+__device__ __forceinline__ float unpack_value(unsigned short bits,int fp16) {
+    if (!fp16) return __uint_as_float((unsigned)bits<<16);
+    float y;
+    asm("cvt.f32.f16 %0,%1;" : "=f"(y) : "h"(bits));
+    return y;
+}
+KERNEL pack16(unsigned short *y, const float *x, int length,int fp16) {
     INDEX;
-    y[i]=__uint_as_float((unsigned)x[i]<<16);
+    y[i] = pack_value(x[i],fp16);
 }
 
-__device__ __forceinline__ float round_bf(float x) {
-    return __uint_as_float((unsigned)to_bf(x)<<16);
+__device__ __forceinline__ float round_mixed(int fp16,float x) {
+    return unpack_value(pack_value(x,fp16),fp16);
 }
-KERNEL bias_round(float *y, const float *bias, int length, int d) {
+KERNEL bias_round(float *y, const float *bias, int length, int d,int fp16) {
     INDEX;
-    y[i]=round_bf(bias ? y[i]+bias[i%d] : y[i]);
+    y[i]=round_mixed(fp16,bias ? y[i]+bias[i%d] : y[i]);
 }
 
 KERNEL point(float *y, const float *x, const float *b, const float *c,
-             int length, int d, int op, float scale) {
+             int length, int d, int op, float scale,int fp16) {
     INDEX;
     float v=x[i], w;
     switch(op) {
@@ -49,13 +57,13 @@ KERNEL point(float *y, const float *x, const float *b, const float *c,
         case 8: v = v*b[i%d]+c[i%d]; break;
         case 9: v += scale; break;
         case 10: v *= scale; break;
-        case 11: v = round_bf(v); break;
+        case 11: v = round_mixed(fp16,v); break;
         case 12: v = v > 20.f ? v : log1pf(expf(v)); break;
         case 13: v = expf(fmaxf(-3.f,fminf(v,3.f))); break;
         // The reference rounds gated activations before multiplying.
-        case 103: v = round_bf(v/(1.f+expf(-v)))*b[i%d]; break;
-        case 104: v = round_bf((0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
-        case 105: v *= round_bf(1.f/(1.f+expf(-b[i%d]))); break;
+        case 103: v = round_mixed(fp16,v/(1.f+expf(-v)))*b[i%d]; break;
+        case 104: v = round_mixed(fp16,(0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
+        case 105: v *= round_mixed(fp16,1.f/(1.f+expf(-b[i%d]))); break;
     }
     y[i]=v;
 }
@@ -126,7 +134,7 @@ KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int g
 }
 
 KERNEL rope(float *y, const float *x, int length, int heads, int rot, float theta,
-            int split, float start, float step) {
+            int split, float start, float step,int fp16) {
     INDEX;
     int head=i/32%heads, lane=i%32, t=i/32/heads;
     int a=(i/32)*64+(split ? lane : lane*2);
@@ -134,13 +142,13 @@ KERNEL rope(float *y, const float *x, int length, int heads, int rot, float thet
     float u=x[a],v=x[b];
     if(head<rot) {
         // ModernBERT stores inv_freq as a floating module buffer. During
-        // mixed-precision loading that buffer becomes BF16; the trigonometric
+        // mixed-precision loading that buffer becomes low precision; the trigonometric
         // outputs are also rounded before the FP32 complex multiply.
         float f=powf(theta,-lane/32.f);
-        if(split==2) f=round_bf(f);
+        if(split==2) f=round_mixed(fp16,f);
         float angle=(start+step*t)*f;
         float c=cosf(angle),s=sinf(angle);
-        if(split==2){ c=round_bf(c); s=round_bf(s); }
+        if(split==2){ c=round_mixed(fp16,c); s=round_mixed(fp16,s); }
         y[a]=u*c-v*s; y[b]=u*s+v*c;
     } else { y[a]=u; y[b]=v; }
 }

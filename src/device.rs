@@ -113,6 +113,7 @@ pub struct Device {
     pub main: Weights,
     pub codec: Weights,
     cache: RefCell<HashMap<String, T>>,
+    pub schedule_cache: RefCell<Option<(Vec<f32>, T)>>,
     pub bf: bool,
     pub trace: Option<PathBuf>,
 }
@@ -141,6 +142,7 @@ impl Device {
             main,
             codec,
             cache: Default::default(),
+            schedule_cache: Default::default(),
             pool: Rc::new(RefCell::new(Pool {
                 backend,
                 idle: vec![],
@@ -205,7 +207,14 @@ impl Device {
         }
         Ok(())
     }
-    fn dispatch(&self, op: Op, out: &T, a: &T, b: Option<&T>, c: Option<&T>) -> Result<()> {
+    pub(crate) fn dispatch(
+        &self,
+        op: Op,
+        out: &T,
+        a: &T,
+        b: Option<&T>,
+        c: Option<&T>,
+    ) -> Result<()> {
         let mut p = self.pool.borrow_mut();
         p.stats.dispatches += 1;
         p.backend
@@ -331,7 +340,7 @@ impl Device {
     pub fn map(&self, a: &T, kind: u32, b: Option<&T>, c: Option<&T>, scale: f32) -> Result<T> {
         let d = b.map_or(a.len(), T::len);
         ensure!(
-            a.len() % d == 0 && c.is_none_or(|v| v.len() == d),
+            a.len().is_multiple_of(d) && c.is_none_or(|v| v.len() == d),
             "map shape"
         );
         self.op(

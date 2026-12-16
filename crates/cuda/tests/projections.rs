@@ -25,9 +25,9 @@ fn shared_input() -> Result<()> {
         &[(123, 1280, 1280, 4), (77, 3680, 1280, 2)]
     };
     let mut golden = Vec::new();
-    for (reuse, narrow) in [(0, 0), (1, 0), (1, 1)] {
+    std::env::set_var("IRO_CUDA_FLASH", "0");
+    for reuse in [0, 1] {
         std::env::set_var("IRO_CUDA_REUSE_X", reuse.to_string());
-        std::env::set_var("IRO_CUDA_BF16_OUT", narrow.to_string());
         let mut gpu = iro_cuda::open(0)?;
         let g = &mut *gpu;
         g.set_bf16(true);
@@ -78,7 +78,7 @@ fn shared_input() -> Result<()> {
                 }
                 g.sync()?;
                 eprintln!(
-                    "reuse={reuse} narrow={narrow} m={m} n={n} k={k} count={count} ms={:.5}",
+                    "reuse={reuse} m={m} n={n} k={k} count={count} ms={:.5}",
                     start.elapsed().as_secs_f64() * 50.
                 );
             }
@@ -94,7 +94,7 @@ fn shared_input() -> Result<()> {
                     .zip(golden[i].as_chunks::<4>().0)
                     .filter(|(a, b)| a != b)
                     .count();
-                eprintln!("reuse={reuse} narrow={narrow} different={diff} / {}", m * n);
+                eprintln!("reuse={reuse} different={diff} / {}", m * n);
                 assert_eq!(diff, 0);
             }
             // Replacing input bytes or dispatching a writer to a cached source
@@ -105,6 +105,51 @@ fn shared_input() -> Result<()> {
                 k,
                 bf16: true,
             };
+            g.run(linear, y, x, w, 0)?;
+            // The reference attention path reuses the same scratch even
+            // without growing it. A stale packed X would lose its first pair.
+            g.run(
+                Op::Attn {
+                    rows: 1,
+                    keys: 1,
+                    heads: 1,
+                    window: 0,
+                },
+                y,
+                x,
+                a,
+                a,
+            )?;
+            g.run(linear, y, x, w, 0)?;
+            let mut after = [0u8; 64];
+            g.download(y, &mut after)?;
+            assert_eq!(after, &golden[i][..64]);
+            g.run(
+                Op::Map {
+                    len: m * k,
+                    d: m * k,
+                    kind: 10,
+                    scale: 0.,
+                },
+                x,
+                a,
+                0,
+                0,
+            )?;
+            g.run(linear, y, x, w, 0)?;
+            g.download(y, &mut after)?;
+            assert_eq!(after, [0u8; 64]);
+            g.run(
+                Op::Copy {
+                    src: 0,
+                    dst: 0,
+                    len: m * k,
+                },
+                x,
+                a,
+                0,
+                0,
+            )?;
             g.run(linear, y, x, w, 0)?;
             g.upload(x, &vec![0u8; m * k * 4])?;
             g.run(linear, y, x, w, 0)?;

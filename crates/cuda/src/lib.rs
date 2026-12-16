@@ -8,7 +8,7 @@ use cudarc::{
             cublasComputeType_t::CUBLAS_COMPUTE_32F,
             cublasGemmAlgo_t,
             cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T},
-            cudaDataType::{CUDA_R_16BF, CUDA_R_32F},
+            cudaDataType::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F},
         },
         CudaBlas,
     },
@@ -131,8 +131,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let module = ctx.load_module(ptx)?;
     let mut f = HashMap::new();
     for name in [
-        "pack_bf16",
-        "unpack_bf16",
+        "pack16",
         "bias_round",
         "point",
         "gather",
@@ -164,9 +163,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         scratch: None,
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
-        narrow_output: std::env::var("IRO_CUDA_BF16_OUT").as_deref() == Ok("1"),
         sm80: major >= 8,
-        bf16: false,
+        mixed: false,
+        fp16: major < 8,
         flash: std::env::var("IRO_CUDA_FLASH").as_deref() == Ok("1"),
         conv7: match std::env::var("IRO_CUDA_CONV7").as_deref() {
             Ok("0") => Some(false),
@@ -196,9 +195,9 @@ struct Cuda {
     // writing its source ID, reusing scratch, or changing graph execution.
     packed: Option<(Id, usize)>,
     reuse_input: bool,
-    narrow_output: bool,
     sm80: bool,
-    bf16: bool,
+    mixed: bool,
+    fp16: bool,
     flash: bool,
     conv7: Option<bool>,
 }
@@ -372,7 +371,7 @@ impl Cuda {
         heads: usize,
         window: usize,
     ) -> Result<()> {
-        if self.bf16 && self.sm80 && self.flash && heads <= 65535 {
+        if self.mixed && self.sm80 && !self.fp16 && self.flash && heads <= 65535 {
             let cfg = LaunchConfig {
                 grid_dim: ((rows as u32).div_ceil(64), heads as u32, 1),
                 block_dim: (128, 1, 1),
@@ -557,14 +556,30 @@ impl Backend for Cuda {
         }
         Ok(false)
     }
+    fn set_fp16(&mut self) -> Result<()> {
+        ensure!(
+            self.mem.iter().all(Option::is_none),
+            "select FP16 before allocating CUDA buffers"
+        );
+        self.set_bf16(true);
+        self.fp16 = true;
+        Ok(())
+    }
+    fn mixed_dtype(&self) -> &'static str {
+        if self.fp16 {
+            "fp16"
+        } else {
+            "bf16"
+        }
+    }
     fn set_bf16(&mut self, enabled: bool) {
         self.packed = None;
         self.graph = None;
         self.recording = None;
-        self.bf16 = enabled;
+        self.mixed = enabled;
     }
     fn linear_round_fused(&self) -> bool {
-        self.bf16
+        self.mixed
     }
     fn alloc(&mut self, bytes: usize) -> Result<Id> {
         ensure!(
@@ -636,28 +651,21 @@ impl Backend for Cuda {
                 let mut x = self.fp(a, xlen)?;
                 let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
-                let input_bytes = (xlen * 2).next_multiple_of(256);
-                let narrow = self.bf16
-                    && bf16
-                    && self.narrow_output
-                    && bias == 0
-                    && input_bytes + len * 2 <= 64 << 20;
-                let mut dst = y;
                 let dt = if bf16 {
-                    ensure!(self.sm80, "BF16 GEMM requires SM80+");
-                    let tmp = self.workspace(input_bytes + if narrow { len * 2 } else { 0 })?;
+                    let tmp = self.workspace(xlen * 2)?;
                     if self.packed != Some((a, xlen)) {
                         self.packed = None;
-                        launch!(self, "pack_bf16", xlen, tmp, x, xlen as u32);
+                        launch!(self, "pack16", xlen, tmp, x, xlen as u32, self.fp16 as u32);
                         if self.reuse_input {
                             self.packed = Some((a, xlen));
                         }
                     }
                     x = tmp;
-                    if narrow {
-                        dst = tmp + input_bytes as u64;
+                    if self.fp16 {
+                        CUDA_R_16F
+                    } else {
+                        CUDA_R_16BF
                     }
-                    CUDA_R_16BF
                 } else {
                     CUDA_R_32F
                 };
@@ -678,25 +686,35 @@ impl Backend for Cuda {
                         dt,
                         k as i32,
                         (&0f32 as *const f32).cast(),
-                        dst as _,
-                        if narrow { CUDA_R_16BF } else { CUDA_R_32F },
+                        y as _,
+                        CUDA_R_32F,
                         n as i32,
                         CUBLAS_COMPUTE_32F,
                         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                     )?;
                 }
-                if narrow {
-                    launch!(self, "unpack_bf16", len, y, dst, len as u32);
-                } else if self.bf16 && bf16 {
-                    launch!(self, "bias_round", len, y, bias, len as u32, n as u32);
+                if self.mixed && bf16 {
+                    launch!(
+                        self,
+                        "bias_round",
+                        len,
+                        y,
+                        bias,
+                        len as u32,
+                        n as u32,
+                        self.fp16 as u32
+                    );
                 } else if bias != 0 {
-                    launch!(self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32);
+                    launch!(
+                        self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32,
+                        0u32
+                    );
                 }
             }
             Op::Pack { len } => {
                 let x = self.fp(a, size(&[len])?)?;
                 let y = self.ptr(out, len * 2)?;
-                launch!(self, "pack_bf16", len, y, x, len as u32);
+                launch!(self, "pack16", len, y, x, len as u32, self.fp16 as u32);
             }
             Op::Gather { rows, d } => {
                 let len = size(&[rows, d])?;
@@ -817,13 +835,14 @@ impl Backend for Cuda {
                     heads as u32,
                     rot as u32,
                     theta,
-                    if split && self.bf16 {
+                    if split && self.mixed {
                         2u32
                     } else {
                         split as u32
                     },
                     start,
-                    step
+                    step,
+                    self.fp16 as u32
                 );
             }
             Op::Attn {
@@ -860,12 +879,25 @@ impl Backend for Cuda {
                     0
                 };
                 let z = if kind == 8 { self.fp(c, d)? } else { 0 };
-                let code = if self.bf16 && matches!(kind, 3..=5) {
+                let code = if self.mixed && matches!(kind, 3..=5) {
                     kind + 100
                 } else {
                     kind
                 };
-                launch!(self, "point", len, y, x, w, z, len as u32, d as u32, code, scale);
+                launch!(
+                    self,
+                    "point",
+                    len,
+                    y,
+                    x,
+                    w,
+                    z,
+                    len as u32,
+                    d as u32,
+                    code,
+                    scale,
+                    self.fp16 as u32
+                );
             }
             Op::Mean { rows, d } => {
                 let x = self.fp(a, size(&[rows, d])?)?;

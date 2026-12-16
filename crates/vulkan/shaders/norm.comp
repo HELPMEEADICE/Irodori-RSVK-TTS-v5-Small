@@ -35,6 +35,6 @@ void main(){
     float factor=weight ? b[row]*inversesqrt(ss) : inversesqrt(ss/float(d)+1e-5);
     for(uint i=lane;i<d;i+=128) {
         float x=(a[start+i]-mean)*factor;
-        y[start+i]=(weight || p[4]==0)?x:x*b[(row%p[2])*d+i];
+        emitValue(start+i,(weight || p[4]==0)?x:x*b[(row%p[2])*d+i]);
     }
 }

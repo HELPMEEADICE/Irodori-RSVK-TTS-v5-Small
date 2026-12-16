@@ -143,7 +143,7 @@ impl Device {
     }
     pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {
         let p = format!("{name}_encoder");
-        let z = if z.rows % 4 == 0 {
+        let z = if z.rows.is_multiple_of(4) {
             z.clone()
         } else {
             self.cat(&[z, &self.put(&vec![0f32; (4 - z.rows % 4) * 32], 32)?])?

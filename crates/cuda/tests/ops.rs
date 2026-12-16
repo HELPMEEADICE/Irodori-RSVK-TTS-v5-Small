@@ -323,3 +323,47 @@ fn nvrtc_build() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[test]
+#[ignore = "requires CUDA SM75+"]
+fn fp16() -> Result<()> {
+    let mut gpu = iro_cuda::open(0)?;
+    gpu.set_bf16(true);
+    gpu.set_fp16()?;
+    assert_eq!(gpu.mixed_dtype(), "fp16");
+    let g = &mut *gpu;
+    let x = upload(g, &[1.001, 1.0004883, -1.001, 65504.])?;
+    let eye = upload(g, &[1., 0., 0., 1.])?;
+    let w = g.alloc(8)?;
+    let y = g.alloc(16)?;
+    g.run(Pack { len: 4 }, w, eye, 0, 0)?;
+    g.run(
+        Linear {
+            m: 2,
+            n: 2,
+            k: 2,
+            bf16: true,
+        },
+        y,
+        x,
+        w,
+        0,
+    )?;
+    let unit = 1. / 1024.;
+    let expected = [1. + unit, 1., -1. - unit, 65504.];
+    check(g, y, &expected)?;
+    g.run(
+        Map {
+            len: 4,
+            d: 4,
+            kind: 11,
+            scale: 1.,
+        },
+        y,
+        x,
+        0,
+        0,
+    )?;
+    check(g, y, &expected)?;
+    Ok(())
+}

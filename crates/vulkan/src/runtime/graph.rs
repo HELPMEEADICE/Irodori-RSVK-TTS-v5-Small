@@ -5,6 +5,7 @@
 use super::{Grid, Vulkan, COMPUTE};
 use anyhow::Result;
 use ash::{vk, Device};
+mod plan;
 
 pub(super) struct Node {
     pub grid: Grid,
@@ -27,6 +28,9 @@ impl Drop for Replay {
 impl Replay {
     pub fn build(engine: &Vulkan, nodes: Vec<Node>) -> Result<Self> {
         let dev = &engine.dev;
+        let original = nodes.len();
+        let optimize = std::env::var_os("IRO_VULKAN_NO_FUSION").is_none();
+        let nodes = if optimize { plan::fuse(nodes) } else { nodes };
         let count = nodes.len() as u32;
         unsafe {
             let mut result = Self {
@@ -65,9 +69,22 @@ impl Replay {
                     .flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE)
                     .inheritance_info(&vk::CommandBufferInheritanceInfo::default()),
             )?;
-            for (node, set) in nodes.into_iter().zip(sets) {
-                engine.barrier(result.cmd);
+            let mut batch = 0;
+            let mut barriers = 0;
+            for (index, (node, set)) in nodes.iter().zip(sets).enumerate() {
+                if !optimize
+                    || nodes[batch..index]
+                        .iter()
+                        .any(|prior| node.conflicts(prior))
+                {
+                    engine.barrier(result.cmd);
+                    batch = index;
+                    barriers += 1;
+                }
                 node.record(engine, result.cmd, set);
+            }
+            if std::env::var_os("IRO_VULKAN_GRAPH_STATS").is_some() {
+                eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers");
             }
             dev.end_command_buffer(result.cmd)?;
             Ok(result)

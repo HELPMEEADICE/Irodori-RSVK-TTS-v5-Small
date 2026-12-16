@@ -93,6 +93,18 @@ impl Instance {
                     vk::api_version_major(props.api_version),vk::api_version_minor(props.api_version), bytes>>20,
                     subgroup.subgroup_size, float16.shader_float16!=0,supported("VK_KHR_shader_bfloat16"),supported("VK_KHR_cooperative_matrix"));
                 list.push(Adapter {
+                    // Intel RaptorLake-S advertises SHUFFLE but fails a
+                    // numerical QK test on this kernel. Keep the portable
+                    // path on devices outside the validated vendor family.
+                    shuffle: props.vendor_id == 0x10de
+                        && subgroup.subgroup_size == 32
+                        && subgroup
+                            .supported_stages
+                            .contains(vk::ShaderStageFlags::COMPUTE)
+                        && subgroup
+                            .supported_operations
+                            .contains(vk::SubgroupFeatureFlags::SHUFFLE)
+                        && std::env::var_os("IRO_VULKAN_NO_SHUFFLE").is_none(),
                     gpu,
                     family: family as u32,
                     props,
@@ -115,6 +127,7 @@ impl Instance {
 }
 
 pub(super) struct Adapter {
+    pub shuffle: bool,
     has_budget: bool,
     pub mma: bool,
     pub gpu: vk::PhysicalDevice,

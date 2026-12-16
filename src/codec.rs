@@ -28,7 +28,7 @@ impl Device {
         let b = self.param(&format!("{key}.bias"))?;
         let k = w.d / x.d;
         ensure!(
-            k >= stride && w.d == k * x.d && x.rows % stride == 0,
+            k >= stride && w.d == k * x.d && x.rows.is_multiple_of(stride),
             "conv shape {key}"
         );
         if k == 7 && stride == 1 && w.rows == x.d {

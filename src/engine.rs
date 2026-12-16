@@ -35,6 +35,7 @@ pub struct Request {
     #[serde(alias = "ref_wav", alias = "refer_wav_path")]
     pub reference_audio: Option<Reference>,
     pub ref_normalize_db: Option<f32>,
+    pub original_text:Option<String>,
     pub continuation_wav: Option<PathBuf>,
     pub voice_caption: Option<String>,
     #[serde(alias = "emotion_text")]
@@ -54,7 +55,7 @@ impl Default for Request {
             seed: None,
             reference_audio: None,
             ref_normalize_db: Some(-16.),
-            continuation_wav: None,
+            original_text:None, continuation_wav: None,
             voice_caption: None,
             style_caption: None,
             sampler: Sampling::default(),
@@ -199,7 +200,12 @@ impl Engine {
             r.min_seconds > 0. && r.duration_scale > 0.,
             "invalid duration"
         );
-        let ids = self.tok.encode(&r.text)?;
+        let original=r.original_text.as_deref().unwrap_or_default();
+        ensure!(r.continuation_wav.is_some()== !original.trim().is_empty(),"continuation requires original_text and original audio");
+        let new_text=iro_weights::normalize(&r.text);
+        ensure!(!new_text.trim().is_empty(),"empty normalized text");
+        let combined=iro_weights::normalize(original)+&new_text;
+        let ids=self.tok.encode_raw(combined.trim(),1024)?;
         let (speaker, hit) = self.speaker(r)?;
         let d = &self.d;
         let text = if let Some((_, state)) = self.last_text.as_ref().filter(|(k, _)| *k == ids) {
@@ -237,16 +243,20 @@ impl Engine {
             ensure!(seconds > 0. && seconds.is_finite(), "bad seconds");
             (seconds.clamp(r.min_seconds, max) * 48000.) as usize
         } else {
-            let pred = d.duration(&ids, &c)?;
+            let pred=if r.continuation_wav.is_some(){
+                let new_ids=self.tok.encode_raw(new_text.trim(),1024)?;
+                let previous=std::mem::replace(&mut c.text,d.text(&new_ids,"text")?);
+                let estimate=d.duration(&new_ids,&c)?;
+                c.text=previous;estimate
+            }else{d.duration(&ids,&c)?};
             ensure!(pred.is_finite(), "duration not finite");
-            ((pred * r.duration_scale).round_ties_even() as usize).clamp(
-                (r.min_seconds * 25.).ceil() as usize,
-                (max * 25.).ceil() as usize,
-            ) * 1920
+            ((pred * r.duration_scale).round_ties_even() as usize)
+                .min((max * 48000.) as usize / 1920)
+                .max((r.min_seconds * 25.).ceil() as usize) * 1920
         }
         .min((max * 48000.) as usize);
         let frames = samples.div_ceil(1920);
-        if let Some(plain) = iro_weights::tag_dropout(&iro_weights::normalize(&r.text)) {
+        if let Some(plain) = iro_weights::tag_dropout(combined.trim()) {
             let ids = self.tok.encode_raw(&plain, 1024)?;
             c.plain = Some(d.text(&ids, "text")?);
         }
@@ -268,8 +278,7 @@ impl Engine {
                 frames * 32 * 4
             );
             let noise: Vec<_> = buf
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
                 .collect();
             ensure!(noise.iter().all(|v| v.is_finite()), "bad noise");
             d.put(&noise, 32)?
@@ -355,3 +364,4 @@ fn rss() -> Value {
 fn rss() -> Value {
     Value::Null
 }
+
