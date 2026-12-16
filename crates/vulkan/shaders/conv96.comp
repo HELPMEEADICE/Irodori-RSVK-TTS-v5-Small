@@ -27,9 +27,12 @@ void main(){
     for(uint q=0;q<n;q+=4) {
         // The largest input footprint is 64 + 6 * 9 = 118 time steps.
         if(lane<64+6*d) {
-            uint time=row+lane-3*d;
-            vec4 v=time<m ? x[(time*n+q)/4] : vec4(0.);
-            if(residual && time<m) {
+            // Residual tiles retain the full input so their halo samples
+            // always come from the same source as a full-length dispatch.
+            uint time=(residual?p[6]:0u)+row+lane-3*d;
+            bool inside=time<(residual?p[7]:m);
+            vec4 v=inside ? x[(time*n+q)/4] : vec4(0.);
+            if(residual && inside) {
                 [[unroll]] for(uint i=0;i<4;i++) v[i]=snake(v[i],bias[p[3]+q+i]);
             }
             X[0][lane]=v.x;

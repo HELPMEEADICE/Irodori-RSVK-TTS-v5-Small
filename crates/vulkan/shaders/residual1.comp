@@ -49,7 +49,7 @@ void main(){
         [[unroll]] for(uint r=0;r<8;r++){
             uint t=row+ty+8*r;
             if(t<m){
-                uint k=t*n+channel;
+                uint k=((upsample?0u:p[6])+t)*n+channel;
                 precise float z=(j<4?a[r][j]:b[r][j-4])+bias;
                 y[k]=upsample?z:z+skip[k];
             }

@@ -980,6 +980,14 @@ impl Backend for Vulkan {
             && self.pipelines[RES1] != vk::Pipeline::null()
             && std::env::var_os("IRO_VULKAN_NO_CONV7").is_none()
     }
+    fn reuse_residual7_output(&self, rows: usize, channels: usize) -> bool {
+        self.prefer_residual7()
+            && self.capture.is_none()
+            && rows > 1
+            && matches!(channels, 96 | 192)
+            && self.mlp_scratch.is_some()
+            && option("IRO_VULKAN_RESIDUAL_TILES", false)
+    }
     fn max_buffer_bytes(&self) -> usize {
         self.adapter.props.limits.max_storage_buffer_range as usize
     }

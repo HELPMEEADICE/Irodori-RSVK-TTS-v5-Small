@@ -76,6 +76,10 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 设置 `IRO_VULKAN_MLP_PACK=1` 可试验在门控投影前将输入按 BF16 打包到输出缓冲的前半段，最后一次投影覆盖整个输出，不新增工作区。沿用上述测试验证读写顺序。
 
+## 解码残差工作区复用
+
+`IRO_VULKAN_RESIDUAL_TILES=1` 在已有采样工作区时，将 96、192 通道 FP32 残差的中间激活保存在参数区后方。按 64 行对齐分块，首层卷积始终从未裁剪的输入读取相邻样本。每块的第二层直接写回目标行。没有工作区、捕获命令或不支持的通道数仍使用普通路径。设置 `IRO_VULKAN_RESIDUAL_PACK=1` 并执行 `cargo test --release --offline -p iro-vulkan --lib residual_tile_boundaries -- --ignored --nocapture`，比较整块、尾部不足一块和跨页参数下的结果。
+
 ## 转置卷积前的 FP32 投影
 
 `IRO_VULKAN_UP96=1` 试验在本机 BF16 参考调度的 FP32 解码中复用 64×96 残差投影分块，仅用于四种无偏置投影。使用 `cargo test --release --offline -p iro-vulkan --lib upsample_tiles -- --ignored --nocapture` 校验原始 FP32 GEMM、特化管线和命令重放是否逐位相同。
