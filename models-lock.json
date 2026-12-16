@@ -1,0 +1,54 @@
+[
+  {
+    "repo": "Aratako/Irodori-TTS-v5-Small",
+    "revision": "5711efc30245cec9d40568fecca4a3f209fb982c",
+    "path": "README.md",
+    "size": 24334,
+    "sha256": "d28297d13d34037206430610a5365be1ff286d1a9a97d879eb70fca254dc3ef8",
+    "source": "huggingface"
+  },
+  {
+    "repo": "Aratako/Irodori-TTS-v5-Small",
+    "revision": "5711efc30245cec9d40568fecca4a3f209fb982c",
+    "path": "model.safetensors",
+    "size": 4747968826,
+    "sha256": "2f586748437a555f8d319b4c9b80c17563a50542715a6565ac351022c35ba718",
+    "source": "modelscope",
+    "modelscope_revision": "79daa5b782ce500b184f3a85eb5913237a1cc488"
+  },
+  {
+    "repo": "Aratako/Irodori-TTS-v5-Small",
+    "revision": "5711efc30245cec9d40568fecca4a3f209fb982c",
+    "path": "tokenizer/tokenizer.json",
+    "size": 6721090,
+    "sha256": "49db3a9c8fd42d33e573900414a3533867ba50119853cea8efeca9c451b2d785",
+    "source": "modelscope",
+    "modelscope_revision": "79daa5b782ce500b184f3a85eb5913237a1cc488"
+  },
+  {
+    "repo": "Aratako/Irodori-TTS-v5-Small",
+    "revision": "5711efc30245cec9d40568fecca4a3f209fb982c",
+    "path": "tokenizer/tokenizer_config.json",
+    "size": 928,
+    "sha256": "f099107fde98d0c2d77a759f0f0212ae941ae2c55251be1f95147e0d0a9dc877",
+    "source": "modelscope",
+    "modelscope_revision": "79daa5b782ce500b184f3a85eb5913237a1cc488"
+  },
+  {
+    "repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+    "revision": "9830dbc3506fb8b69d11f9bb132b3d4015fbba95",
+    "path": "README.md",
+    "size": 5317,
+    "sha256": "e5aa94a2cd250e0ad32d26cf0f0f9f33e3a835156d90a27c81823c64c1c43fb9",
+    "source": "huggingface"
+  },
+  {
+    "repo": "Aratako/Semantic-DACVAE-Japanese-32dim",
+    "revision": "9830dbc3506fb8b69d11f9bb132b3d4015fbba95",
+    "path": "weights.pth",
+    "size": 429620065,
+    "sha256": "db120339c5ee7eca1912cdf29bc612b947a0808e69c3cebfb4936b45a762c1d5",
+    "source": "modelscope",
+    "modelscope_revision": "2ce57b297fbc735d668e53cedcea02afdd2ff954"
+  }
+]
