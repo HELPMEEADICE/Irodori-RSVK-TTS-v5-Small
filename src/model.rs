@@ -204,7 +204,7 @@ impl Device {
         for i in 0..8 {
             let k = format!("{p}.blocks.{i}");
             let h = self.norm(&x, &format!("{k}.attention_norm"), false)?;
-            let a = self.joint(&h, &format!("{k}.attention"), &[], 0, None)?;
+            let a = self.joint(&h, &format!("{k}.attention"), &[], &[], 0, None)?;
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{k}.mlp_norm"), false)?;
             x = self.add(&x, &self.mlp(&h, &k)?)?;
@@ -222,6 +222,7 @@ impl Device {
         x: &T,
         p: &str,
         ctx: &[&(T, T)],
+        gaps: &[(usize, usize)],
         offset: usize,
         trace_layer: Option<usize>,
     ) -> Result<T> {
@@ -239,7 +240,7 @@ impl Device {
                 )
             })
         };
-        let y = self.joint_sdpa(qk("q")?, qk("k")?, project("wv")?, ctx, trace_layer)?;
+        let y = self.joint_sdpa(qk("q")?, qk("k")?, project("wv")?, ctx, gaps, trace_layer)?;
         let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
         self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")))
     }
@@ -250,11 +251,14 @@ impl Device {
         x: &T,
         p: &str,
         parts: &[Vec<&(T, T)>],
+        gaps: &[Vec<(usize, usize)>],
         offset: usize,
         trace_layer: Option<usize>,
     ) -> Result<T> {
-        if let Some(h) = self.packed_attention(x, p, parts, offset)? {
-            return self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")));
+        if gaps.iter().all(Vec::is_empty) {
+            if let Some(h) = self.packed_attention(x, p, parts, offset)? {
+                return self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")));
+            }
         }
         let rows = x.rows / parts.len();
         let project = |s: &str| self.measured("qkv_gate", || self.linear(x, &format!("{p}.{s}")));
@@ -265,7 +269,11 @@ impl Device {
         let all = self.empty(x.rows, x.d)?;
         let direct = self.direct_branch();
         for (j, ctx) in parts.iter().enumerate() {
-            if direct && self.joint_branch(&all, [&q, &k, &v], ctx, rows, j * rows, offset)? {
+            let mask = gaps.get(j).map_or(&[][..], Vec::as_slice);
+            if mask.is_empty()
+                && direct
+                && self.joint_branch(&all, [&q, &k, &v], ctx, rows, j * rows, offset)?
+            {
                 continue;
             }
             let rot = |t| {
@@ -285,6 +293,7 @@ impl Device {
                 rot(&k)?,
                 self.range(&v, j * rows, rows)?,
                 ctx,
+                mask,
                 trace_layer.filter(|_| j == 0),
             )?;
             self.copy(&all, &y, 0, j * y.len(), y.len())?;
@@ -307,6 +316,7 @@ impl Device {
         mut k: T,
         mut v: T,
         ctx: &[&(T, T)],
+        gaps: &[(usize, usize)],
         trace_layer: Option<usize>,
     ) -> Result<T> {
         if !ctx.is_empty() {
@@ -326,7 +336,14 @@ impl Device {
                 self.dump(&format!("attn_{name}_{i}"), t)?;
             }
         }
-        let y = self.measured("attention", || self.attention(&q, &k, &v, 0))?;
+        let y = self.measured("attention", || {
+            if !gaps.is_empty() {
+                if let Some(y) = self.masked_attention(&q, &k, &v, gaps)? {
+                    return self.round(y);
+                }
+            }
+            self.attention(&q, &k, &v, 0)
+        })?;
         if let Some(i) = trace_layer {
             self.dump(&format!("attn_y_{i}"), &y)?;
         }

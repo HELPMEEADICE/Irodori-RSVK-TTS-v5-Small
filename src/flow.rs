@@ -156,6 +156,33 @@ struct Mod {
     scale: T,
     gate: T,
 }
+// The reference SDPA groups keys before it masks missing conditions. Restore
+// internal gaps in those groups without materializing blank rows. Trailing
+// masked rows have no valid key after them and require no offset correction.
+fn key_gaps(rows: usize, active: [usize; 5], widths: [usize; 5]) -> Vec<(usize, usize)> {
+    let mut offset = rows;
+    let mut pending = 0;
+    let mut spans = Vec::new();
+    for (len, width) in active.into_iter().zip(widths) {
+        if len != 0 && pending != 0 {
+            spans.push((offset, pending));
+            pending = 0;
+        }
+        offset += len;
+        pending += width - len;
+    }
+    spans
+}
+
+#[test]
+fn condition_gaps_follow_cfg_and_tag_lengths() {
+    let widths = [6, 2, 4, 4, 13];
+    assert_eq!(key_gaps(48, [6, 0, 0, 0, 13], widths), [(54, 10)]);
+    assert_eq!(key_gaps(48, [0, 0, 0, 0, 13], widths), [(48, 16)]);
+    assert_eq!(key_gaps(48, [3, 0, 4, 0, 13], widths), [(51, 5), (55, 4)]);
+    assert!(key_gaps(48, [6, 0, 0, 0, 0], widths).is_empty());
+}
+
 enum BlockMod<'a> {
     Split(Mod),
     Packed(&'a T, usize),
@@ -507,6 +534,14 @@ impl Device {
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg = bf16_flag("IRO_BATCH_CFG");
         let direct_branch = self.direct_branch();
+        let restore_gaps = reference && std::env::var("IRO_VULKAN_MASKED").as_deref() == Ok("1");
+        let widths = [
+            c.text.rows.max(c.plain.as_ref().map_or(0, |v| v.rows)),
+            c.speaker.as_ref().map_or(2, |v| v.rows),
+            c.voice.as_ref().map_or(4, |v| v.rows),
+            c.style.as_ref().map_or(4, |v| v.rows),
+            c.prefix.as_ref().map_or(1, |v| v.rows),
+        ];
         let trace_step = if self.trace.is_some() {
             Some(std::env::var("IRO_TRACE_STEP").map_or(Ok(0), |value| value.parse::<usize>())?)
         } else {
@@ -556,6 +591,33 @@ impl Device {
             } else {
                 self.cat(&vec![&projected; count])?
             };
+            let branch_key = |j: usize, k: usize| -> Option<usize> {
+                let skip = if j == 0 {
+                    usize::MAX
+                } else {
+                    branches[j - 1].0
+                };
+                match (k, skip) {
+                    (1, 1) if speaker_noise.is_some() => Some(6),
+                    (0, 5) => Some(5),
+                    _ if k == skip => None,
+                    _ => Some(k),
+                }
+            };
+            let gaps = if restore_gaps {
+                (0..count)
+                    .map(|j| {
+                        let lengths = std::array::from_fn(|k| {
+                            branch_key(j, k)
+                                .and_then(|idx| kv[0][idx].as_ref())
+                                .map_or(0, |(k, _)| k.rows)
+                        });
+                        key_gaps(z.rows, lengths, widths)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             for (i, ctx) in kv.iter().enumerate() {
                 let key = format!("blocks.{i}");
                 let m = self.block_mod(
@@ -571,23 +633,8 @@ impl Device {
                 }
                 let parts: Vec<_> = (0..count)
                     .map(|j| {
-                        let skip = if j == 0 {
-                            usize::MAX
-                        } else {
-                            branches[j - 1].0
-                        };
                         (0..5)
-                            .filter(|&k| k != skip || (k == 1 && speaker_noise.is_some()))
-                            .filter_map(|k| {
-                                ctx[if k == 1 && skip == 1 {
-                                    6
-                                } else if k == 0 && skip == 5 {
-                                    5
-                                } else {
-                                    k
-                                }]
-                                .as_ref()
-                            })
+                            .filter_map(|k| ctx[branch_key(j, k)?].as_ref())
                             .collect::<Vec<_>>()
                     })
                     .collect();
@@ -597,6 +644,7 @@ impl Device {
                         &h,
                         &format!("{key}.attention"),
                         &parts,
+                        &gaps,
                         c.offset,
                         trace_layer,
                     )?;
@@ -618,6 +666,7 @@ impl Device {
                             &row,
                             &format!("{key}.attention"),
                             ctx,
+                            gaps.get(j).map_or(&[], Vec::as_slice),
                             c.offset,
                             trace_layer.filter(|_| j == 0),
                         )?);

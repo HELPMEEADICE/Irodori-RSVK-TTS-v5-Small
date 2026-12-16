@@ -533,6 +533,30 @@ impl Device {
             start,
         )
     }
+    pub(crate) fn masked_attention(
+        &self,
+        q: &T,
+        k: &T,
+        v: &T,
+        gaps: &[(usize, usize)],
+    ) -> Result<Option<T>> {
+        ensure!(
+            q.d == k.d && k.d == v.d && k.rows == v.rows && q.d.is_multiple_of(64),
+            "masked attention shapes"
+        );
+        let y = self.empty(q.rows, q.d)?;
+        let used = self.pool.borrow_mut().backend.masked_attention(
+            y.id(),
+            q.id(),
+            k.id(),
+            v.id(),
+            q.rows,
+            q.d / 64,
+            k.rows,
+            gaps,
+        )?;
+        Ok(used.then_some(y))
+    }
     pub(crate) fn prefer_packed_mlp(&self) -> bool {
         self.pool.borrow().backend.prefer_packed_mlp()
     }
