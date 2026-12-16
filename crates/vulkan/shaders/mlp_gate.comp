@@ -7,6 +7,7 @@
 // A single subgroup computes matching 32x32 tiles of w1 and w3. Keep
 // both projections on chip through the intermediate BF16 roundings.
 layout(local_size_x=32) in;
+layout(constant_id=0) const bool packedInput=false;
 layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer B { uint gate[]; };
@@ -29,15 +30,21 @@ void main(){
     ACC g[4],u[4];
     [[unroll]] for(uint i=0;i<4;i++) {g[i]=ACC(0.); u[i]=ACC(0.);}
     for(uint t=0;t<1280;t+=16){
-        [[unroll]] for(uint i=0;i<4;i++){
-            uint r=row+i*8+lane/4;
-            vec4 v=r<p[0]?a[(r*1280+t)/4+lane%4]:vec4(0.);
-            [[unroll]] for(uint j=0;j<4;j++) X[i*128+lane*4+j]=bfloat16_t(v[j]);
-        }
-        subgroupBarrier();
         coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x0,x1;
-        coopMatLoad(x0,X,0,16,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(x1,X,256,16,gl_CooperativeMatrixLayoutRowMajor);
+        if(packedInput) {
+            // Each vec4 in the input buffer holds eight packed BF16 values.
+            coopMatLoad(x0,a,(row*1280+t)/8,160,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x1,a,((row+16)*1280+t)/8,160,gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            [[unroll]] for(uint i=0;i<4;i++){
+                uint r=row+i*8+lane/4;
+                vec4 v=r<p[0]?a[(r*1280+t)/4+lane%4]:vec4(0.);
+                [[unroll]] for(uint j=0;j<4;j++) X[i*128+lane*4+j]=bfloat16_t(v[j]);
+            }
+            subgroupBarrier();
+            coopMatLoad(x0,X,0,16,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x1,X,256,16,gl_CooperativeMatrixLayoutRowMajor);
+        }
         [[unroll]] for(uint j=0;j<2;j++){
             coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
             uint offset=((col+16*j)*1280+t)/2;
@@ -48,7 +55,7 @@ void main(){
             u[j]=coopMatMulAdd(x0,w,u[j]);
             u[2+j]=coopMatMulAdd(x1,w,u[2+j]);
         }
-        subgroupBarrier();
+        if(!packedInput) subgroupBarrier();
     }
     [[unroll]] for(uint r=0;r<2;r++){
         [[unroll]] for(uint j=0;j<2;j++){

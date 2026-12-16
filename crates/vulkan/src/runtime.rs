@@ -48,6 +48,7 @@ struct Vulkan {
     fp16: bool,
     small_mma: bool,
     reference_rf: bool,
+    pack_gate: bool,
     mlp_scratch: Option<Id>,
     residual_scratch: Option<Id>,
     mma_tail: bool,
@@ -198,6 +199,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             fp16: false,
             small_mma,
             reference_rf,
+            pack_gate: option("IRO_VULKAN_MLP_PACK", false),
             mlp_scratch: None,
             residual_scratch: None,
             mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
@@ -361,7 +363,8 @@ impl Vulkan {
                 || (matches!(i, PACK_ROWS | PROJECTION)
                     && (!self.reference_rf
                         || bytes.is_empty()
-                        || !option("IRO_VULKAN_PROJECT", true)))
+                        || (!option("IRO_VULKAN_PROJECT", true)
+                            && !(i == PACK_ROWS && self.pack_gate))))
                 || (matches!(i, MLP_GATE | MLP_DOWN)
                     && (!self.reference_rf
                         || !self.mma_tail
@@ -372,6 +375,7 @@ impl Vulkan {
                 continue;
             }
             let specialize = (i == SHADERS.len() && self.mma_tail)
+                || (i == MLP_GATE && self.pack_gate)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
                 || matches!(i, RES7 | PROJECTION);
@@ -584,6 +588,7 @@ impl Backend for Vulkan {
     }
     fn prefer_packed_mlp(&self) -> bool {
         self.reference_schedule()
+            && (!self.pack_gate || self.pipelines[PACK_ROWS] != vk::Pipeline::null())
             && self.pipelines[MLP_GATE] != vk::Pipeline::null()
             && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
     }
@@ -616,9 +621,19 @@ impl Backend for Vulkan {
                 constants,
             }
         };
+        let gate_input = if self.pack_gate {
+            // MLP_DOWN overwrites this allocation only after the gate
+            // reads it. Even with 31 padded rows the packed input fits.
+            let mut pack = grid(PACK_ROWS, 1280, 1280, 1);
+            pack.groups = [pack.groups[1] * 40, 1, 1];
+            self.enqueue(pack, [output, input, input, input])?;
+            output
+        } else {
+            input
+        };
         self.enqueue(
             grid(MLP_GATE, 3680, 1280, 3680 / 32),
-            [hidden, input, gate, up],
+            [hidden, gate_input, gate, up],
         )?;
         self.enqueue(
             grid(MLP_DOWN, 1280, 3680, 1280 / 64),

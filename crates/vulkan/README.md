@@ -72,6 +72,12 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 运行 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 检查 1024、1500、3000 行的逐位输出与重放，并在 fence 同步后交替计时。
 
+设置 `IRO_VULKAN_MLP_PACK=1` 可试验在门控投影前将输入按 BF16 打包到输出缓冲的前半段，最后一次投影覆盖整个输出，不新增工作区。沿用上述测试验证读写顺序。
+
+## CFG 分支注意力
+
+`IRO_VULKAN_JOINT=1` 在 BF16 参考调度、DiT 旋转与 efficient8 均可用时，将同一分支的旋转和 QKV 打包合并，按顺序附加各段条件 KV，结果直接写回指定行。所有调度复用 22,138,880 字节的固定 MLP 工作区。超出容量的分支继续使用原注意力路径。用 `cargo test --offline --release -p iro-vulkan --test joint -- --ignored --nocapture` 比较零至两段条件、非零位置与输出偏移、无图及图重放。
+
 ## FP32 残差卷积
 
 `IRO_RESIDUAL7=1` 实验在两次计算调度中完成两次 Snake、七点卷积、逐点卷积及残差。利用同一 GPU 页内的只读参数和偏移量，沿用四个描述符。跨页或范围超限的参数组各增加一次 GPU 打包，复用采样工作区。没有采样工作区时最多另分配 595,968 字节，见 `vk_workspace residual_bytes`。分配失败自动回到原实现。设置 `IRO_VULKAN_RESIDUAL_STATS=1` 查看命中情况，`IRO_VULKAN_RESIDUAL_PACK=1` 强制测试两组打包。测试时设置 `IRO_VULKAN_PROFILE=1` 并执行 `cargo test --offline --release -p iro-vulkan --test conv7 residual_pair -- --ignored --nocapture` 验证小块和长句尺寸并交替计时。
