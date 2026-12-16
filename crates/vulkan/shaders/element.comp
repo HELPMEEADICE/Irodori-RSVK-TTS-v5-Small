@@ -2,7 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x=128) in;
-#include "dit.glsl"
+#include "snake.glsl"
+layout(constant_id=0) const bool referenceSnake=false;
 
 // GELU(x)=x*Phi(x), using the A&S 7.1.26 approximation for erf.
 // Evaluate the left tail directly to avoid cancellation near zero probability.
@@ -95,10 +96,7 @@ float mapValue(uint i,uint d,uint kind,float scale) {
         }
         case 5: return x*activation(1.0/(1.0+exp(-b[j])));
         case 6: return tanh(x);
-        case 7: {
-            float s=sin(x*b[j]);
-            return fma(1.0/(b[j]+1e-9),s*s,x);
-        }
+        case 7: return snake(x,b[j],referenceSnake);
         case 8: return affine(x,b[j],c[j]);
         case 9: return x+scale;
         case 10: return x*scale;

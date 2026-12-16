@@ -1,9 +1,9 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, ADALN, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT, FMA_MLP,
-        JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64, PACK_ROWS, PREFIX,
-        PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        Grid, ADALN, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT, ELEMENT,
+        FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64, PACK_ROWS,
+        PREFIX, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -407,6 +407,8 @@ impl Vulkan {
                 || (i == FMA_MLP && self.wide_mlp)
                 || matches!(i, RES7 | PROJECTION | UP96 | PREFIX | ATTN_INPUT);
             let mode = match i {
+                ELEMENT if option("IRO_VULKAN_SNAKE", false) => 1,
+                RES7 if option("IRO_VULKAN_SNAKE", false) => 2,
                 JOINT => 2,
                 ATTN_GATE => 3,
                 MASKED => 4,

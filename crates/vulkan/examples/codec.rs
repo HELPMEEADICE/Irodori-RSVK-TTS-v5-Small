@@ -1,5 +1,6 @@
 //! Replay captured FP32 DACVAE operators. Set IRO_VULKAN_WEIGHT=1 for
-//! the CUDA-order reduction. With no flag this measures the existing path.
+//! the CUDA-order reduction. Use --snake and IRO_VULKAN_SNAKE=1 for the
+//! sine polynomial. Without environment flags this measures the default.
 use anyhow::{ensure, Context, Result};
 use iro_gpu::{Backend, Op};
 use std::{fs, path::Path};
@@ -64,13 +65,40 @@ fn weights(gpu: &mut dyn Backend, dir: &Path) -> Result<usize> {
     Ok(different)
 }
 
+fn snake(gpu: &mut dyn Backend, dir: &Path) -> Result<usize> {
+    let x = fs::read(dir.join("snake_x.f32"))?;
+    let alpha = fs::read(dir.join("snake_alpha.f32"))?;
+    let y = fs::read(dir.join("snake_y.f32"))?;
+    ensure!(
+        x.len() == y.len() && y.len() == 50 * 1024 * 4 && alpha.len() == 1024 * 4,
+        "invalid encoder Snake capture"
+    );
+    replay(
+        gpu,
+        "snake_50_1024",
+        Op::Map {
+            len: 50 * 1024,
+            d: 1024,
+            kind: 7,
+            scale: 1.,
+        },
+        &x,
+        &alpha,
+        &y,
+    )
+}
+
 fn main() -> Result<()> {
     let dir = std::env::args_os()
         .nth(1)
-        .context("usage: codec CAPTURE_DIR [--exact]")?;
+        .context("usage: codec CAPTURE_DIR [--snake] [--exact]")?;
     let mut gpu = iro_vulkan::open(0)?;
     println!("op,values,different,max_abs");
-    let different = weights(&mut *gpu, Path::new(&dir))?;
+    let different = if std::env::args().any(|s| s == "--snake") {
+        snake(&mut *gpu, Path::new(&dir))?
+    } else {
+        weights(&mut *gpu, Path::new(&dir))?
+    };
     if std::env::args().any(|s| s == "--exact") {
         ensure!(different == 0, "{different} FP32 values differ");
     }

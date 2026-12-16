@@ -1,9 +1,12 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "snake.glsl"
 // Seven-tap FP32 dilation for C in {96,192,384,768}. Each 64x96 tile
 // covers whole channel groups even at the final 96-channel decoder stage.
 layout(local_size_x=16,local_size_y=8) in;
-layout(constant_id=0) const bool residual=false;
+layout(constant_id=0) const uint mode=0;
+const bool residual=mode!=0;
 layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
 layout(set=0,binding=2,std430) readonly buffer B { vec4 w[]; };
@@ -11,10 +14,6 @@ layout(set=0,binding=3,std430) readonly buffer C { float bias[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 shared float X[4][119];
 shared float W[28][97];
-float snake(float v,float alpha) {
-    float s=sin(v*alpha);
-    return fma(1./(alpha+1e-9),s*s,v);
-}
 void main(){
     uint m=p[0],n=p[1],d=p[2];
     uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
@@ -33,7 +32,7 @@ void main(){
             bool inside=time<(residual?p[7]:m);
             vec4 v=inside ? x[(time*n+q)/4] : vec4(0.);
             if(residual && inside) {
-                [[unroll]] for(uint i=0;i<4;i++) v[i]=snake(v[i],bias[p[3]+q+i]);
+                [[unroll]] for(uint i=0;i<4;i++) v[i]=snake(v[i],bias[p[3]+q+i],mode==2);
             }
             X[0][lane]=v.x;
             X[1][lane]=v.y;
@@ -68,7 +67,7 @@ void main(){
         [[unroll]] for(uint r=0;r<8;r++) {
             uint t=row+ty+8*r;
             float value=(j<4?a[r][j]:b[r][j-4])+c;
-            if(residual) value=snake(value,bias[p[5]+channel]);
+            if(residual) value=snake(value,bias[p[5]+channel],mode==2);
             if(t<m)y[t*n+channel]=value;
         }
     }

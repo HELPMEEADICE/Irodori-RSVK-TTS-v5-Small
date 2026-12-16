@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
+pub const ELEMENT: usize = 0;
 pub const NORM: usize = 1;
 pub const SHUFFLE: usize = 6;
 pub const NORM64: usize = 7;
@@ -206,7 +207,7 @@ impl Grid {
     }
     pub fn element(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[1].div_ceil(128));
-        Self::new(0, [x, y, 1], p)
+        Self::new(ELEMENT, [x, y, 1], p)
     }
     fn norm(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[0]);
