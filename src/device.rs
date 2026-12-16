@@ -495,6 +495,32 @@ impl Device {
     pub fn w(&self, name: &str) -> Result<T> {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
     }
+    pub(crate) fn packed_mlp(&self, x: &T, block: &str) -> Result<Option<T>> {
+        let load = |suffix: &str, rows: usize, cols: usize| -> Result<T> {
+            let name = format!("{block}.mlp.{suffix}");
+            ensure!(
+                self.main.get(&format!("{name}.bias")).is_err(),
+                "unexpected MLP bias"
+            );
+            let key = format!("{name}.weight");
+            let t = self.cached(&key, || self.raw(false, &key, true, true))?;
+            ensure!((t.rows, t.d) == (rows, cols), "MLP shape {key}");
+            Ok(t)
+        };
+        let params = [
+            load("w1", 3680, 1280)?,
+            load("w3", 3680, 1280)?,
+            load("w2", 1280, 3680)?,
+        ];
+        let y = self.empty(x.rows, 1280)?;
+        let used = self.pool.borrow_mut().backend.packed_mlp(
+            y.id(),
+            x.id(),
+            params.each_ref().map(T::id),
+            x.rows,
+        )?;
+        Ok(used.then_some(y))
+    }
     pub fn linear(&self, x: &T, name: &str) -> Result<T> {
         let key = format!("{name}.weight");
         let bias = format!("{name}.bias");

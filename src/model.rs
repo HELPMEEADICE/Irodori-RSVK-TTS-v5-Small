@@ -140,12 +140,30 @@ impl Device {
         }
         x = self.norm(&x, &format!("{key}.final_norm"), true)?;
         let p = format!("{name}_encoder");
+        if self.trace.is_some() {
+            self.dump(&format!("{kind}_final_norm"), &x)?;
+        }
         let h = self.norm(&x, &format!("{p}.residual_norm"), false)?;
-        let h = self.silu(&self.linear(&h, &format!("{p}.residual_up"))?)?;
-        x = self.add(
-            &self.linear(&x, &format!("{p}.projector"))?,
-            &self.linear(&h, &format!("{p}.residual_down"))?,
-        )?;
+        if self.trace.is_some() {
+            self.dump(&format!("{kind}_residual_norm"), &h)?;
+        }
+        let up = self.linear(&h, &format!("{p}.residual_up"))?;
+        if self.trace.is_some() {
+            self.dump(&format!("{kind}_residual_up"), &up)?;
+        }
+        let h = self.silu(&up)?;
+        drop(up);
+        let projector = self.linear(&x, &format!("{p}.projector"))?;
+        if self.trace.is_some() {
+            self.dump(&format!("{kind}_residual_silu"), &h)?;
+            self.dump(&format!("{kind}_projector"), &projector)?;
+        }
+        let down = self.linear(&h, &format!("{p}.residual_down"))?;
+        if self.trace.is_some() {
+            self.dump(&format!("{kind}_residual_down"), &down)?;
+        }
+        x = self.add(&projector, &down)?;
+        drop((projector, down));
         self.dump(&format!("projected_{kind}"), &x)?;
         let y = self.norm(&x, &format!("{name}_norm"), false)?;
         self.dump(kind, &y)?;
@@ -155,6 +173,15 @@ impl Device {
         self.round(self.unary(x, 2)?)
     }
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
+        if x.d == 1280
+            && (1024..=3000).contains(&x.rows)
+            && self.dtype() == "bf16"
+            && std::env::var("IRO_CUDA_MLP").as_deref() == Ok("1")
+        {
+            if let Some(y) = self.packed_mlp(x, p)? {
+                return Ok(y);
+            }
+        }
         let a = self.linear(x, &format!("{p}.mlp.w1"))?;
         let b = self.linear(x, &format!("{p}.mlp.w3"))?;
         let h = self.measured("swiglu", || {
