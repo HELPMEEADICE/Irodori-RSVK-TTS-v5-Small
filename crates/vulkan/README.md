@@ -86,7 +86,7 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 在参考调度中，`IRO_VULKAN_MASKED=1` 可在不填充 K/V 缓冲的情况下按原始逻辑位置切分 64 列块。最多支持六组按紧排偏移排序的空洞，保留被掩盖的键在分母和 PV 累加中的位置。验证命令为 `cargo test --release --offline -p iro-vulkan --test masked -- --ignored --nocapture`。
 
-`IRO_VULKAN_PREFIX=1` 试验在条件编码器的 1996 维 FFN 中暂存不完整的协作矩阵片段。针对 2–160 行的 768→1996 投影与已核对的 2–16 行 1996→768 分段投影。后者每 256 个输入通道先舍入至 BF16，再以 FP32 累加各段。用含 `prefix_w{1,2,3}_weight_0.f32` 的逐层捕获目录运行 `cargo run --release --offline -p iro-vulkan --example mlp -- golden/phase2/cont-rf --prefix --exact`。每次投影和门控均使用各自的参考输入。
+`IRO_VULKAN_PREFIX=1` 试验在条件编码器的 1996 维 FFN 中暂存不完整的协作矩阵片段。针对 2–160 行的 768→1996 投影与 1996→768 分段投影。后者在 2–16、17–128、129–160 行时分别每 256、400、672 个输入通道舍入至 BF16，再以 FP32 累加各段。用含 `prefix_w{1,2,3}_weight_0.f32` 的逐层捕获目录运行 `cargo run --release --offline -p iro-vulkan --example mlp -- golden/phase2/cont-rf --prefix --exact`。每次投影和门控均使用各自的参考输入。将 `--prefix` 换成 `--prefix-rows` 可额外读取上一级目录中的 `prefix-rows.m{13,17,33,65,129}.f32`，检查不同批量下的分段宽度。
 
 `IRO_VULKAN_JOINT=1` 在 BF16 参考调度、DiT 旋转与 efficient8 均可用时，将同一分支的旋转和 QKV 打包合并，按顺序附加各段条件 KV，结果直接写回指定行。所有调度复用 22,138,880 字节的固定 MLP 工作区。超出容量的分支继续使用原注意力路径。用 `cargo test --offline --release -p iro-vulkan --test joint -- --ignored --nocapture` 比较零至两段条件、非零位置与输出偏移、无图及图重放。
 

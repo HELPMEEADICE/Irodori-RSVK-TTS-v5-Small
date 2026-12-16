@@ -11,9 +11,17 @@ fn upload(g: &mut dyn Backend, values: &[u8]) -> Result<Id> {
     Ok(id)
 }
 
-fn compare(g: &mut dyn Backend, dir: &Path, name: &str, prefix: bool) -> Result<usize> {
+fn compare(
+    g: &mut dyn Backend,
+    dir: &Path,
+    name: &str,
+    prefix: bool,
+    sweep: Option<usize>,
+) -> Result<usize> {
     let read = |key: &str| -> Result<Vec<u8>> {
-        let path = if prefix {
+        let path = if let Some(m) = sweep.filter(|_| key == "w2") {
+            dir.join(format!("../prefix-rows.m{m}.f32"))
+        } else if prefix {
             let op = if key == "input" { "mlp_norm" } else { key };
             dir.join(format!("prefix_{op}_0.f32"))
         } else {
@@ -29,7 +37,17 @@ fn compare(g: &mut dyn Backend, dir: &Path, name: &str, prefix: bool) -> Result<
                     .all(|x| f32::from_le_bytes(*x).is_finite() && x[..2] == [0, 0]),
             "expected expanded BF16 in {key}"
         );
-        Ok(bytes)
+        // probe_dit repeats the 13 captured rows to reach each dispatch
+        // size and stores one copy of the corresponding reference output.
+        if let Some(m) = sweep.filter(|_| matches!(key, "w2" | "swiglu")) {
+            let stride = if key == "w2" { 768 * 4 } else { 1996 * 4 };
+            ensure!(bytes.len() == 13 * stride, "expected 13 continuation rows");
+            let mut batch = bytes.repeat(m.div_ceil(13));
+            batch.truncate(m * stride);
+            Ok(batch)
+        } else {
+            Ok(bytes)
+        }
     };
     let gate = name == "swiglu";
     let (width, hidden) = if prefix { (768, 1996) } else { (1280, 3680) };
@@ -141,14 +159,20 @@ fn compare(g: &mut dyn Backend, dir: &Path, name: &str, prefix: bool) -> Result<
 fn main() -> Result<()> {
     let arg = std::env::args_os()
         .nth(1)
-        .context("usage: mlp CAPTURE_DIR [--prefix] [--exact]")?;
-    let prefix = std::env::args().any(|s| s == "--prefix");
+        .context("usage: mlp CAPTURE_DIR [--prefix | --prefix-rows] [--exact]")?;
+    let sweep = std::env::args().any(|s| s == "--prefix-rows");
+    let prefix = sweep || std::env::args().any(|s| s == "--prefix");
     let mut g = iro_vulkan::open(0)?;
     g.set_bf16(true);
     let mut differences = 0;
     println!("op,m,n,k,values,different,max_abs,relative_l2,median_us");
     for name in ["w1", "w3", "swiglu", "w2"] {
-        differences += compare(g.as_mut(), Path::new(&arg), name, prefix)?;
+        differences += compare(g.as_mut(), Path::new(&arg), name, prefix, None)?;
+    }
+    if sweep {
+        for rows in [13, 17, 33, 65, 129] {
+            differences += compare(g.as_mut(), Path::new(&arg), "w2", true, Some(rows))?;
+        }
     }
     if std::env::args().any(|s| s == "--exact") {
         ensure!(differences == 0, "{differences} differing MLP outputs");

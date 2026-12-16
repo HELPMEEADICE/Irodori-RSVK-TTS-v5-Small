@@ -115,7 +115,11 @@ impl Grid {
         }
         self.constants[7] = match (m, n, k) {
             (2..=160, 1996, 768) => 0,
+            // OUTPUT_TYPE split counts 8, 5 and 3, rounded up to a K16
+            // boundary. Checked against probe_dit.py --prefix captures.
             (2..=16, 768, 1996) => 256,
+            (17..=128, 768, 1996) => 400,
+            (129..=160, 768, 1996) => 672,
             _ => return false,
         };
         self.shader = PREFIX;
@@ -463,6 +467,11 @@ fn prefix_rows() {
         (1, 768, 1996, None),
         (13, 1996, 768, Some(0)),
         (16, 768, 1996, Some(256)),
+        (17, 768, 1996, Some(400)),
+        (128, 768, 1996, Some(400)),
+        (129, 768, 1996, Some(672)),
+        (160, 768, 1996, Some(672)),
+        (161, 768, 1996, None),
         (13, 1995, 768, None),
         (161, 1996, 768, None),
     ] {
