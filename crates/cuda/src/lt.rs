@@ -23,6 +23,9 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
     // this range use the original direct BF16 projection path.
     let (tile, stages, splits) = match (n, k, rows) {
+        // Conditioning keys and values are separate linear projections.
+        // Use a single K accumulator as for the text tower projections.
+        (1280, 512, 2..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
         // Non-split ModernBERT and projector shapes from probe_text.py.
         // Algorithm 21 also fixes the single-tile BF16 accumulation order.
         (2304, 768, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
