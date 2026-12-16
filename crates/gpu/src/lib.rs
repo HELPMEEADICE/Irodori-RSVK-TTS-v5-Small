@@ -108,6 +108,11 @@ pub trait Backend {
     fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()>;
     // t: rows FP32 values (already bf16 rounded if needed). out: rows x 512 FP32.
     fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()>;
+    /// FP32 [rows,96] * [1,96,7] + bias, stride/dilation 1, zero pad 3.
+    /// Return false before writing if the device has no specialized path.
+    fn conv7_mono(&mut self, _out: Id, _x: Id, _w: Id, _b: Id, _rows: usize) -> Result<bool> {
+        Ok(false)
+    }
     #[allow(clippy::too_many_arguments, unused_variables)]
     fn conv7(
         &mut self,

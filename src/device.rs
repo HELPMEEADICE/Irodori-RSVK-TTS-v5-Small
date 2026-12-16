@@ -573,6 +573,19 @@ impl Device {
     }
 }
 impl Device {
+    pub fn conv7_mono(&self, x: &T, w: &T, b: &T) -> Result<Option<T>> {
+        ensure!(
+            x.d == 96 && w.rows == 1 && w.d == 672 && b.len() == 1,
+            "mono shape"
+        );
+        let out = self.empty(x.rows, 1)?;
+        let used =
+            self.pool
+                .borrow_mut()
+                .backend
+                .conv7_mono(out.id(), x.id(), w.id(), b.id(), x.rows)?;
+        Ok(used.then_some(out))
+    }
     pub fn conv7(&self, x: &T, w: &T, b: &T, dilation: usize) -> Result<Option<T>> {
         let out = self.empty(x.rows, x.d)?;
         let success = self.pool.borrow_mut().backend.conv7(

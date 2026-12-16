@@ -31,6 +31,17 @@ impl Device {
             k >= stride && w.d == k * x.d && x.rows.is_multiple_of(stride),
             "conv shape {key}"
         );
+        if k == 7
+            && stride == 1
+            && dilation == 1
+            && w.rows == 1
+            && x.d == 96
+            && std::env::var("IRO_MONO7").as_deref() == Ok("1")
+        {
+            if let Some(y) = self.conv7_mono(x, &w, &b)? {
+                return Ok(y);
+            }
+        }
         if k == 7 && stride == 1 && w.rows == x.d {
             if let Some(y) = self.conv7(x, &w, &b, dilation)? {
                 return Ok(y);
