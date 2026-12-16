@@ -37,6 +37,17 @@ float gelu(float x) {
     float q=0.5*t*(0.254829592+t*(-0.284496736+t*(1.421413741+t*(-1.453152027+t*1.061405429))))*exp(-z*z);
     return x*(x<0.0?q:1.0-q);
 }
+// The timestep frequencies span 256 fixed indices, with exponent in
+// [-9.22, 0]. Split log2(e) and keep the base-2 exponent separate so
+// exp2 sees a small residual rather than a rounded large argument.
+float timeFreq(uint index) {
+    precise float x=(-9.210340371976184*float(index))*(1./256.);
+    const float hi=1.4426950216293335, lo=1.9259629911266175e-8;
+    float power=floor(x*hi);
+    precise float rem=fma(x,lo,fma(x,hi,-power));
+    precise float freq=ldexp(exp2(rem),int(power))*1000.;
+    return freq;
+}
 float activation(float x) {
     return p[8]!=0?roundMixed(x):x;
 }
@@ -141,7 +152,7 @@ void main(){
         case 9: y[(i%d)*p[3]+i/d]=a[i];break;
         case 10: y[i]=normal(i,uvec2(p[2],p[3]));break;
         case 11:{
-            float freq=1000.*exp(-log(10000.)*float(i%256)/256.);
+            float freq=p[2]!=0 ? timeFreq(i%256) : 1000.*exp(-log(10000.)*float(i%256)/256.);
             float t=a[i/256]*freq;
             uint base=i/256*512+i%256;
             vec2 trig=sincosReduced(t);

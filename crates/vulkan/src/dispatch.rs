@@ -79,7 +79,11 @@ impl Grid {
     }
     pub fn element(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[1].div_ceil(128));
-        Self::new(0, [x, y, 1], p)
+        let mut grid = Self::new(0, [x, y, 1], p)?;
+        if p[0] == 11 && std::env::var("IRO_VULKAN_TIME").as_deref() == Ok("1") {
+            grid.constants[2] = 1;
+        }
+        Ok(grid)
     }
     fn norm(p: &[usize]) -> Result<Self> {
         let [x, y] = split(p[0]);
