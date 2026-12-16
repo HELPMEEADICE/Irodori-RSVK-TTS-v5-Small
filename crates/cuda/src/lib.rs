@@ -200,6 +200,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         bf16_rf_bias: gemm.as_deref() == Ok("bf16bias"),
         welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
         sm80: major >= 8,
+        fast_decode: (major, minor) == (12, 0)
+            && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
         flash: match std::env::var("IRO_CUDA_FLASH").as_deref() {
@@ -245,6 +247,7 @@ struct Cuda {
     bf16_rf_bias: bool,
     welford: bool,
     sm80: bool,
+    fast_decode: bool,
     mixed: bool,
     fp16: bool,
     flash: Option<&'static str>,
@@ -689,8 +692,18 @@ impl Backend for Cuda {
         );
         Ok(true)
     }
+    fn prefer_compact_tail(&self) -> bool {
+        self.fast_decode
+    }
+    fn prefer_residual7(&self) -> bool {
+        self.fast_decode
+    }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
-        if std::env::var("IRO_MONO7").as_deref() != Ok("1") {
+        let enabled = match std::env::var("IRO_MONO7") {
+            Ok(value) => value == "1",
+            Err(_) => self.fast_decode,
+        };
+        if !enabled {
             return Ok(false);
         }
         ensure!(
