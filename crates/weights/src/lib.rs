@@ -30,6 +30,7 @@ struct Entry {
 type Index = BTreeMap<String, Entry>;
 
 pub struct Weights {
+    file: File,
     map: Mmap,
     index: Index,
     /// Main config_json or codec metadata.kwargs.
@@ -91,6 +92,7 @@ impl Weights {
             (index, config, Some(text_config))
         };
         Ok(Self {
+            file,
             map,
             index,
             config,
@@ -110,6 +112,14 @@ impl Weights {
         })
     }
 
+    /// Remap the same open file to release resident upload pages without
+    /// evicting unrelated pages or accepting a replacement at the same path.
+    pub fn release_pages(&mut self) -> Result<()> {
+        // SAFETY: the read-only file and its exclusive writer restriction
+        // remain alive, and &mut self excludes all outstanding views.
+        self.map = unsafe { Mmap::map(&self.file)? };
+        Ok(())
+    }
     pub fn names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.index.keys().map(String::as_str)
     }

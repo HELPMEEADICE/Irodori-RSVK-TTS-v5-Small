@@ -104,7 +104,7 @@ impl Engine {
         root: &Path,
         name: &str,
         index: usize,
-        bf: bool,
+        dtype: &str,
         budget: usize,
         step: usize,
         trace: Option<PathBuf>,
@@ -122,7 +122,14 @@ impl Engine {
             (name, backend(name, index)?)
         };
         let tok = Tokenizer::open(root.join("Irodori-TTS-v5-Small/tokenizer/tokenizer.json"))?;
-        let d = Device::open(gpu, root, bf, budget, trace)?;
+        ensure!(
+            matches!(dtype, "fp16" | "bf16" | "fp32" | "auto"),
+            "invalid dtype"
+        );
+        let d = Device::open(gpu, root, dtype != "fp32", budget, trace)?;
+        if dtype == "fp16" {
+            d.set_fp16()?
+        }
         Ok(Self {
             d,
             tok,
@@ -136,7 +143,7 @@ impl Engine {
         })
     }
     pub fn info(&self) -> Value {
-        let mut info = json!({"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":if self.d.bf{"bf16"}else{"fp32"},"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
+        let mut info = json!({"host":rss(),"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":self.d.dtype(),"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
         #[cfg(feature = "cuda")]
         if self.backend == "cuda" {
             if let Ok(m) = iro_cuda::memory(self.index) {
@@ -183,6 +190,7 @@ impl Engine {
     }
     pub fn synth(&mut self, r: &Request, noise_path: Option<&Path>) -> Result<Vec<f32>> {
         let start = Instant::now();
+        let stats_before = self.d.stats();
         ensure!(
             !r.text.trim().is_empty() && r.text.len() <= 65536,
             "invalid text"
@@ -297,8 +305,13 @@ impl Engine {
             fs::write(dir.join("audio.f32"), bytemuck::cast_slice(&audio))?;
             fs::write(dir.join("audio.wav"), audio::wav(&audio)?)?;
         }
+        let stats = self.d.stats();
+        if stats.h2d - stats_before.h2d > 16 * 1024 * 1024 {
+            self.d.main.release_pages()?;
+            self.d.codec.release_pages()?;
+        }
         let total = ms(start);
-        self.last = json!({"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
+        self.last = json!({"allocations":stats.allocations-stats_before.allocations,"h2d":stats.h2d-stats_before.h2d,"d2h":stats.d2h-stats_before.d2h,"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
         Ok(audio)
     }
 }
@@ -306,4 +319,39 @@ impl Engine {
 fn flat_tail() {
     assert_eq!(trim(&[0.; 640]), 0);
     assert_eq!(trim(&[0.6; 640]), 20);
+}
+#[cfg(windows)]
+fn rss() -> Value {
+    // PROCESS_MEMORY_COUNTERS for the current process, no privileged handle.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak: usize,
+        current: usize,
+        rest: [usize; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            size: u32,
+        ) -> i32;
+    }
+    let mut c = Counters {
+        cb: std::mem::size_of::<Counters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a live current-process pseudo-handle and correctly sized writable output.
+    if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } == 0 {
+        return Value::Null;
+    }
+    json!({"rss":c.current,"peak_rss":c.peak})
+}
+#[cfg(not(windows))]
+fn rss() -> Value {
+    Value::Null
 }

@@ -38,6 +38,7 @@ struct Clip {
 struct Job {
     request: Request,
     entered: Instant,
+    admitted: mpsc::Sender<()>,
     reply: mpsc::Sender<Result<Clip>>,
 }
 
@@ -65,11 +66,13 @@ impl State {
     fn render(&self, request: &Request, text: &str) -> Result<Clip> {
         ensure!(!self.stop.load(SeqCst), "Service shutting down");
         let (reply, rx) = mpsc::channel();
+        let (admitted, admission) = mpsc::channel();
         let mut request = request.clone();
         request.text = text.to_owned();
         let job = Job {
             request,
             entered: Instant::now(),
+            admitted,
             reply,
         };
         self.pending.fetch_add(1, SeqCst);
@@ -77,7 +80,11 @@ impl State {
             self.pending.fetch_sub(1, SeqCst);
             bail!("Inference queue full");
         }
-        rx.recv().context("Inference worker stopped")?
+        match admission.recv_timeout(TIMEOUT) {
+            Ok(()) => rx.recv().context("Inference worker stopped")?,
+            Err(mpsc::RecvTimeoutError::Timeout) => bail!("Inference queue timeout"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("Inference worker stopped"),
+        }
     }
 
     fn health(&self) -> Value {
@@ -149,11 +156,8 @@ pub fn serve(mut e: Engine, bind: &str) -> Result<()> {
             continue;
         };
         let waiting = job.entered.elapsed();
-        if waiting > TIMEOUT {
+        if job.admitted.send(()).is_err() {
             state.pending.fetch_sub(1, SeqCst);
-            let _ = job
-                .reply
-                .send(Err(anyhow::anyhow!("Inference queue timeout")));
             continue;
         }
         state.running.store(true, SeqCst);
@@ -292,9 +296,12 @@ fn path(p: &Path) -> Result<PathBuf> {
     let name = p.to_string_lossy().replace('\\', "/");
     ensure!(
         !name.starts_with("//")
-            && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav"))
+            && p.extension()
+                .is_some_and(|x| ["wav", "mp3", "flac", "ogg", "m4a", "aac"]
+                    .iter()
+                    .any(|ext| x.eq_ignore_ascii_case(ext)))
             && p.is_file(),
-        "Only existing local WAV files are accepted"
+        "Expected an existing local WAV, MP3, FLAC, Ogg Vorbis or AAC file"
     );
     Ok(p.canonicalize()?)
 }
@@ -365,6 +372,19 @@ fn voices() -> BTreeMap<String, Value> {
     map
 }
 
+fn speed(body: &Value) -> Result<f64> {
+    let v = body.get("speed").or_else(|| body.get("speed_factor"));
+    let Some(v) = v else { return Ok(1.) };
+    let value = v
+        .as_f64()
+        .or_else(|| v.as_str()?.parse().ok())
+        .context("Expected numeric speed")?;
+    ensure!(
+        (0.25..=4.).contains(&value),
+        "Expected speed between 0.25 and 4"
+    );
+    Ok(value)
+}
 fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<Request> {
     if route == SPEECH {
         let model = body["model"].as_str().unwrap_or(MODEL).to_ascii_lowercase();
@@ -374,11 +394,6 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         !flag(&body["lora_id"]) && !flag(&body["lora_adapter"]),
         "LoRA unavailable"
     );
-    let speed = body["speed"]
-        .as_f64()
-        .or(body["speed_factor"].as_f64())
-        .unwrap_or(1.);
-    ensure!(speed == 1., "Only speed=1 supported");
     let mut references = refs(&body, local)?;
     let name = body["voice"].as_str().or_else(|| {
         if references.is_none() {
@@ -460,6 +475,7 @@ fn message(v: Value) -> Reply {
 
 struct Stream {
     request: Request,
+    speed: f64,
     phrases: Vec<String>,
     legacy: bool,
     framed: bool,
@@ -486,7 +502,10 @@ impl Stream {
         }
     }
     fn packet(&self, state: &State, i: usize) -> Result<Vec<u8>> {
-        let samples = state.render(&self.request, &self.phrases[i])?.samples;
+        let samples = audio::tempo(
+            state.render(&self.request, &self.phrases[i])?.samples,
+            self.speed,
+        )?;
         if self.legacy {
             return stream::ndjson(&samples);
         }
@@ -526,7 +545,26 @@ enum Output {
     Single(Reply),
     Multiple(Box<Stream>, Vec<u8>),
 }
+fn legacy_wav(pcm: &[u8]) -> Vec<u8> {
+    let len = pcm.len() as u32;
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(len + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&24000u32.to_le_bytes());
+    wav.extend_from_slice(&48000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&len.to_le_bytes());
+    wav.extend_from_slice(pcm);
+    wav
+}
 fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Output> {
+    let speed = speed(&body)?;
     let legacy = route == SPEECH && body.get("input").is_none();
     let streaming = ["stream", "stream_mode", "streaming_mode"]
         .iter()
@@ -569,6 +607,7 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
         );
         let s = Stream {
             request,
+            speed,
             phrases,
             legacy,
             framed,
@@ -592,7 +631,9 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
         total += stats["total_ms"].as_f64().unwrap_or_default();
         queue += stats["queue_s"].as_f64().unwrap_or_default();
     }
+    let samples = audio::tempo(samples, speed)?;
     let rate = if legacy { 24000 } else { 48000 };
+    stats["speed"] = json!(speed);
     stats["sample_rate"] = json!(rate);
     stats["audio_s"] = json!(samples.len() as f64 / 48000.);
     stats["segments"] = json!(chunks.len());
@@ -600,13 +641,7 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
     stats["queue_s"] = json!(queue);
     let response = if legacy {
         let pcm = stream::pcm24(&samples)?;
-        let mut wav = audio::wav(&[0.])?;
-        wav.truncate(44);
-        wav[4..8].copy_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
-        wav[24..28].copy_from_slice(&24000u32.to_le_bytes());
-        wav[28..32].copy_from_slice(&48000u32.to_le_bytes());
-        wav[40..44].copy_from_slice(&(pcm.len() as u32).to_le_bytes());
-        wav.extend(pcm);
+        let wav = legacy_wav(&pcm);
         message(json!({"output":{"audio":{"id":state.store(wav)}}}))
     } else {
         let mut bytes = audio::wav(&samples)?;
@@ -674,7 +709,8 @@ fn handle(mut http: Http, state: &State) -> Result<()> {
             let mut body = session.clone();
             body["text"] = json!(text);
             let request = options(state, body, SPEECH, local)?;
-            Ok(state.render(&request, text)?.samples)
+            let speed = speed(session)?;
+            audio::tempo(state.render(&request, text)?.samples, speed)
         });
     }
     let response = match params(&mut http).and_then(|body| route(state, &route_name, body, local)) {
@@ -707,6 +743,22 @@ fn handle(mut http: Http, state: &State) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_pcm_round_trip() -> Result<()> {
+        let pcm = [1u8, 0, 128, 0, 0, 128];
+        let bytes = legacy_wav(&pcm);
+        let reader = hound::WavReader::new(std::io::Cursor::new(bytes))?;
+        assert_eq!(reader.spec().sample_rate, 24000);
+        assert_eq!(
+            reader
+                .into_samples::<i16>()
+                .collect::<Result<Vec<_>, _>>()?,
+            [1, 128, -32768]
+        );
+        assert_eq!(speed(&json!({"speed_factor":"1.15"}))?, 1.15);
+        assert!(speed(&json!({"speed":0})).is_err());
+        Ok(())
+    }
     #[test]
     fn url_form() -> Result<()> {
         let mut params = json!({});

@@ -442,3 +442,15 @@ impl Device {
         self.round(y)
     }
 }
+impl Device {
+    pub fn set_fp16(&self) -> Result<()> {
+        self.pool.borrow_mut().backend.set_fp16()
+    }
+    pub fn dtype(&self) -> &'static str {
+        if self.bf {
+            self.pool.borrow().backend.mixed_dtype()
+        } else {
+            "fp32"
+        }
+    }
+}

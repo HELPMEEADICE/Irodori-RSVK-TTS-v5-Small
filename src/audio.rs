@@ -1,4 +1,4 @@
-//! WAV file boundaries and speaker reference preparation.
+//! Audio file boundaries, optional tempo changes and speaker reference preparation.
 //! The reference project performs this processing on the host before the
 //! first codec upload. All model operations remain on the GPU.
 use anyhow::{ensure, Context, Result};
@@ -32,7 +32,7 @@ pub fn wav(samples: &[f32]) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>> {
+fn decode_wav(path: &Path) -> Result<(Vec<f32>, usize)> {
     let mut reader =
         WavReader::open(path).with_context(|| format!("read reference WAV {}", path.display()))?;
     let spec = reader.spec();
@@ -74,6 +74,85 @@ pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>
     for x in &mut mono {
         *x /= channels as f32;
     }
+    Ok((mono, rate))
+}
+
+fn decode_compressed(path: &Path) -> Result<(Vec<f32>, usize)> {
+    use symphonia::core::{
+        audio::SampleBuffer, errors::Error, formats::FormatOptions, io::MediaSourceStream,
+        probe::Hint,
+    };
+    let mut hint = Hint::new();
+    if let Some(s) = path.extension().and_then(|v| v.to_str()) {
+        hint.with_extension(s);
+    }
+    let source = MediaSourceStream::new(Box::new(std::fs::File::open(path)?), Default::default());
+    let opts = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let mut format = symphonia::default::get_probe()
+        .format(&hint, source, &opts, &Default::default())?
+        .format;
+    let track = format.default_track().context("No default audio track")?;
+    let id = track.id;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
+    let mut mono = Vec::new();
+    let mut rate = 0;
+    let mut scratch: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.into()),
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let decoded = decoder.decode(&packet)?;
+        let spec = *decoded.spec();
+        let ch = spec.channels.count();
+        ensure!(
+            ch > 0
+                && (1..=768000).contains(&spec.rate)
+                && (rate == 0 || rate == spec.rate as usize),
+            "Invalid or changing audio sample rate"
+        );
+        rate = spec.rate as usize;
+        if decoded.frames() == 0 {
+            continue;
+        }
+        if scratch
+            .as_ref()
+            .is_none_or(|s| s.capacity() < decoded.frames() * ch)
+        {
+            scratch = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
+        }
+        let buffer = scratch.as_mut().unwrap();
+        buffer.copy_interleaved_ref(decoded);
+        for frame in buffer.samples().chunks_exact(ch) {
+            let v = frame.iter().sum::<f32>() / ch as f32;
+            ensure!(v.is_finite(), "Nonfinite reference");
+            mono.push(v);
+            if mono.len() == rate * 120 {
+                return Ok((mono, rate));
+            }
+        }
+    }
+    ensure!(!mono.is_empty(), "Empty audio track");
+    Ok((mono, rate))
+}
+
+pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>> {
+    let (mono, rate) = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        decode_wav(path)?
+    } else {
+        decode_compressed(path).with_context(|| format!("decode {}", path.display()))?
+    };
     let mut x = if rate == RATE {
         mono
     } else {
@@ -93,6 +172,80 @@ pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>
         *v *= gain;
     }
     Ok(x)
+}
+
+/// Post-inference tempo processing. The reference uses FFmpeg atempo. This
+/// native WSOLA implementation uses the same speed range and two-stage
+/// decomposition but a different alignment search, so samples may differ.
+pub fn tempo(mut x: Vec<f32>, speed: f64) -> Result<Vec<f32>> {
+    ensure!(
+        (0.25..=4.).contains(&speed),
+        "Expected speed between 0.25 and 4"
+    );
+    if speed == 1. {
+        return Ok(x);
+    }
+    ensure!(x.len() >= 128, "Audio too short for tempo conversion");
+    let target = (x.len() as f64 / speed).round() as usize;
+    if !(0.5..=2.).contains(&speed) {
+        let intermediate = (x.len() as f64 / speed.sqrt()).round() as usize;
+        x = wsola(&x, intermediate);
+    }
+    Ok(wsola(&x, target))
+}
+
+/// Select one contiguous source grain per output hop by normalized
+/// cross-correlation. The search center is the absolute source time, so a
+/// series of similarly pitched syllables cannot accumulate alignment drift.
+fn wsola(x: &[f32], n: usize) -> Vec<f32> {
+    let hop = 1024.min(n / 4).min(x.len() / 4);
+    let width = 2 * hop;
+    let ramp: Vec<_> = (0..hop)
+        .map(|i| 0.5 - 0.5 * (PI * i as f32 / hop as f32).cos())
+        .collect();
+    let mut y = Vec::with_capacity(n + hop);
+    y.extend_from_slice(&x[..width]);
+    let last = x.len() - width;
+    while y.len() < n {
+        let pos = y.len() - hop;
+        let center = (pos * last / (n - width)).min(last);
+        let begin = center.saturating_sub(hop / 2);
+        let end = (center + hop / 2).min(last);
+        let overlap = &y[pos..];
+        let score = |offset: usize, stride: usize| {
+            let mut dot = 0.;
+            let mut energy = 0.;
+            for j in (0..hop).step_by(stride) {
+                let v = x[offset + j];
+                dot += v * overlap[j];
+                energy += v * v;
+            }
+            dot / (energy + 1e-12f32).sqrt()
+        };
+        let mut best = center;
+        let mut best_score = score(center, 4);
+        for offset in (begin..=end).step_by(4) {
+            let s = score(offset, 4);
+            if s > best_score {
+                best = offset;
+                best_score = s;
+            }
+        }
+        best_score = score(best, 1);
+        for offset in best.saturating_sub(4).max(begin)..=(best + 4).min(end) {
+            let s = score(offset, 1);
+            if s > best_score {
+                best = offset;
+                best_score = s;
+            }
+        }
+        for j in 0..hop {
+            y[pos + j] += ramp[j] * (x[best + j] - y[pos + j]);
+        }
+        y.extend_from_slice(&x[best + hop..best + width]);
+    }
+    y.truncate(n);
+    y
 }
 
 /// torchaudio.functional.resample defaults, sinc_interp_hann, width 6.
@@ -182,6 +335,43 @@ fn integrated_lufs(x: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tempo_preserves_pitch() -> Result<()> {
+        let x: Vec<_> = (0..RATE)
+            .map(|i| (440. * 2. * PI * i as f32 / RATE as f32).sin())
+            .collect();
+        assert_eq!(tempo(x.clone(), 1.)?, x);
+        for speed in [0.25, 0.75, 1.15, 2., 4.] {
+            let y = tempo(x.clone(), speed)?;
+            assert_eq!(y.len(), (x.len() as f64 / speed).round() as usize);
+            let crossings = y.windows(2).filter(|w| w[0] <= 0. && w[1] > 0.).count();
+            let hz = crossings as f32 * RATE as f32 / y.len() as f32;
+            assert!((hz - 440.).abs() < 6., "speed {speed}, pitch {hz}");
+        }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "set IRODORI_GOLDEN to a directory with audio.wav plus MP3, Ogg Vorbis and FLAC encodings"]
+    fn compressed_speech() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("IRODORI_GOLDEN")?);
+        let src = load_reference(&dir.join("audio.wav"), None)?;
+        for ext in ["mp3", "flac", "ogg"] {
+            let y = load_reference(&dir.join(format!("audio.{ext}")), None)?;
+            let dot = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(&u, &v)| f64::from(u) * f64::from(v))
+                    .sum::<f64>()
+            };
+            let cosine = dot(&src, &y) / (dot(&src, &src) * dot(&y, &y)).sqrt();
+            println!("{ext} samples {} vs {} cosine {cosine}", y.len(), src.len());
+            assert!(src.len().abs_diff(y.len()) <= 1024 && cosine > 0.99);
+            if ext == "flac" {
+                assert_eq!(src, y);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn signed_pcm_rounding() -> Result<()> {
         let half = 2f32.powi(-32);

@@ -15,7 +15,7 @@ struct Opt {
     models: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 0)]
     device: usize,
-    #[arg(long,global=true,value_parser=["fp32","bf16"])]
+    #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
     budget_mib: usize,
@@ -115,7 +115,7 @@ fn main() -> Result<()> {
         &root,
         backend,
         o.device,
-        dtype != "fp32",
+        dtype,
         o.budget_mib,
         o.tile,
         o.trace,
@@ -212,6 +212,6 @@ fn main() -> Result<()> {
     }
     Ok(())
 }
-mod stream;
 mod server;
+mod stream;
 use server::serve;

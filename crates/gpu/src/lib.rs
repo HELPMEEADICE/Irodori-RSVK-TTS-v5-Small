@@ -90,6 +90,12 @@ pub enum Op {
 // 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
 // 12 softplus(a), 13 exp(clamp(a, -3, 3))
 pub trait Backend {
+    fn set_fp16(&mut self) -> Result<()> {
+        anyhow::bail!("FP16 is unavailable on this backend")
+    }
+    fn mixed_dtype(&self) -> &'static str {
+        "bf16"
+    }
     // Same stream/command ordering as run(). Fills len f32 values with independent N(0,1).
     fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()>;
     // t: rows FP32 values (already bf16 rounded if needed). out: rows x 512 FP32.
