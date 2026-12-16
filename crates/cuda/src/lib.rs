@@ -138,6 +138,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack16",
+        "packed_swiglu",
         "expand_bf16",
         "bias_round",
         "modulate",
@@ -207,6 +208,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         welford: std::env::var("IRO_CUDA_WELFORD").ok().map(|v| v == "1"),
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
+        sm120: (major, minor) == (12, 0),
         fast_decode: (major, minor) == (12, 0)
             && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
@@ -232,13 +234,28 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 type Command = (Op, Id, Id, Id, Id);
+#[derive(Clone, Copy)]
+struct PackedMlp {
+    out: Id,
+    x: Id,
+    weights: [Id; 3],
+    rows: usize,
+}
+
+#[derive(Default)]
+struct Recording {
+    // A packed MLP owns its scratch region until it has produced the
+    // FP32 output. Keep peephole passes local to each ordinary span.
+    groups: Vec<(Vec<Command>, PackedMlp)>,
+    commands: Vec<Command>,
+}
 struct Cuda {
     // A graph may reference every buffer, scratch and cuBLAS workspace. Drop
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
     profile: Option<Box<Profile>>,
-    recording: Option<Vec<Command>>,
+    recording: Option<Recording>,
     enable_graphs: bool,
     fold_rounds: bool,
     stream: Arc<CudaStream>,
@@ -258,6 +275,7 @@ struct Cuda {
     welford: Option<bool>,
     legacy_gelu: bool,
     sm80: bool,
+    sm120: bool,
     fast_decode: bool,
     mixed: bool,
     fp16: bool,
@@ -303,6 +321,87 @@ macro_rules! launch {
 }
 
 impl Cuda {
+    fn run_mlp(&mut self, op: PackedMlp) -> Result<()> {
+        const D: usize = 1280;
+        const H: usize = 3680;
+        let PackedMlp {
+            out,
+            x,
+            weights,
+            rows,
+        } = op;
+        ensure!(
+            out != x && !weights.contains(&out),
+            "CUDA MLP requires distinct output"
+        );
+        self.stream.context().bind_to_thread()?;
+        let len = size(&[rows, D])?;
+        let hidden = size(&[rows, H])?;
+        let y = self.fp(out, len)?;
+        let input = self.fp(x, len)?;
+        let [w1, w3, w2] = weights.map(|id| self.ptr(id, 2 * D * H));
+        let (w1, w3, w2) = (w1?, w3?, w2?);
+        // X / Y alias the first slot. SwiGLU overwrites the gate, after
+        // which the second projection input is no longer used. At 3000
+        // rows all three slots together fit the existing 64 MiB capacity.
+        let slot = (2 * len).next_multiple_of(256);
+        let branch = (2 * hidden).next_multiple_of(256);
+        self.packed = None;
+        let xy = self.workspace(slot + 2 * branch)?;
+        let gate = xy + slot as u64;
+        let up = gate + branch as u64;
+        if let Some(p) = &mut self.profile {
+            p.tag("PackedMLP", [rows, H, D]);
+        }
+        launch!(self, "pack16", len, xy, input, len as u32, 0u32);
+        for (n, k, w, src, dst) in [
+            (H, D, w1, xy, gate),
+            (H, D, w3, xy, up),
+            (D, H, w2, gate, xy),
+        ] {
+            if n == D {
+                launch!(
+                    self,
+                    "packed_swiglu",
+                    hidden / 4,
+                    gate,
+                    up,
+                    (hidden / 4) as u32
+                );
+            }
+            measure!(
+                self,
+                if n == D { "gemm_down" } else { "gemm_up" },
+                Call::Blas,
+                unsafe {
+                    cublas::result::gemm_ex(
+                        *self.blas.handle(),
+                        T,
+                        N,
+                        n as i32,
+                        rows as i32,
+                        k as i32,
+                        (&1f32 as *const f32).cast(),
+                        w as _,
+                        CUDA_R_16BF,
+                        k as i32,
+                        src as _,
+                        CUDA_R_16BF,
+                        k as i32,
+                        (&0f32 as *const f32).cast(),
+                        dst as _,
+                        CUDA_R_16BF,
+                        n as i32,
+                        CUBLAS_COMPUTE_32F,
+                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )?;
+                }
+            );
+        }
+        launch!(self, "expand_bf16", len, y, xy, 0u64, len as u32, D as u32);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn residual_conv7(
         &mut self,
@@ -713,6 +812,29 @@ impl Backend for Cuda {
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
     }
+    fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
+        if !(self.sm120
+            && self.mixed
+            && !self.fp16
+            && self.bf16_output
+            && (1024..=3000).contains(&rows))
+        {
+            return Ok(false);
+        }
+        let op = PackedMlp {
+            out,
+            x,
+            weights,
+            rows,
+        };
+        self.run_mlp(op)?;
+        if let Some(record) = &mut self.recording {
+            record
+                .groups
+                .push((std::mem::take(&mut record.commands), op));
+        }
+        Ok(true)
+    }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         let enabled = match std::env::var("IRO_MONO7") {
             Ok(value) => value == "1",
@@ -753,7 +875,7 @@ impl Backend for Cuda {
     fn graph_begin(&mut self) {
         self.packed = None;
         self.graph = None;
-        self.recording = self.enable_graphs.then(Vec::new);
+        self.recording = self.enable_graphs.then(Recording::default);
     }
     fn graph_end(&mut self) -> Result<()> {
         self.packed = None;
@@ -761,7 +883,7 @@ impl Backend for Cuda {
         let Some(cmds) = self.recording.take() else {
             return Ok(());
         };
-        if cmds.is_empty() {
+        if cmds.commands.is_empty() && cmds.groups.is_empty() {
             return Ok(());
         }
         // The original dispatches already ran eagerly. Only capture a second
@@ -779,7 +901,13 @@ impl Backend for Cuda {
             self.enable_graphs = false;
             return Ok(());
         }
-        let submitted = self.capture(&cmds);
+        let submitted = (|| {
+            for (span, mlp) in &cmds.groups {
+                self.capture(span)?;
+                self.run_mlp(*mlp)?;
+            }
+            self.capture(&cmds.commands)
+        })();
         // Always leave capture mode, including after a rejected operation.
         let finished = self.stream.end_capture(CUgraphInstantiate_flags(0));
         if let (Some(p), Some(start)) = (&mut self.profile, started) {
@@ -1388,7 +1516,7 @@ impl Cuda {
             }
         }
         if let Some(record) = &mut self.recording {
-            record.push((op, out, a, b, c));
+            record.commands.push((op, out, a, b, c));
         }
         Ok(())
     }

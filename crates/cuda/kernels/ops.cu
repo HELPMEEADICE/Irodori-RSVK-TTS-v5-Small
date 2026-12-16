@@ -33,6 +33,19 @@ KERNEL pack16(unsigned short *y, const float *x, int length,int fp16) {
 __device__ __forceinline__ float round_mixed(int fp16,float x) {
     return unpack_value(pack_value(x,fp16),fp16);
 }
+__device__ __forceinline__ unsigned short swiglu_component(unsigned short gate,unsigned short up) {
+    float v=unpack_value(gate,0);
+    float act=round_mixed(0,v/(1.f+expf(-v)));
+    return to_bf(act*unpack_value(up,0));
+}
+// A thread reads and rewrites exactly one vector of the gate matrix.
+// Preserve the independent round after SiLU and after multiplication.
+KERNEL packed_swiglu(ushort4 *gate,const ushort4 *up,int length) {
+    INDEX;
+    ushort4 a=gate[i], b=up[i];
+    gate[i]=make_ushort4(swiglu_component(a.x,b.x),swiglu_component(a.y,b.y),
+                         swiglu_component(a.z,b.z),swiglu_component(a.w,b.w));
+}
 // Direct BF16 output already includes the GEMM epilogue rounding.
 // The optional bias is applied as a separate BF16 add, as in RF out_proj.
 KERNEL expand_bf16(float *y, const unsigned short *x, const float *bias, int length, int d) {
