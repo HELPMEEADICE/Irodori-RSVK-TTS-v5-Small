@@ -12,3 +12,13 @@
 - Vulkan 保序路径在 10 项短句重放和三句 BF16、FP32 固定噪声下与旧版 WAV SHA256 一致。历史波形超限未解决。独立的时间指数实验把 timestep 差异从 30/20480 降至 0，时间表仍差 3/153600。三句首块真实 MLP 四项单独注入时 MMA_TAIL 逐位通过，常规 FP32 顺序 w1、w3 分别差 1198 和 1222 项。
 
 用 capture_rf.py --step N 对应 Rust 的 IRO_TRACE_STEP=N。rf_out_norm 与 rf_out_proj 指采样器末端，out_proj 指 DACVAE。ablate.py 做逐阶段注入，candidates.py 同时检查生产 WAV、无图逐层、自动时长。只在同一个步号和同一批次布局下解释误差。
+
+## 分段归约复现
+
+2e21658 的 CUDA 候选采用 IRO_CUDA_GEMM=bf16ref、IRO_CUDA_FLASH=k8，IRO_CUDA_WELFORD、IRO_BF16_DT、IRO_BATCH_CFG、IRO_CFG_TABLE、IRO_MONO7、IRO_COMPACT_TAIL 均设 1。PyTorch 12.8 系列 cuBLASLt 速度投影对 52–532 行做 BF16 部分和，偏置加在汇总结果舍入后。CUDA 13.3 的同名偏置融合不能直接复现。分离后 1–768 全行数和补充 16 组至 3000 行的结果及图重放逐位匹配。10 项短回归（9 项 FP32 和 1 项 BF16）通过。三句第 21 步起偏离，生产 WAV 40.435 dB、峰差 0.03378，图与追踪差 1 个 PCM 单位。
+
+15454a5、d7e4fe2 对应 bf16dit 改动。实测 2319 次投影调度，CFG 关闭后 177 行 QKV 及回投使用分段，354 行不分段。三句全部 40 步速度、latent 逐位一致。192 对原阈值通过，浮点波形峰差 3.994e-6、116.716 dB。生产 WAV 97.767 dB、峰差 1/32768、余弦 0.999999999916、LSD 0.00303 dB。
+
+同一三句在 Vulkan 1e0245f 实验组合也恢复时长 177.433422，前 20 步一致，生产 WAV 40.712 dB、峰差 0.02829，与追踪 WAV 逐位相同。该组合设置 IRO_VULKAN_SDPA=efficient8，IRO_VULKAN_WELFORD、IRO_VULKAN_TIME、IRO_VULKAN_TEXT_SPLIT、IRO_VULKAN_RF_SPLIT、IRO_VULKAN_MMA_TAIL、IRO_VULKAN_RMS1280、IRO_VULKAN_ROPE、IRO_BF16_DT、IRO_BATCH_CFG、IRO_CFG_TABLE 均为 1。
+
+新增 long.py 采用相同 110 词元、固定 1500 帧，记录 17 项实数张量和 2880000 个 PCM 样本。数值对照关闭 PyTorch 两种 TF32。CUDA bf16ref 与 Python 对照中，IDs、初始噪声逐位相同，文本相对 L2 0.00749，最终 latent 0.27942，波形 SNR 6.013 dB，生产和追踪 WAV 逐位一致但二者均超限。注入同一文本编码后首步速度仍偏差 30116 项，继续定位。
