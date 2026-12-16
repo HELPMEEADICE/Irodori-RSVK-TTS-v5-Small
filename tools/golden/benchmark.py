@@ -16,7 +16,10 @@ p.add_argument("--mixed",action="store_true")
 p.add_argument("--budget-mib",type=int,default=6144)
 p.add_argument("--out",type=Path,required=True)
 p.add_argument("--ref-wav")
+p.add_argument("--no-cudnn-tf32",action="store_true",help="disable cuDNN TF32 only, without changing cuBLAS")
 args=p.parse_args()
+if args.out.resolve().is_relative_to(args.reference.resolve()):
+    p.error("write benchmark results outside the reference tree")
 os.environ.update(HF_HUB_OFFLINE="1",TRANSFORMERS_OFFLINE="1",IRODORI_SDPA_CUDNN="0")
 sys.path.insert(0,str(args.reference.resolve()))
 import torch
@@ -28,6 +31,8 @@ for name in ["path","codec_path"]:
 cfg["model"].update(device="cuda",dtype="bfloat16",warmup=False)
 if args.budget_mib:
     torch.cuda.set_per_process_memory_fraction(args.budget_mib*1048576/torch.cuda.get_device_properties(0).total_memory)
+if args.no_cudnn_tf32:
+    torch.backends.cudnn.allow_tf32=False
 engine=Engine(cfg)
 seconds=list(map(float,args.seconds.split(",")))
 args.out.parent.mkdir(exist_ok=True,parents=True)
@@ -44,8 +49,12 @@ with args.out.open("w",encoding="utf8") as f:
             torch.cuda.synchronize()
             elapsed=time.perf_counter()-t
             assert len(y)==int(sec*48000) and rate==48000
+            if args.no_cudnn_tf32 and torch.backends.cudnn.allow_tf32:
+                raise RuntimeError("cuDNN TF32 was enabled during the controlled run")
             free,total=torch.cuda.mem_get_info()
             stats.update(seconds=sec,samples=len(y),warmup=i<args.warmup,wall_ms=elapsed*1000,rtf=elapsed/sec,
+                         matmul_tf32=torch.backends.cuda.matmul.allow_tf32,
+                         cudnn_tf32=torch.backends.cudnn.allow_tf32,cudnn_version=torch.backends.cudnn.version(),
                          driver_used=total-free,pool_peak=torch.cuda.max_memory_reserved(),
                          retries=torch.cuda.memory_stats()["num_alloc_retries"],oom=torch.cuda.memory_stats()["num_ooms"])
             print(json.dumps(stats),file=f,flush=True)

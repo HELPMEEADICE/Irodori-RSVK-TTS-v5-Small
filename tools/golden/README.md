@@ -192,3 +192,44 @@ $extra = "golden/phase2/rf-bf16"
 | 200、500 | 32×32 | 128×1 | 8 |
 
 开启低精度归约的两组拆分配置使用 `REDUCTION_SCHEME_OUTPUT_TYPE`，重复输入的输出均与 354 行 Python 原始投影逐位一致。未报告拆分的两组配置则都与禁用低精度归约的矩阵偏置 `addmm` 结果逐位相同。仅对 354 行关闭低精度归约许可时，库仍报告同一 tile、stages 和 9 个拆分，归约变为 `REDUCTION_SCHEME_COMPUTE_TYPE`。上述数据不能外推成其他显卡、库版本或任意 M 的调度规则。
+
+### 连续扫描投影行数
+
+第一条命令同时保存 `out_proj_weight.f32`、`out_proj_bias.f32` 和每种形状的输出，用于两端离线微测。权重、逐行结果和原始日志仅存本机。后两条命令分开执行，以便在 Python 退出、库日志写完后再生成 CSV。CSV 中 `M` 是合并 CFG 后的总行数，`N` 是输出宽度，`K` 是输入宽度。完整日志中的单条调用若缺少拆分字段，则在 CSV 中保留空白。完全缺失的调用不可推断。
+
+~~~powershell
+& $py -B -X utf8 tools/golden/probe_output.py --models "$ref/models" --base $base --extra golden/phase2/ffn-bf16 --rust $rustTrace --out golden/phase2/outbound --profile-rows @(1..768)
+& $py -B -X utf8 tools/golden/probe_dit.py --models "$ref/models" --trace golden/phase2/ffn-bf16 --log golden/phase2/dit.log
+& $py -B -X utf8 tools/golden/probe_dit.py --log golden/phase2/dit.log --csv golden/phase2/dit.csv
+~~~
+
+上述环境中，输出投影的 768 个结果按相同输入逐位比较，M=52–532 与原 354 行的 BF16 拆分归约一致，M=1–51、533–768 与矩阵偏置 `addmm` 禁用低精度归约时一致。日志中 M=52–192、225–416、481–491、513–532 的 `numSplitsK` 为 9，M=193–224、417–480、492–512 为 8。M=1 的算法未在直接 `cublasLtMatmul` 调用中确认。
+
+无偏置投影扫描的 2319 条调用覆盖三个矩阵形状，每个形状逐一测 M=1–768 及 1000、1125、1500、2250、3000。下表列出报告 `REDUCTION_SCHEME_OUTPUT_TYPE` 的所有行数范围。均使用算法 21 和 stages 32×4。拆分数 4、6 对应 256×64 分块，其余对应 128×128 分块。
+
+| 无偏置投影 | N × K | 拆分数 2 | 拆分数 3 | 拆分数 4 | 拆分数 6 |
+|---|---|---|---|---|---|
+| Q、K、V、gate、Wo 的矩阵形状 | 1280 × 1280 | 257–288 | 161–256 | 无 | 无 |
+| MLP W1、W3 | 3680 × 1280 | 65–96 | 无 | 无 | 无 |
+| MLP W2 | 1280 × 3680 | 257–288 | 161–256 | 129–160 | 97–128 |
+
+第 20 步关闭 CFG 后，三句样例的 M 从 354 切到 177。此时 Rust 的首层注意力输入已和参考逐位一致，而动态 V 有 59712 个不同值。把同一输入与模型权重交给 PyTorch 的 177 行投影，结果与第 20 步动态 V 的 226560 个值完全一致。这一偏差出现在首个 MLP 前。
+
+### 60 秒同噪声对照
+
+以下命令只需首次生成一次 Python 数据。输入为 `benchmarks/long.txt`、原始模型、BF16 主干、FP32 DACVAE、固定 1500 帧、seed 42、40 步、默认独立 CFG、无参考音频、不剪尾、关闭 TF32。Python 生成与 Rust 回放分进程执行。复用前校验参数、17 个张量和整个 WAV 的 SHA256。保留首步、CFG 切换前后和末步的速度，以及对应更新前后的采样状态。完整保留 2880000 个 FP32 样本和 PCM16 波形。Rust 追踪仍使用实际分块，临时张量比较后释放，仅长期保留生产 WAV、各指标与日志。
+
+~~~powershell
+& $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --capture $ref
+& $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --verify
+& $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --models "$ref/models" --exe $exe --backend cuda --out golden/phase2/cuda-long
+& $py -B -X utf8 tools/golden/long.py --golden golden/phase2/long60 --models "$ref/models" --exe $exe --backend vulkan --out golden/phase2/vk-long
+~~~
+
+`--capture` 需新目录并独占 GPU，`--verify` 仅读取文件。生产与追踪串行执行，均使用同一份噪声。结果文件 `report.json` 含 Python 与追踪、Python 与生产、追踪与生产的误差。`spectral.json` 含 512、1024、2048 点频谱、削波与瞬态检查。若统计中未明示紧凑分块策略，会检查两种可能的接缝位置并在 `candidate_compact_layouts` 标记。指标沿用 `suite.py` 的 BF16 阈值，任一超限返回非零。
+
+### 诊断开关的范围
+
+- `candidates.py` 和 `long.py` 先清除继承的 `IRO_*` 变量，再从 `--variant 名称:IRO_变量=值,IRO_变量=值` 设置明确候选，未指定时走编译版本默认路径。两者禁止从候选参数注入、改追踪范围或强制关图。短句及 177 帧矩阵使用无图整段解码，长句使用无图分块解码，各自另跑一次生产路径。生产结果单独与 Python 比较。
+- `ablate.py` 继承后端实验选项，自行设置 `IRO_TRACE_STEP`、`IRO_TRACE_FILTER` 和临时 `IRO_INJECT_DIR`。仅用于无图归因。不得将手动注入和图优化混用。每步使用同一份 Python 输入可能掩盖前序误差，须同时查看未注入的基线。
+- `probe_dit.py` 与 `probe_output.py --profile-rows` 只在各自进程内启用库日志。行数扫描重用真实输入，适合对照分段归约，不能代表该长度的完整推理。所有带追踪、剖析、导出或注入的耗时均不用于性能验收。

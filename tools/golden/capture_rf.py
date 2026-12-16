@@ -1,5 +1,6 @@
 """Supplement a fixed-duration text-only capture with RF inputs for isolated replay."""
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -16,36 +17,64 @@ def main():
     parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
     parser.add_argument("--step", type=int, default=0, help="zero-based RF step for block and SDPA traces")
     parser.add_argument("--rf-mlp", type=int, help="export inputs, weights and outputs for one RF MLP block")
+    parser.add_argument("--blocks", type=int, choices=range(1, 13), default=12,
+                        help="store only the first N RF blocks while evaluating all 12")
+    parser.add_argument("--also", nargs=3, metavar=("BASE", "OUT", "STEP"), action="append",
+                        help="trace another case with the same runtime, flags and precision")
     args = parser.parse_args()
-    if not 0 <= args.step < 40:
-        parser.error("--step must be between 0 and 39")
     if args.rf_mlp is not None and not 0 <= args.rf_mlp < 12:
         parser.error("--rf-mlp must be between 0 and 11")
     root = args.reference.resolve()
-    if args.out.resolve().is_relative_to(root) or args.out.exists():
-        parser.error("choose a new output directory outside the reference tree")
-    base = json.loads((args.base / "manifest.json").read_text("utf8"))
-    opts = base["args"]
-    if (base["matmul_tf32"] or base["cudnn_tf32"] or opts["predict"] or opts["trim_tail"]
-            or opts["steps"] != 40 or any(opts[k] for k in ("ref_wav", "continuation_wav",
-                                                          "voice_caption", "style_caption"))):
-        parser.error("expected fixed duration, text only, 40 steps, no trim, no TF32")
+    jobs = []
+    destinations = set()
+    for src, dest, step in [(args.base, args.out, args.step), *(args.also or [])]:
+        dest = Path(dest).resolve()
+        if dest.is_relative_to(root) or dest.exists() or dest in destinations:
+            parser.error("choose distinct new output directories outside the reference tree")
+        destinations.add(dest)
+        if not str(step).isdigit() or not 0 <= int(step) < 40:
+            parser.error("step must be between 0 and 39")
+        base = json.loads((Path(src) / "manifest.json").read_text("utf8"))
+        opts = base["args"]
+        if (base["matmul_tf32"] or base["cudnn_tf32"] or opts.get("predict") or opts["trim_tail"]
+                or opts["steps"] != 40 or any(opts.get(k) for k in ("ref_wav", "continuation_wav",
+                                                              "voice_caption", "style_caption"))):
+            parser.error("expected fixed duration, text only, 40 steps, no trim, no TF32")
+        jobs.append((base, argparse.Namespace(out=dest, step=int(step), rf_mlp=args.rf_mlp,
+                                               text_mlp=args.text_mlp, blocks=args.blocks)))
+    if len({base["args"]["precision"] for base, _ in jobs}) != 1:
+        parser.error("all captures must use the same precision")
     sys.dont_write_bytecode = True
     os.environ.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
     sys.path.insert(0, str(root))
     import torch
-    from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest
-    from irodori_tts import generation
+    from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey
 
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
-    args.out.mkdir(parents=True)
     rt = InferenceRuntime.from_key(RuntimeKey(
         checkpoint=str(root / "models/Irodori-TTS-v5-Small/model.safetensors"),
         codec_repo=str(root / "models/Semantic-DACVAE-Japanese-32dim/weights.pth"),
         model_precision=opts["precision"], model_device="cuda", codec_device="cuda"))
+    rt.model.velocity_graphs = None
+    for base, args in jobs:
+        with ExitStack() as stack:
+            rt._last_text = rt._last_speaker = None
+            capture(rt, base, args, stack)
+
+
+def capture(rt, base, args, stack):
+    import torch
+    from irodori_tts.inference_runtime import SamplingRequest
+    from irodori_tts import generation
+
+    args.out.mkdir(parents=True)
     model = rt.model
-    model.velocity_graphs = None
+    opts = base["args"]
     tensors = {}
+
+    def hook(module, fn, *, before=False):
+        register = module.register_forward_pre_hook if before else module.register_forward_hook
+        stack.callback(register(fn).remove)
 
     def save(name, tensor, *, selected_step=False):
         array = tensor.detach().float().cpu().contiguous().numpy()
@@ -60,6 +89,7 @@ def main():
         tensors[name] = dict(sha256=digest, shape=list(array.shape), dtype=str(tensor.dtype))
 
     timesteps, times, mods = [], [], []
+    cfg_rows = []
     text_layers = 0
     rf_layers = 0
     sdpa = torch.nn.functional.scaled_dot_product_attention
@@ -67,7 +97,7 @@ def main():
     def trace_sdpa(query, key, value, attn_mask=None, *a, **kw):
         nonlocal text_layers, rf_layers
         y = sdpa(query, key, value, attn_mask, *a, **kw)
-        if query.shape[1] == 20 and len(times) == args.step + 1 and rf_layers < 12:
+        if query.shape[1] == 20 and len(times) == args.step + 1 and rf_layers < args.blocks:
             # RF uses an additive mask with inactive placeholder conditions.
             # Compact only the fully masked keys, preserving the active order.
             valid = attn_mask[0, 0, 0] == 0
@@ -93,7 +123,7 @@ def main():
         def after(_, inputs, output):
             if len(times) == args.step + 1:
                 save(f"block_all_{i}", output)
-                if args.step:
+                if args.step or f"block_{i}" not in base["tensors"]:
                     save(f"block_{i}", output[0], selected_step=True)
         return before, after
 
@@ -123,22 +153,24 @@ def main():
             return hook
 
         for i, layer in enumerate(model.pretrained_text_backbone.backbone.layers):
-            layer.attn_norm.register_forward_hook(save_output(f"text_attn_norm_{i}"))
-            layer.attn.Wqkv.register_forward_hook(save_output(f"text_qkv_{i}"))
-            layer.mlp_norm.register_forward_hook(save_output(f"text_mlp_norm_{i}"))
-            layer.mlp.Wi.register_forward_hook(save_output(f"text_wi_{i}"))
-            layer.mlp.Wo.register_forward_pre_hook(save_input(f"text_geglu_{i}"))
-            layer.mlp.Wo.register_forward_hook(save_output(f"text_wo_{i}"))
+            hook(layer.attn_norm, save_output(f"text_attn_norm_{i}"))
+            hook(layer.attn.Wqkv, save_output(f"text_qkv_{i}"))
+            hook(layer.mlp_norm, save_output(f"text_mlp_norm_{i}"))
+            hook(layer.mlp.Wi, save_output(f"text_wi_{i}"))
+            hook(layer.mlp.Wo, save_input(f"text_geglu_{i}"), before=True)
+            hook(layer.mlp.Wo, save_output(f"text_wo_{i}"))
 
     for i, block in enumerate(model.blocks):
-        before, after = trace_block(i)
-        block.attention.register_forward_pre_hook(before)
-        if args.step:
-            block.attention.register_forward_hook(trace_selected(f"attention_{i}"))
-        block.register_forward_hook(after)
+        if i < args.blocks:
+            before, after = trace_block(i)
+            hook(block.attention, before, before=True)
+            if args.step or f"attention_{i}" not in base["tensors"]:
+                hook(block.attention, trace_selected(f"attention_{i}"))
+            hook(block, after)
         for sub in (block.attention_adaln, block.mlp_adaln):
-            sub.modulation = trace_modulation(sub)
+            stack.enter_context(patch.object(sub, "modulation", trace_modulation(sub)))
     def trace_time(module, inputs, output):
+        cfg_rows.append(inputs[0].shape[0])
         timesteps.append(inputs[0][0])
         times.append(output[0])
 
@@ -146,10 +178,10 @@ def main():
         if len(times) == args.step + 1:
             save("rf_out_norm" if module is model.out_norm else "rf_out_proj", output)
 
-    model.out_norm.register_forward_hook(trace_output)
-    model.out_proj.register_forward_hook(trace_output)
-    if args.step:
-        model.in_proj.register_forward_hook(trace_selected("in_proj"))
+    hook(model.out_norm, trace_output)
+    hook(model.out_proj, trace_output)
+    if args.step or "in_proj" not in base["tensors"]:
+        hook(model.in_proj, trace_selected("in_proj"))
     if args.rf_mlp is not None:
         mlp = model.blocks[args.rf_mlp].mlp
 
@@ -165,8 +197,8 @@ def main():
             save("mlp_" + name, output)
 
         for layer in (mlp.w1, mlp.w2, mlp.w3):
-            layer.register_forward_hook(trace_mlp)
-    model.cond_module.register_forward_hook(trace_time)
+            hook(layer, trace_mlp)
+    hook(model.cond_module, trace_time)
     sample = generation.sample_euler_rf_cfg
 
     def trace_sample(*a, **kw):
@@ -180,15 +212,15 @@ def main():
         result = rt.synthesize(SamplingRequest(text=opts["text"], seconds=opts["seconds"],
             seed=opts["seed"], num_steps=opts["steps"], trim_tail=False))
     save("audio", result.audio)
-    if (len(times), len(mods), text_layers, rf_layers) != (40, 40 * 72, 25, 12):
+    if (len(times), len(mods), text_layers, rf_layers) != (40, 40 * 72, 25, args.blocks):
         raise RuntimeError(f"unexpected model trace: {len(times)}, {len(mods)}, {text_layers}, {rf_layers}")
     save("timestep", torch.stack(timesteps))
-    if args.step:
+    if args.step or "time" not in base["tensors"]:
         save("time", times[args.step], selected_step=True)
     save("time_table", torch.stack(times))
     save("modulations", torch.stack(mods).view(40, 72, 1280).transpose(0, 1))
     (args.out / "manifest.json").write_text(json.dumps(dict(tensors=tensors,
-        cfg_rows=[base["tensors"][f"t_{i}"]["shape"][0] for i in range(40)],
+        cfg_rows=cfg_rows, blocks=args.blocks,
         step=args.step, rf_mlp=args.rf_mlp, torch=torch.__version__, precision=opts["precision"]), indent=2), "utf8")
     print(f"Verified base noise, latent, audio. Wrote {len(tensors)-3} additional tensors to {args.out}")
 
