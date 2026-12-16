@@ -42,6 +42,7 @@ struct Vulkan {
     round_linear: bool,
     fp16: bool,
     small_mma: bool,
+    reference_rf: bool,
     mma_tail: bool,
     norm64: bool,
     fma_mlp: bool,
@@ -98,6 +99,32 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     )?)
 }
 fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
+    open_config(
+        index,
+        small_mma,
+        std::env::var("IRO_VULKAN_RF").as_deref() == Ok("1"),
+    )
+}
+
+fn option(key: &str, default: bool) -> bool {
+    std::env::var(key).map_or(default, |value| value == "1")
+}
+
+fn reference_device(nvidia32: bool, id: u32, mma: bool, shuffle: bool, shared: u32) -> bool {
+    nvidia32 && id == 0x2c19 && mma && shuffle && shared >= 41216
+}
+
+#[test]
+fn rf_device_guards() {
+    assert!(reference_device(true, 0x2c19, true, true, 49152));
+    assert!(!reference_device(false, 0x2c19, true, true, 49152));
+    assert!(!reference_device(true, 0x2c18, true, true, 49152));
+    assert!(!reference_device(true, 0x2c19, false, true, 49152));
+    assert!(!reference_device(true, 0x2c19, true, false, 49152));
+    assert!(!reference_device(true, 0x2c19, true, true, 32768));
+}
+
+fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<Vulkan>> {
     let instance = Instance::new()?;
     let mut adapter = instance
         .adapters()?
@@ -127,6 +154,21 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
         let norm64 = adapter.preferred("IRO_VULKAN_NORM64");
         let fma_mlp = adapter.preferred("IRO_VULKAN_FMA_MLP");
         let wide_mlp = adapter.preferred("IRO_VULKAN_FMA_WIDE");
+        let reference_rf = requested_rf
+            && small_mma
+            && reference_device(
+                adapter.nvidia32,
+                adapter.props.device_id,
+                adapter.mma,
+                adapter.shuffle,
+                adapter.props.limits.max_compute_shared_memory_size,
+            )
+            && !SHADERS[EFFICIENT].is_empty()
+            && !super::coop::SHORT_SHADER.is_empty();
+        let sdpa = std::env::var("IRO_VULKAN_SDPA")
+            .unwrap_or_else(|_| if reference_rf { "efficient8" } else { "" }.to_owned());
+        let welford = option("IRO_VULKAN_WELFORD", reference_rf);
+        let rms = option("IRO_VULKAN_RMS1280", reference_rf);
         let mut engine = Box::new(Vulkan {
             profile: None,
             _instance: instance,
@@ -151,27 +193,37 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             round_linear: false,
             fp16: false,
             small_mma,
-            mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
+            reference_rf,
+            mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
             norm64,
             fma_mlp,
             wide_mlp,
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
-            rf_split: std::env::var("IRO_VULKAN_RF_SPLIT").as_deref() == Ok("1"),
-            text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
-            dit_rope: std::env::var("IRO_VULKAN_ROPE").as_deref() == Ok("1"),
-            dit_split: std::env::var("IRO_VULKAN_DIT_SPLIT").as_deref() == Ok("1"),
-            gemv_pair: std::env::var("IRO_VULKAN_GEMV_PAIR").as_deref() == Ok("1"),
-            efficient: matches!(
-                std::env::var("IRO_VULKAN_SDPA").as_deref(),
-                Ok("efficient" | "efficient8")
-            ),
-            split_k: std::env::var("IRO_VULKAN_SDPA").as_deref() == Ok("efficient8"),
+            rf_split: option("IRO_VULKAN_RF_SPLIT", reference_rf),
+            text_split: option("IRO_VULKAN_TEXT_SPLIT", reference_rf),
+            dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
+            dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
+            gemv_pair: option("IRO_VULKAN_GEMV_PAIR", reference_rf),
+            efficient: matches!(sdpa.as_str(), "efficient" | "efficient8"),
+            split_k: sdpa == "efficient8",
             capture: None,
             graph: None,
             retired: Vec::new(),
             replays: 0,
         });
-        engine.init()?;
+        engine.init(welford, rms)?;
+        if reference_rf
+            && (!engine.adapter.mma
+                || !engine.adapter.shuffle
+                || engine.pipelines.len() <= SHADERS.len() + 1
+                || (welford && engine.pipelines[LAYER768] == vk::Pipeline::null())
+                || (rms && engine.pipelines[RMS1280] == vk::Pipeline::null())
+                || (matches!(sdpa.as_str(), "efficient" | "efficient8") && !engine.efficient))
+        {
+            eprintln!("Vulkan RF pipeline unavailable, retrying without the preset");
+            drop(engine);
+            return open_config(index, small_mma, false);
+        }
         engine.profile = profile::Profile::new(&engine)?;
         Ok(engine)
     }
@@ -214,7 +266,7 @@ impl Vulkan {
         );
     }
 
-    unsafe fn init(&mut self) -> Result<()> {
+    unsafe fn init(&mut self, welford: bool, rms: bool) -> Result<()> {
         let d = &self.dev;
         let staging = Buffer::new(d, &self.adapter.mem, STAGE, true)?;
         self.mapped = d
@@ -290,12 +342,8 @@ impl Vulkan {
                 || (i == EFFICIENT && !self.efficient)
                 || (i == MONO && !self.adapter.preferred("IRO_MONO7"))
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
-                || (i == LAYER768
-                    && (!self.adapter.shuffle
-                        || std::env::var("IRO_VULKAN_WELFORD").as_deref() != Ok("1")))
-                || (i == RMS1280
-                    && (!self.adapter.shuffle
-                        || std::env::var("IRO_VULKAN_RMS1280").as_deref() != Ok("1")))
+                || (i == LAYER768 && (!self.adapter.shuffle || !welford))
+                || (i == RMS1280 && (!self.adapter.shuffle || !rms))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
@@ -399,6 +447,9 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn reference_schedule(&self) -> bool {
+        self.reference_rf && self.round_linear && !self.fp16
+    }
     fn set_fp16(&mut self) -> Result<()> {
         ensure!(
             self.arena.is_empty(),
@@ -436,7 +487,11 @@ impl Backend for Vulkan {
             rows <= y.range as usize / (512 * 4) && rows <= x.range as usize / 4,
             "undersized timestep buffer"
         );
-        self.enqueue(Grid::element(&[11, rows * 256])?, [y, x, x, x])
+        let accurate = option("IRO_VULKAN_TIME", self.reference_schedule());
+        self.enqueue(
+            Grid::element(&[11, rows * 256, accurate as usize])?,
+            [y, x, x, x],
+        )
     }
     fn conv7(
         &mut self,

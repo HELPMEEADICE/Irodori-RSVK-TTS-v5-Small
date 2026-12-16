@@ -99,6 +99,10 @@ impl Instance {
                     vk::api_version_major(props.api_version),vk::api_version_minor(props.api_version), bytes>>20,
                     subgroup.subgroup_size, float16.shader_float16!=0,supported("VK_KHR_shader_bfloat16"),supported("VK_KHR_cooperative_matrix"));
                 if std::env::var("IRO_VULKAN_CAPS").as_deref() == Ok("1") {
+                    eprintln!(
+                        "vk_pci vendor={:#06x} device={:#06x}",
+                        props.vendor_id, props.device_id
+                    );
                     eprintln!("vk_caps {info} family={family} timestamp_bits={} ns_per_tick={} shared_limit={} max_storage={} subgroup_ops={:?}", queue.timestamp_valid_bits, props.limits.timestamp_period, props.limits.max_compute_shared_memory_size, props.limits.max_storage_buffer_range, subgroup.supported_operations);
                     for name in [
                         "VK_KHR_cooperative_matrix",

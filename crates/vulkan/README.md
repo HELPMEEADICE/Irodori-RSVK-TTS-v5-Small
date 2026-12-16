@@ -72,6 +72,10 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## 数值对齐实验
 
+设置 `IRO_VULKAN_RF=1` 可在 RTX 5080 Laptop（PCI 10de:2c19）试用 BF16 参考调度。要求 32 线程 shuffle 子组、BF16 协作矩阵、16×16 矩阵管线和至少 41216 字节共享内存。初始化所需管线失败时自动重试原配置。其他设备及未启用时保持原默认设置。
+
+该组合将 `IRO_VULKAN_SDPA` 设为 `efficient8`，并对 `IRO_VULKAN_` 前缀下的 ROPE、RMS1280、MMA_TAIL、RF_SPLIT、TEXT_SPLIT、TIME、WELFORD、GEMV_PAIR、DIT_SPLIT 使用默认值 1。每个单项的显式设置优先。后端通过 `reference_schedule()` 通知共享层使用匹配的时间、分支和采样调度。
+
 `IRO_VULKAN_GEMV_PAIR=1` 实验单行 BF16 条件投影的归约顺序，1280→3840 使用 16 线程跨步，512→1280 使用 32 线程各连续累加 16 项，192→1280 使用 8 线程各连续累加 24 项，最后做树形归约。配合 `IRO_CFG_TABLE=1` 检查 CFG 关闭后的时间表及调制表。
 
 `IRO_VULKAN_DIT_SPLIT=1` 按参考设备 cuBLASLt 逐形状记录对部分 BF16 无偏置 DiT 投影启用分段归约，要求 16×16 协作矩阵管线。1280→1280 在 161–288 行、1280→3680 在 65–96 行、3680→1280 在 97–288 行分段。分段数取实测的 2、3、4 或 6。177 行的两种三段投影经同输入对照，宽度分别为 448 和 1232，末段按剩余元素计算。其他形状的分段宽度仍待复核。
