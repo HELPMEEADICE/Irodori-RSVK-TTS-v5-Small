@@ -1009,7 +1009,7 @@ impl Backend for Cuda {
             && self.conv7 != Some(false)
             && matches!(channels, 96 | 192 | 384)
             && ((2 << 20)..=(8 << 20)).contains(&rows.saturating_mul(channels))
-            && std::env::var("IRO_CUDA_RESIDUAL_REUSE").as_deref() == Ok("1")
+            && std::env::var("IRO_CUDA_RESIDUAL_REUSE").map_or(self.fast_decode, |v| v == "1")
     }
     #[allow(clippy::too_many_arguments)]
     fn residual7(
