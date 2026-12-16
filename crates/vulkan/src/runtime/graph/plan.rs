@@ -54,6 +54,47 @@ pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
     result
 }
 
+// Schedule each dispatch at the earliest legal barrier interval. A read
+// follows the previous writer, while a write follows all previous accesses.
+// Graph allocations cannot move. Treat a partial Copy as writing the whole
+// allocation, and track binding 3 as an output for fused rounding.
+pub(super) fn schedule(nodes: Vec<Node>) -> Vec<Node> {
+    #[derive(Default)]
+    struct Access {
+        next_read: usize,
+        next_write: usize,
+    }
+    let mut dependencies = std::collections::HashMap::new();
+    let mut waves = Vec::<Vec<Node>>::new();
+    for node in nodes {
+        let mut wave = 0;
+        for buffer in node.buffers {
+            let state = dependencies
+                .entry((buffer.buffer, buffer.offset))
+                .or_insert_with(Access::default);
+            wave = wave.max(if node.writes(buffer) {
+                state.next_write
+            } else {
+                state.next_read
+            });
+        }
+        for buffer in node.buffers {
+            let state = dependencies
+                .get_mut(&(buffer.buffer, buffer.offset))
+                .unwrap();
+            state.next_write = state.next_write.max(wave + 1);
+            if node.writes(buffer) {
+                state.next_read = wave + 1;
+            }
+        }
+        if wave == waves.len() {
+            waves.push(Vec::new());
+        }
+        waves[wave].push(node);
+    }
+    waves.into_iter().flatten().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +114,40 @@ mod tests {
         )
         .unwrap();
         Node { grid, buffers }
+    }
+    #[test]
+    fn schedule_preserves_aliases_and_fused_writes() {
+        let order = fuse(vec![
+            map(1, 0, 2),
+            map(2, 1, 11), // first node writes 1 and 2
+            map(3, 2, 2),
+            map(4, 3, 2),
+            map(5, 0, 2), // independent, can move next to the first node
+            map(0, 4, 2), // preserve reads by nodes 1 and 5
+            map(1, 1, 2),
+            map(1, 5, 2), // aliases and WAW
+        ]);
+        let result = schedule(order);
+        let outputs: Vec<_> = result.iter().map(|n| n.buffers[0].offset / 256).collect();
+        assert_eq!(outputs, [1, 5, 3, 1, 4, 1, 0]);
+    }
+    #[test]
+    fn schedule_retains_late_read_before_overwrite() {
+        // Two readers of 3 at distinct depths. The later source-order
+        // reader at depth zero must not erase the earlier reader's hazard.
+        let result = schedule(vec![
+            map(1, 0, 2),
+            map(2, 1, 2),
+            {
+                let mut x = map(4, 2, 2);
+                x.buffers[2] = DescriptorBufferInfo::default().offset(3 * 256).range(64);
+                x
+            },
+            map(5, 3, 2),
+            map(3, 0, 2),
+        ]);
+        let outputs: Vec<_> = result.iter().map(|n| n.buffers[0].offset / 256).collect();
+        assert_eq!(outputs, [1, 5, 2, 4, 3]);
     }
     #[test]
     fn preserves_both_outputs() {

@@ -34,6 +34,11 @@ impl Replay {
         let original = nodes.len();
         let optimize = std::env::var_os("IRO_VULKAN_NO_FUSION").is_none();
         let nodes = if optimize { plan::fuse(nodes) } else { nodes };
+        let nodes = if optimize && std::env::var("IRO_VULKAN_GRAPH_LEVELS").as_deref() == Ok("1") {
+            plan::schedule(nodes)
+        } else {
+            nodes
+        };
         let count = nodes.len() as u32;
         unsafe {
             let mut result = Self {
