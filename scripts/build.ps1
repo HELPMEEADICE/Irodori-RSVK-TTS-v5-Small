@@ -24,7 +24,10 @@ try {
              "benchmarks/optimized.csv","benchmarks/passage.csv",
              "PROFILING.md","OPTIMIZATION.md","NUMERICAL_VALIDATION.md",
              "benchmarks/phase2-base.csv","benchmarks/phase2-cuda-ref.csv",
-             "benchmarks/phase2-vk.csv","benchmarks/phase2-wide.csv","benchmarks/long.txt")
+             "benchmarks/phase2-vk.csv","benchmarks/phase2-wide.csv","benchmarks/long.txt",
+             "benchmarks/phase2-cu-mlp.csv","benchmarks/phase2-vk-rf.csv",
+             "benchmarks/phase2-numeric.csv","benchmarks/phase2-python-ieee.csv",
+             "benchmarks/phase2-telemetry.csv")
     foreach($item in $files) {
         New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
         Copy-Item -LiteralPath $item -Destination "$dest/$item"
@@ -63,6 +66,24 @@ try {
                 }
             } finally { $archive.Dispose() }
         } finally { $stream.Dispose() }
+        # Read the actual compressed payload back. Compare the exact allowlist
+        # and every digest, including config.yaml from the source tree.
+        $zip=[IO.Compression.ZipFile]::OpenRead((Join-Path (Get-Location).Path "$dest-win64.zip"))
+        try {
+            if ($zip.Entries.Count -ne $entries.Count) { throw 'Unexpected package file count' }
+            foreach ($item in $entries) {
+                $entry=$zip.GetEntry($item)
+                if (!$entry) { throw "Missing package entry $item" }
+                $source=if($item -eq 'config.yaml'){'config.yaml'}else{"$dest/$item"}
+                $expected=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+                $inputStream=$entry.Open()
+                try {
+                    $actual=(Get-FileHash -InputStream $inputStream -Algorithm SHA256).Hash
+                } finally { $inputStream.Dispose() }
+                if ($actual -ne $expected) { throw "Mismatched package entry $item" }
+            }
+            Write-Output "Verified $($entries.Count) ZIP entries and SHA256 digests for $Backend"
+        } finally { $zip.Dispose() }
     }
     if ($ModelSource) {
         $src=(Resolve-Path -LiteralPath $ModelSource).Path
