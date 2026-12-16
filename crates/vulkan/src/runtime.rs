@@ -121,6 +121,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
         let queue = dev.get_device_queue(adapter.family, 0);
         let norm64 = adapter.preferred("IRO_VULKAN_NORM64");
         let fma_mlp = adapter.preferred("IRO_VULKAN_FMA_MLP");
+        let wide_mlp = adapter.preferred("IRO_VULKAN_FMA_WIDE");
         let mut engine = Box::new(Vulkan {
             profile: None,
             _instance: instance,
@@ -148,7 +149,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
             norm64,
             fma_mlp,
-            wide_mlp: std::env::var("IRO_VULKAN_FMA_WIDE").as_deref() == Ok("1"),
+            wide_mlp,
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
             rf_split: std::env::var("IRO_VULKAN_RF_SPLIT").as_deref() == Ok("1"),
             text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
