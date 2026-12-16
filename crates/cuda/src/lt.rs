@@ -17,7 +17,7 @@ struct Config {
     splits: u32,
 }
 
-fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
+fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
     use cublasLtMatmulStages_t::*;
     use cublasLtMatmulTile_t::*;
     // PyTorch 2.10 + cuBLAS 12.8 on SM120. Match the contiguous split-K
@@ -92,6 +92,26 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
         (768, 3072, 33..=64) => (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
         (768, 3072, 65..=128) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 5),
         (768, 3072, 129..=160) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 3),
+        // Additional non-split DiT intervals in the same SM120 sweep.
+        // Both PyTorch and cuBLAS may report no split but use different
+        // numbers of accumulators inside the kernel. Select the measured
+        // algorithm 21 tiles to preserve a single K16 accumulator. M=1
+        // used algorithm 13. The other ranges already have plans below.
+        (1280, 1280 | 3680, 2..=16) | (3680, 1280, 2..=16) if short => {
+            (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x2, 0)
+        }
+        (1280, 1280 | 3680, 17..=96) | (3680, 1280, 17..=32) if short => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0)
+        }
+        (1280, 1280, 97..=160) if short => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x2, 0)
+        }
+        (3680, 1280, 33..=64) if short => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0)
+        }
+        (3680, 1280, 97..=128) if short => {
+            (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0)
+        }
         (1280, 1280 | 3680, 161..=256) => {
             (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
         }
@@ -233,6 +253,7 @@ pub struct Velocity {
     dit: bool,
     text: bool,
     prefix: bool,
+    short: bool,
     handle: Handle,
     reference: bool,
 }
@@ -320,7 +341,7 @@ impl Velocity {
             && self.reference
             && (self.text || (n >= 1280 && k >= 1280))
             && (self.prefix || (n != 1996 && k != 1996))
-            && projection(m, n, k).is_some()
+            && projection(m, n, k, self.short).is_some()
     }
 
     pub fn new(reference: bool, mode: &str) -> Result<Self> {
@@ -330,6 +351,7 @@ impl Velocity {
             dit: matches!(mode, "bf16dit" | "bf16text"),
             text: mode == "bf16text",
             prefix: std::env::var("IRO_CUDA_PREFIX_LT").as_deref() == Ok("1"),
+            short: std::env::var("IRO_CUDA_SHORT_LT").as_deref() == Ok("1"),
             handle: Handle(lt::create_handle()?),
             reference,
         })
@@ -405,7 +427,7 @@ impl Velocity {
         let algo = if self.reference {
             use cublasLtMatmulStages_t::*;
             let config = if n != 32 {
-                projection(rows, n, k).unwrap()
+                projection(rows, n, k, self.short).unwrap()
             } else {
                 Config {
                     algorithm: 21,
