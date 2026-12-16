@@ -152,6 +152,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "conv7_input",
         "conv7_weights",
         "conv7_out",
+        "conv7_mono",
         "gaussian",
         "time_embedding",
         "transpose",
@@ -558,6 +559,24 @@ impl Backend for Cuda {
         dilation: usize,
     ) -> Result<bool> {
         self.residual_conv7(out, x, w, b, rows, channels, dilation)
+    }
+    fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
+        ensure!(
+            out != x && out != w && out != b,
+            "CUDA convolution requires distinct output"
+        );
+        self.recording = None;
+        self.packed = None;
+        self.stream.context().bind_to_thread()?;
+        let x = self.fp(x, size(&[rows, 96])?)?;
+        let y = self.fp(out, rows)?;
+        let w = self.fp(w, 96 * 7)?;
+        let bias = self.fp(b, 1)?;
+        if let Some(p) = &mut self.profile {
+            p.tag("Conv7Mono", [rows, 96, 7]);
+        }
+        launch!(self, "conv7_mono", rows * 32, y, x, w, bias, rows as u32);
+        Ok(true)
     }
     fn driver_memory(&self) -> Option<(usize, usize)> {
         self.stream

@@ -23,6 +23,112 @@ fn download(g: &mut dyn Backend, y: Id, n: usize) -> Result<Vec<u8>> {
 
 #[test]
 #[ignore = "requires CUDA"]
+fn mono_conv() -> Result<()> {
+    let mut gpu = iro_cuda::open(0)?;
+    let g = &mut *gpu;
+    let mut seed = 0x96330291;
+    for rows in [1, 3, 8, 17, 1920, 66048] {
+        let x = random(g, rows * 96, &mut seed)?;
+        let w = random(g, 672, &mut seed)?;
+        let b = random(g, 1, &mut seed)?;
+        let y = g.alloc(rows * 4)?;
+        let cols = g.alloc(rows * 672 * 4)?;
+        let run = |g: &mut dyn Backend, direct: bool| -> Result<()> {
+            if direct {
+                assert!(g.conv7_mono(y, x, w, b, rows)?);
+            } else {
+                g.run(
+                    Op::Im2col {
+                        rows,
+                        input: rows,
+                        channels: 96,
+                        k: 7,
+                        stride: 1,
+                        pad: 3,
+                        dilation: 1,
+                    },
+                    cols,
+                    x,
+                    0,
+                    0,
+                )?;
+                g.run(
+                    Op::Linear {
+                        m: rows,
+                        n: 1,
+                        k: 672,
+                        bf16: false,
+                    },
+                    y,
+                    cols,
+                    w,
+                    b,
+                )?;
+            }
+            Ok(())
+        };
+        let profile = rows == 66048 && std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
+        let mut results = Vec::new();
+        for direct in [false, true] {
+            run(g, direct)?;
+            if profile {
+                for _ in 0..4 {
+                    run(g, direct)?;
+                }
+                g.sync()?;
+                let start = Instant::now();
+                for _ in 0..50 {
+                    run(g, direct)?;
+                }
+                g.sync()?;
+                eprintln!(
+                    "mono rows={rows} direct={direct} ms={:.5}",
+                    start.elapsed().as_secs_f64() * 20.
+                );
+            }
+            results.push(download(g, y, rows)?);
+        }
+        let mut max = 0f32;
+        let mut sum = 0f64;
+        let mut different = 0;
+        for (a, b) in results[0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(results[1].as_chunks::<4>().0)
+        {
+            let diff = (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs();
+            max = max.max(diff);
+            sum += f64::from(diff).powi(2);
+            different += usize::from(a != b);
+        }
+        let rmse = (sum / rows as f64).sqrt();
+        eprintln!("mono rows={rows} different={different} max={max:.8} rmse={rmse:.8}");
+        assert!(max < 0.001 && rmse < 0.00005);
+        if profile {
+            if let Some(root) = std::env::var_os("IRO_CUDA_MONO_DUMP") {
+                for (name, buf) in [
+                    ("x", download(g, x, rows * 96)?),
+                    ("w", download(g, w, 672)?),
+                    ("b", download(g, b, 1)?),
+                    ("ref", results.remove(0)),
+                ] {
+                    let mut file = std::fs::File::create_new(
+                        std::path::Path::new(&root).join(format!("{name}.f32")),
+                    )?;
+                    std::io::Write::write_all(&mut file, &buf)?;
+                }
+            }
+        }
+        for id in [x, w, b, y, cols] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn residual_conv() -> Result<()> {
     std::env::set_var("IRO_CUDA_CONV7", "1");
     let mut gpu = iro_cuda::open(0)?;

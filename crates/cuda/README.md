@@ -24,6 +24,8 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 ## 精度与优化
 
+- `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
+- `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。
 - SM80 及更新架构可使用 BF16，SM75 混合精度选择 FP16，显式 FP16 也可在更新的 GPU 使用。混合精度权重在 GPU 上打包，激活在关键位置取整后以 FP32 暂存。投影用 16 位输入与权重、32 位累加。FP16 的指数范围小于 BF16，长文本或特殊输入需要额外校验。
 - 参考注意力拆为两次按头批处理的 GEMM 和一次稳定 softmax，按查询分片，保留全部合法键。SM80 及更新架构可设置 IRO_CUDA_FLASH=1，在混合精度下改用内嵌的 64×64 分块 Tensor Core 内核，包含局部掩码与尾块处理。在线 softmax 及概率舍入会产生数值差异。实验选项 IRO_CUDA_FLASH=pv16 会在 BF16 主模型保留 QK 的 BF16 输入，单独把概率和值转换成 FP16 做乘积，以增加概率尾数位。极小概率可能因 FP16 范围下溢，极大的 V 也可能溢出。
 - 默认在图捕获时检查 Map、Norm、RoPE 紧接同长度精度取整的序列。仅当后续命令在原临时数据被读取前完整覆盖该区间，且改写后的输出与输入不重叠时，才将取整合入前一个内核。这样既保留原舍入点，也保留图外可见的缓冲内容。可用 IRO_CUDA_FUSE_ROUND=0 和 IRO_NO_MODULATE=1 分别关闭图内舍入折叠和调制表直接读取。
@@ -33,6 +35,22 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 - CUDA 工作区用于投影输入打包、注意力分片和七核卷积。七核卷积分支临时空间限制在 64 MiB，与其它分支共用同一分配。工作区随最大需求增长，按二次幂取整。主模型池统计不含后端工作区。CUDA 默认池 used、reserved 及其历史峰值包含异步分配的工作区，仍可能遗漏 cuBLAS 自管显存。驱动 free 与 total 也会受其他进程影响。
 
 ## 算子回归记录
+
+2026-12-17 第二阶段，RTX 5080 Laptop，CUDA 13.3。使用三句 BF16 Python 逐层捕获，按相同 Q/K/V 单独回放 25 层文本与第 0 步 12 层 RF。PyTorch 版本为 2.10.0+cu128，实际 SDPA 调度为 Efficient。每层另核对 Rust eager 与 CUDA Graph 重放结果相同。共 2,987,520 个 BF16 输出，以下为和 PyTorch 逐位不同的元素数。
+
+| 实现 | 不同元素 |
+|---|---:|
+| FP32 分片后舍入 | 363606 |
+| 旧版 Flash BF16 | 1016 |
+| 旧版 Flash pv16 | 367054 |
+| efficient | 929 |
+| efficient 仅 QK 改用 K8 | 83 |
+| efficient 仅 PV 改用 K8 | 874 |
+| k8 | 0 |
+
+实验中调整倒数、融合 exp2 前的缩放与减法、交换两组 32 维 QK 或 PV 的累加次序均未消除偏差。60 秒 long.txt 第 0 层的 [1500,20,64] 查询及 1610 个有效键另有 1,920,000 个输出，efficient 有 1057 个差异，k8 为 0。预热 5 次后连续调用 100 次并同步，含输入格式转换和输出舍入的 eager 平均耗时分别为 0.359、0.431 ms。PyTorch 相同紧凑输入测得 Efficient 0.439 ms，cuDNN Attention 0.189 ms 且 1058 个差异。该 PyTorch 构建没有可用的 FlashAttention 后端。单算子回放无法证明端到端数值一致。
+
+同一三句样本的 ModernBERT 第 0 层 MLP 末投影 [14,3072] × [768,3072]ᵀ，在相同 GeGLU 输入上，普通路径相对 Python 有 3450/10752 项差异，bf16out 为 0。以上实验均不改变其他精度的验收标准。
 
 以下结果取自本机 RTX 5080 Laptop，在 CUDA 13.3 开发环境下使用 Rust Release 构建。微基准只比较独立算子，不能直接作为完整语音合成速度。
 

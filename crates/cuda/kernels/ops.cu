@@ -215,6 +215,29 @@ KERNEL im2col(float *y,const float *x,int length,int input,int channels,
     y[i]=(unsigned)src < (unsigned)input ? x[src*channels+i/k%channels] : 0.f;
 }
 
+// One warp per output sample, eight adjacent samples per CTA. The input
+// includes the exact three-sample halo on each side of the output strip.
+KERNEL conv7_mono(float *y,const float *x,const float *w,const float *bias,int rows) {
+    __shared__ float X[14][96], W[96][7];
+    int lane=threadIdx.x%32, warp=threadIdx.x/32, first=blockIdx.x*8;
+    for(int i=threadIdx.x;i<14*96;i+=256) {
+        int src=first+i/96-3;
+        X[i/96][i%96]=(unsigned)src<(unsigned)rows ? x[src*96+i%96] : 0.f;
+    }
+    for(int i=threadIdx.x;i<96*7;i+=256) W[i/7][i%7]=w[i];
+    __syncthreads();
+    if(first+warp>=rows) return;
+    float acc=0.f;
+    #pragma unroll
+    for(int i=0;i<3;i++) {
+        int c=32*i+lane;
+        #pragma unroll
+        for(int tap=0;tap<7;tap++) acc=__fmaf_rn(X[warp+tap][c],W[c][tap],acc);
+    }
+    acc=warp_sum(acc);
+    if(lane==0) y[first+warp]=acc+bias[0];
+}
+
 KERNEL col2im(float *y,const float *x,int length,int input,int channels,int k,int stride,int pad) {
     INDEX;
     int t=i/channels+pad;
