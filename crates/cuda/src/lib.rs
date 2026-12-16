@@ -825,7 +825,11 @@ impl Backend for Cuda {
         self.reference && self.mixed && !self.fp16
     }
     fn prefer_packed_mlp(&self) -> bool {
-        self.reference_schedule() && self.bf16_output
+        self.sm120
+            && self.mixed
+            && !self.fp16
+            && self.bf16_output
+            && std::env::var("IRO_CUDA_MLP").map_or(self.reference, |v| v == "1")
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
         if !(self.sm120

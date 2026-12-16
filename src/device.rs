@@ -496,10 +496,7 @@ impl Device {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
     }
     pub(crate) fn prefer_packed_mlp(&self) -> bool {
-        std::env::var("IRO_CUDA_MLP").map_or_else(
-            |_| self.pool.borrow().backend.prefer_packed_mlp(),
-            |v| v == "1",
-        )
+        self.pool.borrow().backend.prefer_packed_mlp()
     }
     pub(crate) fn packed_mlp(&self, x: &T, block: &str) -> Result<Option<T>> {
         let load = |suffix: &str, rows: usize, cols: usize| -> Result<T> {
