@@ -181,6 +181,23 @@ pub trait Backend {
     fn packed_mlp(&mut self, _out: Id, _x: Id, _weights: [Id; 3], _rows: usize) -> Result<bool> {
         Ok(false)
     }
+    /// One CFG branch. Read normalized Q/K and projected V at row_offset,
+    /// rotate the first ten heads starting at position start, then append
+    /// the ordered (K, V, rows) pairs. Write only this branch of out.
+    #[allow(clippy::too_many_arguments, unused_variables)]
+    fn joint_attention(
+        &mut self,
+        out: Id,
+        q: Id,
+        k: Id,
+        v: Id,
+        ctx: &[(Id, Id, usize)],
+        rows: usize,
+        row_offset: usize,
+        start: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Match scalar rounding and projection batch sizes to the reference
     /// when the backend selects a compatible BF16 kernel configuration.
     fn reference_schedule(&self) -> bool {

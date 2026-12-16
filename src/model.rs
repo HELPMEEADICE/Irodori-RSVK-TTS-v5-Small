@@ -257,7 +257,13 @@ impl Device {
         let v = project("wv")?;
         let gate = project("gate")?;
         let all = self.empty(x.rows, x.d)?;
+        let direct = self.trace.is_none()
+            && self.dtype() == "bf16"
+            && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1");
         for (j, ctx) in parts.iter().enumerate() {
+            if direct && self.joint_branch(&all, [&q, &k, &v], ctx, rows, j * rows, offset)? {
+                continue;
+            }
             let rot = |t| {
                 self.measured("rope_slice", || {
                     self.rope(

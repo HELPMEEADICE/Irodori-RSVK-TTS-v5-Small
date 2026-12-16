@@ -495,6 +495,38 @@ impl Device {
     pub fn w(&self, name: &str) -> Result<T> {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
     }
+    pub(crate) fn joint_branch(
+        &self,
+        out: &T,
+        qkv: [&T; 3],
+        ctx: &[&(T, T)],
+        rows: usize,
+        row_offset: usize,
+        start: usize,
+    ) -> Result<bool> {
+        ensure!(
+            out.d == 1280
+                && row_offset <= out.rows
+                && rows <= out.rows - row_offset
+                && qkv.iter().all(|t| (t.rows, t.d) == (out.rows, out.d))
+                && ctx
+                    .iter()
+                    .all(|(k, v)| k.rows == v.rows && k.d == 1280 && v.d == 1280),
+            "invalid CFG attention branch"
+        );
+        let [q, k, v] = qkv.map(T::id);
+        let pairs: Vec<_> = ctx.iter().map(|(k, v)| (k.id(), v.id(), k.rows)).collect();
+        self.pool.borrow_mut().backend.joint_attention(
+            out.id(),
+            q,
+            k,
+            v,
+            &pairs,
+            rows,
+            row_offset,
+            start,
+        )
+    }
     pub(crate) fn prefer_packed_mlp(&self) -> bool {
         self.pool.borrow().backend.prefer_packed_mlp()
     }
