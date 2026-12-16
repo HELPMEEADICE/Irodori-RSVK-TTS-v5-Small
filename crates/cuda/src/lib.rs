@@ -578,7 +578,7 @@ impl Backend for Cuda {
         if let Some(p) = &mut self.profile {
             p.tag("Conv7Mono", [rows, 96, 7]);
         }
-        launch!(self, "conv7_mono", rows * 32, y, x, w, bias, rows as u32);
+        launch!(self, "conv7_mono", rows * 16, y, x, w, bias, rows as u32);
         Ok(true)
     }
     fn driver_memory(&self) -> Option<(usize, usize)> {
