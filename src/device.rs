@@ -392,3 +392,19 @@ impl Device {
         )?)
     }
 }
+impl Device {
+    pub fn graph_begin(&self) {
+        self.pool.borrow_mut().backend.graph_begin()
+    }
+    pub fn graph_end(&self) -> Result<()> {
+        self.pool.borrow_mut().backend.graph_end()
+    }
+    pub fn replay(&self) -> Result<bool> {
+        self.pool.borrow_mut().backend.graph_replay()
+    }
+}
+impl Device {
+    pub fn driver_memory(&self) -> Option<(usize, usize)> {
+        self.pool.borrow().backend.driver_memory()
+    }
+}

@@ -7,6 +7,8 @@ use anyhow::{ensure, Context, Result};
 use ash::{vk, Device};
 use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
+mod graph;
+use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
 const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
@@ -32,6 +34,10 @@ struct Vulkan {
     pending: usize,
     failed: bool,
     round_linear: bool,
+    capture: Option<Vec<Node>>,
+    graph: Option<Replay>,
+    retired: Vec<Replay>,
+    replays: u32,
 }
 
 impl Drop for Vulkan {
@@ -40,6 +46,8 @@ impl Drop for Vulkan {
             let d = &self.dev;
             let _ = d.device_wait_idle();
             d.destroy_command_pool(self.pool, None);
+            self.graph = None;
+            self.retired.clear();
             d.destroy_fence(self.done, None);
             for pipeline in self.pipelines.drain(..) {
                 d.destroy_pipeline(pipeline, None);
@@ -108,6 +116,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             pending: 0,
             failed: false,
             round_linear: false,
+            capture: None,
+            graph: None,
+            retired: Vec::new(),
+            replays: 0,
         });
         engine.init()?;
         Ok(engine)
@@ -115,6 +127,23 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
 }
 
 impl Vulkan {
+    unsafe fn barrier(&self, cmd: vk::CommandBuffer) {
+        let scope = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
+        let all = writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
+        self.dev.cmd_pipeline_barrier(
+            cmd,
+            scope,
+            scope,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(writes)
+                .dst_access_mask(all)],
+            &[],
+            &[],
+        );
+    }
+
     unsafe fn init(&mut self) -> Result<()> {
         let d = &self.dev;
         let staging = Buffer::new(d, &self.adapter.mem, STAGE, true)?;
@@ -213,20 +242,7 @@ impl Vulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
             }
-            let scope = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
-            let writes = vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE;
-            let all = writes | vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ;
-            self.dev.cmd_pipeline_barrier(
-                self.cmd,
-                scope,
-                scope,
-                vk::DependencyFlags::empty(),
-                &[vk::MemoryBarrier::default()
-                    .src_access_mask(writes)
-                    .dst_access_mask(all)],
-                &[],
-                &[],
-            );
+            self.barrier(self.cmd);
         }
         self.pending += 1;
         Ok(())
@@ -234,6 +250,43 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn driver_memory(&self) -> Option<(usize, usize)> {
+        self.adapter.budget(&self._instance)
+    }
+    fn graph_begin(&mut self) {
+        // Primary commands may still refer to the outgoing graph.
+        if let Some(old) = self.graph.take() {
+            if self.pending > 0 {
+                self.retired.push(old);
+            }
+        }
+        self.capture = Some(Vec::with_capacity(BATCH));
+    }
+    fn graph_end(&mut self) -> Result<()> {
+        if let Some(nodes) = self.capture.take().filter(|x| !x.is_empty()) {
+            match Replay::build(self, nodes) {
+                Ok(graph) => self.graph = Some(graph),
+                Err(e) => eprintln!("Vulkan replay disabled for this interval: {e}"),
+            }
+        }
+        Ok(())
+    }
+    fn graph_replay(&mut self) -> Result<bool> {
+        let Some(cmd) = self.graph.as_ref().map(|g| g.cmd) else {
+            return Ok(false);
+        };
+        // Keep submissions bounded for WDDM and avoid accumulating many
+        // secondary command buffers in a single driver batch.
+        if self.replays >= 2 {
+            self.sync()?;
+        }
+        self.record()?;
+        unsafe {
+            self.dev.cmd_execute_commands(self.cmd, &[cmd]);
+        }
+        self.replays += 1;
+        Ok(true)
+    }
     fn set_bf16(&mut self, enabled: bool) {
         self.round_linear = enabled;
     }
@@ -245,9 +298,12 @@ impl Backend for Vulkan {
     }
     fn free(&mut self, id: Id) -> Result<()> {
         self.sync()?;
+        self.capture = None;
+        self.graph = None;
         self.arena.free(id)
     }
     fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        self.capture = None;
         let dst = self.arena.view(id)?;
         ensure!(data.len() as u64 <= dst.range, "upload exceeds tensor");
         for (i, chunk) in data.chunks(STAGE as usize).enumerate() {
@@ -278,6 +334,7 @@ impl Backend for Vulkan {
         Ok(())
     }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {
+        self.capture = None;
         let src = self.arena.view(id)?;
         ensure!(data.len() as u64 <= src.range, "download exceeds tensor");
         for (i, chunk) in data.chunks_mut(STAGE as usize).enumerate() {
@@ -326,6 +383,9 @@ impl Backend for Vulkan {
             bytes[3] = 0;
         }
         let mut grid = Grid::for_op(op, bytes)?;
+        if matches!(op, Op::Map { .. } | Op::Rope { split: true, .. }) {
+            grid.constants[8] = self.round_linear as u32;
+        }
         if let Op::Linear {
             m,
             n,
@@ -334,45 +394,22 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
-            if self.adapter.mma && n % 64 == 0 && k % 16 == 0 && m.div_ceil(16) <= 65535 {
+            if self.adapter.mma && m > 1 && n % 64 == 0 && k % 16 == 0 && m.div_ceil(16) <= 65535 {
                 grid.shader = SHADERS.len();
                 grid.groups = [(n / 64) as u32, m.div_ceil(16) as u32, 1];
             }
         }
         self.record()?;
+        let node = Node { grid, buffers };
         unsafe {
-            let set = self.sets[self.pending - 1];
-            let writes = [0, 1, 2, 3].map(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(i as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(std::slice::from_ref(&buffers[i]))
-            });
-            let d = &self.dev;
-            d.update_descriptor_sets(&writes, &[]);
-            d.cmd_bind_pipeline(
-                self.cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipelines[grid.shader],
-            );
-            d.cmd_bind_descriptor_sets(
-                self.cmd,
-                vk::PipelineBindPoint::COMPUTE,
-                self.layout,
-                0,
-                &[set],
-                &[],
-            );
-            d.cmd_push_constants(
-                self.cmd,
-                self.layout,
-                COMPUTE,
-                0,
-                bytemuck::cast_slice(&grid.constants),
-            );
-            let [x, y, z] = grid.groups;
-            d.cmd_dispatch(self.cmd, x, y, z);
+            node.record(self, self.cmd, self.sets[self.pending - 1]);
+        }
+        if let Some(capture) = &mut self.capture {
+            if capture.len() < 8192 {
+                capture.push(node);
+            } else {
+                self.capture = None;
+            }
         }
         Ok(())
     }
@@ -396,6 +433,8 @@ impl Backend for Vulkan {
         }
         self.cursor = 0;
         self.pending = 0;
+        self.replays = 0;
+        self.retired.clear();
         self.failed = false;
         Ok(())
     }

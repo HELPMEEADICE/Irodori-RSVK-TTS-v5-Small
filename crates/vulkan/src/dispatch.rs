@@ -1,11 +1,12 @@
 use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
-pub const SHADERS: [&[u8]; 4] = [
+pub const SHADERS: [&[u8]; 5] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -61,6 +62,10 @@ impl Grid {
                     if bf16 { (k * n).div_ceil(2) } else { k * n },
                     if c > 0 { n } else { 0 },
                 )?;
+                if n == 1 || m == 1 {
+                    let [x, y] = split(m.max(n).div_ceil(4));
+                    return Self::new(4, [x, y, 1], &[m, n, k, bf16 as usize, (c > 0) as usize]);
+                }
                 let [y, z] = split(m.div_ceil(32));
                 Self::new(
                     2,

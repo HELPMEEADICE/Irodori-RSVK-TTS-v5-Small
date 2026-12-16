@@ -54,7 +54,36 @@ fn compute() -> Result<()> {
     println!("{:?}", iro_vulkan::devices()?);
     let mut dev = iro_vulkan::open(index)?;
     let g = dev.as_mut();
-    for (m, n, k) in [(37, 68, 81), (39, 128, 80)] {
+    let lhs = g.alloc(32)?;
+    let rhs = g.alloc(32)?;
+    g.upload(lhs, bytemuck::cast_slice(&[0f32; 8]))?;
+    let add = Op::Map {
+        len: 8,
+        d: 8,
+        kind: 9,
+        scale: 1.,
+    };
+    assert!(!g.graph_replay()?);
+    for _ in 0..2 {
+        g.graph_begin();
+        g.run(add, rhs, lhs, 0, 0)?;
+        g.run(add, lhs, rhs, 0, 0)?;
+        g.graph_end()?;
+        for _ in 0..3 {
+            assert!(g.graph_replay()?);
+        }
+    }
+    let mut totals = [0f32; 8];
+    g.download(lhs, bytemuck::cast_slice_mut(&mut totals))?;
+    assert_eq!(totals, [16.; 8]);
+    g.graph_begin();
+    g.upload(rhs, bytemuck::cast_slice(&totals))?;
+    g.graph_end()?;
+    assert!(!g.graph_replay()?);
+    println!("budget {:?}", g.driver_memory());
+    g.free(lhs)?;
+    g.free(rhs)?;
+    for (m, n, k) in [(37, 68, 81), (39, 128, 80), (1, 128, 64), (81, 1, 96)] {
         let x = input(m * k, 1);
         let w = input(n * k, 9);
         let bias = input(n, 4);
@@ -238,6 +267,40 @@ fn compute() -> Result<()> {
             &[],
             &expected,
         )?;
+        if split {
+            g.set_bf16(true);
+            for i in 0..rows * heads {
+                if i % heads >= 2 {
+                    continue;
+                }
+                for lane in 0..32 {
+                    let angle = (0.125 + (i / heads) as f32 * 0.9)
+                        * bf(10000f32.powf(-(lane as f32) / 32.));
+                    let (s, c) = (bf(angle.sin()), bf(angle.cos()));
+                    let a = i * 64 + lane;
+                    let b = a + 32;
+                    expected[a] = x[a] * c - x[b] * s;
+                    expected[b] = x[a] * s + x[b] * c;
+                }
+            }
+            check(
+                g,
+                Op::Rope {
+                    rows,
+                    heads,
+                    rot: 2,
+                    theta: 10000.,
+                    split,
+                    start: 0.125,
+                    step: 0.9,
+                },
+                &x,
+                &[],
+                &[],
+                &expected,
+            )?;
+            g.set_bf16(false);
+        }
     }
     let d = 257;
     let x = input(rows * d, 3);

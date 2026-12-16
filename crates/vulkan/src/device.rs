@@ -100,6 +100,7 @@ impl Instance {
                     info,
                     bytes,
                     mma,
+                    has_budget: supported("VK_EXT_memory_budget"),
                 });
             }
         }
@@ -114,6 +115,7 @@ impl Instance {
 }
 
 pub(super) struct Adapter {
+    has_budget: bool,
     pub mma: bool,
     pub gpu: vk::PhysicalDevice,
     pub family: u32,
@@ -121,6 +123,32 @@ pub(super) struct Adapter {
     pub mem: vk::PhysicalDeviceMemoryProperties,
     pub info: String,
     bytes: u64,
+}
+
+impl Adapter {
+    /// Driver's process-local usage estimate and dynamic budget. On UMA this
+    /// includes shared system memory from the device-local heap.
+    pub fn budget(&self, instance: &Instance) -> Option<(usize, usize)> {
+        if !self.has_budget {
+            return None;
+        }
+        let mut ext = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        unsafe {
+            instance.raw.get_physical_device_memory_properties2(
+                self.gpu,
+                &mut vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut ext),
+            );
+        }
+        let mut used = 0;
+        let mut budget = 0;
+        for (i, heap) in self.mem.memory_heaps_as_slice().iter().enumerate() {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                used += ext.heap_usage[i] as usize;
+                budget += ext.heap_budget[i] as usize;
+            }
+        }
+        Some((used, budget))
+    }
 }
 
 pub fn devices() -> Result<Vec<String>> {

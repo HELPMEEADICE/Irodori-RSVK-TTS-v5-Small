@@ -1,0 +1,312 @@
+use crate::{
+    audio, backend,
+    device::{Device, T},
+    flow::Sampling,
+    model::Conditions,
+};
+use anyhow::{ensure, Result};
+use iro_weights::Tokenizer;
+use rand::{rngs::StdRng, SeedableRng};
+use rand_distr::{Distribution, StandardNormal};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Reference {
+    File(PathBuf),
+    Files(Vec<PathBuf>),
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Request {
+    #[serde(alias = "input")]
+    pub text: String,
+    pub seconds: Option<f64>,
+    pub min_seconds: f64,
+    pub max_seconds: Option<f64>,
+    pub duration_scale: f32,
+    pub trim_tail: bool,
+    pub seed: Option<u64>,
+    #[serde(alias = "ref_wav", alias = "refer_wav_path")]
+    pub reference_audio: Option<Reference>,
+    pub ref_normalize_db: Option<f32>,
+    pub continuation_wav: Option<PathBuf>,
+    pub voice_caption: Option<String>,
+    #[serde(alias = "emotion_text")]
+    pub style_caption: Option<String>,
+    #[serde(flatten)]
+    pub sampler: Sampling,
+}
+impl Default for Request {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            seconds: None,
+            min_seconds: 0.5,
+            max_seconds: None,
+            duration_scale: 1.,
+            trim_tail: true,
+            seed: None,
+            reference_audio: None,
+            ref_normalize_db: Some(-16.),
+            continuation_wav: None,
+            voice_caption: None,
+            style_caption: None,
+            sampler: Sampling::default(),
+        }
+    }
+}
+pub struct Engine {
+    d: Device,
+    tok: Tokenizer,
+    backend: String,
+    index: usize,
+    step: usize,
+    last_ref: Option<(String, T)>,
+    last_text: Option<(Vec<u32>, T)>,
+    pub setup_ms: f64,
+    pub last: Value,
+}
+pub fn devices() -> Value {
+    let mut map = json!({});
+    #[cfg(feature = "cuda")]
+    {
+        map["cuda"] = json!(iro_cuda::devices().unwrap_or_default());
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        map["vulkan"] = json!(iro_vulkan::devices().unwrap_or_default());
+    }
+    map
+}
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.
+}
+fn trim(z: &[f32]) -> usize {
+    let n = z.len() / 32;
+    for i in 0..n {
+        let window = &z[i * 32..((i + 20).min(n) * 32)];
+        let mean = window.iter().sum::<f32>() / 640.;
+        let var = window.iter().map(|v| v * v).sum::<f32>() / 640. - mean * mean;
+        if mean.abs() < 0.1 && var < 0.05 * 0.05 {
+            return i;
+        }
+    }
+    n
+}
+impl Engine {
+    pub fn open(
+        root: &Path,
+        name: &str,
+        index: usize,
+        bf: bool,
+        budget: usize,
+        step: usize,
+        trace: Option<PathBuf>,
+    ) -> Result<Self> {
+        let t = Instant::now();
+        let (name, gpu) = if name == "auto" {
+            match backend("cuda", index) {
+                Ok(b) => ("cuda", b),
+                Err(e) => {
+                    eprintln!("CUDA unavailable ({e}), trying Vulkan");
+                    ("vulkan", backend("vulkan", index)?)
+                }
+            }
+        } else {
+            (name, backend(name, index)?)
+        };
+        let tok = Tokenizer::open(root.join("Irodori-TTS-v5-Small/tokenizer/tokenizer.json"))?;
+        let d = Device::open(gpu, root, bf, budget, trace)?;
+        Ok(Self {
+            d,
+            tok,
+            backend: name.into(),
+            index,
+            step,
+            last_ref: None,
+            last_text: None,
+            setup_ms: ms(t),
+            last: Value::Null,
+        })
+    }
+    pub fn info(&self) -> Value {
+        let mut info = json!({"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":if self.d.bf{"bf16"}else{"fp32"},"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
+        #[cfg(feature = "cuda")]
+        if self.backend == "cuda" {
+            if let Ok(m) = iro_cuda::memory(self.index) {
+                info["cuda"] = json!({"total":m.total,"free":m.free,"pool_supported":m.pool_supported,"pool_reserved":m.pool_reserved,"pool_reserved_peak":m.pool_reserved_peak,"pool_used":m.pool_used,"pool_used_peak":m.pool_used_peak});
+            }
+        }
+        info
+    }
+    fn speaker(&mut self, r: &Request) -> Result<(Option<T>, bool)> {
+        let paths = match &r.reference_audio {
+            Some(Reference::File(p)) => std::slice::from_ref(p),
+            Some(Reference::Files(v)) => v.as_slice(),
+            None => return Ok((None, false)),
+        };
+        if paths.is_empty() {
+            return Ok((None, false));
+        }
+        let mut key = format!("{:?}", r.ref_normalize_db);
+        for p in paths {
+            let m = fs::metadata(p)?;
+            key += &format!("{:?}:{}:{:?}", p.canonicalize()?, m.len(), m.modified()?);
+        }
+        if let Some((k, t)) = &self.last_ref {
+            if *k == key {
+                return Ok((Some(t.clone()), true));
+            }
+        }
+        let mut parts = vec![];
+        let mut frames = 0;
+        for path in paths {
+            let mut wav = audio::load_reference(path, r.ref_normalize_db)?;
+            wav.truncate((3000 - frames) * 1920);
+            let z = self.d.encode_audio(&wav)?;
+            frames += z.rows;
+            parts.push(z);
+            if frames >= 3000 {
+                break;
+            }
+        }
+        let z = self.d.cat(&parts.iter().collect::<Vec<_>>())?;
+        let t = self.d.latent_encoder(&z, "speaker")?;
+        self.last_ref = Some((key, t.clone()));
+        Ok((Some(t), false))
+    }
+    pub fn synth(&mut self, r: &Request, noise_path: Option<&Path>) -> Result<Vec<f32>> {
+        let start = Instant::now();
+        ensure!(
+            !r.text.trim().is_empty() && r.text.len() <= 65536,
+            "invalid text"
+        );
+        ensure!(
+            r.min_seconds > 0. && r.duration_scale > 0.,
+            "invalid duration"
+        );
+        let ids = self.tok.encode(&r.text)?;
+        let (speaker, hit) = self.speaker(r)?;
+        let d = &self.d;
+        let text = if let Some((_, state)) = self.last_text.as_ref().filter(|(k, _)| *k == ids) {
+            state.clone()
+        } else {
+            let h = d.text(&ids, "text")?;
+            self.last_text = Some((ids.clone(), h.clone()));
+            h
+        };
+        let caption = |kind: &str, s: &Option<String>| -> Result<Option<T>> {
+            self.tok
+                .caption(kind, s.as_deref().unwrap_or(""))?
+                .map(|tok| d.text(&tok, &kind.to_lowercase()))
+                .transpose()
+        };
+        let mut c = Conditions {
+            text,
+            speaker,
+            voice: caption("Voice", &r.voice_caption)?,
+            style: caption("Style", &r.style_caption)?,
+            prefix: None,
+            offset: 0,
+            plain: None,
+        };
+        let max = r
+            .max_seconds
+            .unwrap_or(60.)
+            .min(if r.continuation_wav.is_some() {
+                59.
+            } else {
+                60.
+            });
+        ensure!(max >= r.min_seconds, "bad duration bounds");
+        let samples = if let Some(seconds) = r.seconds {
+            ensure!(seconds > 0. && seconds.is_finite(), "bad seconds");
+            (seconds.clamp(r.min_seconds, max) * 48000.) as usize
+        } else {
+            let pred = d.duration(&ids, &c)?;
+            ensure!(pred.is_finite(), "duration not finite");
+            ((pred * r.duration_scale).round_ties_even() as usize).clamp(
+                (r.min_seconds * 25.).ceil() as usize,
+                (max * 25.).ceil() as usize,
+            ) * 1920
+        }
+        .min((max * 48000.) as usize);
+        let frames = samples.div_ceil(1920);
+        if let Some(plain) = iro_weights::tag_dropout(&iro_weights::normalize(&r.text)) {
+            let ids = self.tok.encode_raw(&plain, 1024)?;
+            c.plain = Some(d.text(&ids, "text")?);
+        }
+        let mut history = None;
+        if let Some(path) = &r.continuation_wav {
+            let z = d.encode_audio(&audio::load_reference(path, Some(-16.))?)?;
+            c.offset = z.rows.min(1500 - frames);
+            c.prefix =
+                Some(d.latent_encoder(&d.range(&z, z.rows - c.offset, c.offset)?, "prefix")?);
+            let n = z.rows.min(25);
+            history = Some(d.range(&z, z.rows - n, n)?);
+        }
+        let seed = r.seed.unwrap_or_else(rand::random);
+        let noise = if let Some(path) = noise_path {
+            let buf = fs::read(path)?;
+            ensure!(
+                buf.len() == frames * 32 * 4,
+                "noise length must be {} bytes",
+                frames * 32 * 4
+            );
+            buf.chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect()
+        } else {
+            let mut rng = StdRng::seed_from_u64(seed);
+            (0..frames * 32)
+                .map(|_| StandardNormal.sample(&mut rng))
+                .collect::<Vec<f32>>()
+        };
+        ensure!(noise.iter().all(|v| v.is_finite()), "bad noise");
+        let initial = d.put(&noise, 32)?;
+        d.sync()?;
+        let prepare_ms = ms(start);
+        let t = Instant::now();
+        let z = d.flow(&c, &initial, &r.sampler)?;
+        d.sync()?;
+        let sample_ms = ms(t);
+        let t = Instant::now();
+        let mut keep = samples;
+        if r.trim_tail {
+            let end = trim(&d.read(&z)?);
+            if end > 0 {
+                keep = keep.min(end * 1920)
+            }
+        }
+        let (z, skip) = if let Some(h) = history {
+            (d.cat(&[&h, &z])?, h.rows * 1920)
+        } else {
+            (z, 0)
+        };
+        let y = d.decode(&z, self.step)?;
+        let mut audio = d.read(&y)?;
+        audio.drain(..skip);
+        audio.truncate(keep);
+        ensure!(audio.len() == keep, "short decode");
+        let decode_ms = ms(t);
+        if let Some(dir) = &d.trace {
+            fs::write(dir.join("audio.f32"), bytemuck::cast_slice(&audio))?;
+            fs::write(dir.join("audio.wav"), audio::wav(&audio)?)?;
+        }
+        let total = ms(start);
+        self.last = json!({"seed":seed,"frames":frames,"samples":keep,"steps":r.sampler.num_steps,"reference_hit":hit,"prepare_ms":prepare_ms,"sample_ms":sample_ms,"decode_ms":decode_ms,"total_ms":total,"rtf":total*48./keep as f64});
+        Ok(audio)
+    }
+}
+#[test]
+fn flat_tail() {
+    assert_eq!(trim(&[0.; 640]), 0);
+    assert_eq!(trim(&[0.6; 640]), 20);
+}

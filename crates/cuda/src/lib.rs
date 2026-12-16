@@ -13,7 +13,7 @@ use cudarc::{
         CudaBlas,
     },
     driver::{
-        self, CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
+        self, CudaContext, CudaFunction, CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig,
         PushKernelArg,
     },
     nvrtc,
@@ -142,6 +142,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "softmax",
         "im2col",
         "col2im",
+        "conv7_input",
+        "conv7_weights",
+        "conv7_out",
         "transpose",
     ] {
         f.insert(name, module.load_function(name)?);
@@ -159,10 +162,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         sm80: major >= 8,
         bf16: false,
         flash: std::env::var("IRO_CUDA_FLASH").as_deref() == Ok("1"),
+        conv7: std::env::var("IRO_CUDA_CONV7").as_deref() == Ok("1"),
+        recording: None,
+        graph: None,
+        enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
     }))
 }
 
+type Command = (Op, Id, Id, Id, Id);
 struct Cuda {
+    // A graph may reference every buffer, scratch and cuBLAS workspace. Drop
+    // this first. Never retain a graph if its storage can be released.
+    graph: Option<CudaGraph>,
+    recording: Option<Vec<Command>>,
+    enable_graphs: bool,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     f: HashMap<&'static str, CudaFunction>,
@@ -172,6 +185,7 @@ struct Cuda {
     sm80: bool,
     bf16: bool,
     flash: bool,
+    conv7: bool,
 }
 
 // Shape validation also protects C++ signed indexing in the CUDA kernels.
@@ -198,6 +212,107 @@ macro_rules! launch {
 }
 
 impl Cuda {
+    #[allow(clippy::too_many_arguments)]
+    fn residual_conv7(
+        &mut self,
+        out: Id,
+        x: Id,
+        w: Id,
+        b: Id,
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        if !self.conv7
+            || !matches!(channels, 96 | 192 | 384 | 768)
+            || !matches!(dilation, 1 | 3 | 9)
+        {
+            return Ok(false);
+        }
+        self.recording = None;
+        ensure!(
+            out != x && out != w && out != b,
+            "CUDA convolution requires distinct output"
+        );
+        self.stream.context().bind_to_thread()?;
+        let len = size(&[rows, channels])?;
+        let wlen = channels * channels * 7;
+        let x = self.fp(x, len)?;
+        let y = self.fp(out, len)?;
+        let w = self.fp(w, wlen)?;
+        let bias = self.fp(b, channels)?;
+        // Keep the entire scratch allocation within 64 MiB including weights
+        // and the six trailing lookahead rows of the final window.
+        let max_pitch =
+            (((64 << 20) / 4 - wlen - 6 * channels) / (2 * channels * dilation)) / 7 * 7;
+        let pitch = (rows.div_ceil(dilation) + 6)
+            .next_multiple_of(7)
+            .min(max_pitch);
+        let chunk = (pitch - 6) * dilation;
+        let groups = pitch * dilation / 7;
+        let input = (pitch * dilation + 6) * channels;
+        let output = pitch * dilation * channels;
+        let weights = self.workspace(4 * (wlen + input + output))?;
+        let packed = weights + (wlen * 4) as u64;
+        let temp = packed + (input * 4) as u64;
+        let c = channels as i32;
+        launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
+        for start in (0..rows).step_by(chunk) {
+            let n = (rows - start).min(chunk) * channels;
+            launch!(
+                self,
+                "conv7_input",
+                input,
+                packed,
+                x,
+                input as u32,
+                rows as u32,
+                c,
+                start as u32,
+                pitch as u32,
+                dilation as u32
+            );
+            // Seven interleaved output columns share W. A reads [out,K,C],
+            // B_k starts k rows later and advances seven at a time. C writes
+            // every seventh row so no two batch members update the same byte.
+            unsafe {
+                cublas::result::sgemm_strided_batched(
+                    *self.blas.handle(),
+                    T,
+                    N,
+                    c,
+                    groups as i32,
+                    7 * c,
+                    &1.,
+                    weights as _,
+                    7 * c,
+                    0,
+                    packed as _,
+                    7 * c,
+                    c as i64,
+                    &0.,
+                    temp as _,
+                    7 * c,
+                    c as i64,
+                    7,
+                )?;
+            }
+            let dest = y + (start * channels * 4) as u64;
+            launch!(
+                self,
+                "conv7_out",
+                n,
+                dest,
+                temp,
+                bias,
+                n as u32,
+                c,
+                pitch as u32,
+                dilation as u32
+            );
+        }
+        Ok(true)
+    }
     fn mem(&self, id: Id) -> Result<&CudaSlice<u8>> {
         self.mem
             .get(id)
@@ -218,6 +333,7 @@ impl Cuda {
     }
     fn workspace(&mut self, bytes: usize) -> Result<u64> {
         if self.scratch.as_ref().is_none_or(|s| s.len() < bytes) {
+            self.graph = None;
             self.scratch = None;
             self.scratch = Some(unsafe { self.stream.alloc(bytes.next_power_of_two())? });
         }
@@ -327,7 +443,72 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn conv7(
+        &mut self,
+        out: Id,
+        x: Id,
+        w: Id,
+        b: Id,
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        self.residual_conv7(out, x, w, b, rows, channels, dilation)
+    }
+    fn driver_memory(&self) -> Option<(usize, usize)> {
+        self.stream
+            .context()
+            .mem_get_info()
+            .ok()
+            .map(|(free, total)| (total - free, total))
+    }
+    fn graph_begin(&mut self) {
+        self.graph = None;
+        self.recording = self.enable_graphs.then(Vec::new);
+    }
+    fn graph_end(&mut self) -> Result<()> {
+        use driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+        let Some(cmds) = self.recording.take() else {
+            return Ok(());
+        };
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        // The original dispatches already ran eagerly. Only capture a second
+        // submission after the exact workspaces and algorithms have warmed.
+        // A capture does not execute the kernels; the Euler step runs once.
+        if let Err(error) = self
+            .stream
+            .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        {
+            eprintln!("CUDA Graph unavailable ({error}), using eager dispatch");
+            self.enable_graphs = false;
+            return Ok(());
+        }
+        let submitted = cmds
+            .into_iter()
+            .try_for_each(|(op, out, a, b, c)| self.run(op, out, a, b, c));
+        // Always leave capture mode, including after a rejected operation.
+        let finished = self.stream.end_capture(CUgraphInstantiate_flags(0));
+        match submitted.and_then(|_| Ok(finished?)) {
+            Ok(graph) => self.graph = graph,
+            Err(error) => {
+                self.enable_graphs = false;
+                eprintln!("CUDA Graph capture failed ({error:#}), using eager dispatch");
+            }
+        }
+        Ok(())
+    }
+    fn graph_replay(&mut self) -> Result<bool> {
+        if let Some(graph) = &self.graph {
+            graph.launch()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn set_bf16(&mut self, enabled: bool) {
+        self.graph = None;
+        self.recording = None;
         self.bf16 = enabled;
     }
     fn linear_round_fused(&self) -> bool {
@@ -348,6 +529,8 @@ impl Backend for Cuda {
         }
     }
     fn free(&mut self, id: Id) -> Result<()> {
+        self.graph = None;
+        self.recording = None;
         self.mem
             .get_mut(id)
             .and_then(Option::take)
@@ -356,6 +539,9 @@ impl Backend for Cuda {
         Ok(())
     }
     fn upload(&mut self, id: Id, data: &[u8]) -> Result<()> {
+        // A host transfer in the middle of an eager pass (e.g. lazy weight
+        // loading) cannot be represented by the Op list.
+        self.recording = None;
         let m = self
             .mem
             .get_mut(id)
@@ -366,6 +552,7 @@ impl Backend for Cuda {
         self.sync()
     }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {
+        self.recording = None;
         let view = self
             .mem(id)?
             .try_slice(..data.len())
@@ -555,7 +742,11 @@ impl Backend for Cuda {
                     heads as u32,
                     rot as u32,
                     theta,
-                    if split && self.bf16 { 2u32 } else { split as u32 },
+                    if split && self.bf16 {
+                        2u32
+                    } else {
+                        split as u32
+                    },
                     start,
                     step
                 );
@@ -682,6 +873,9 @@ impl Backend for Cuda {
                     rows as u32
                 );
             }
+        }
+        if let Some(record) = &mut self.recording {
+            record.push((op, out, a, b, c));
         }
         Ok(())
     }

@@ -224,7 +224,45 @@ fn ops() -> Result<()> {
             && mem.pool_used <= mem.pool_used_peak
             && mem.pool_reserved <= mem.pool_reserved_peak
     );
+    // Record one eager shared-weight linear/update and replay it against
+    // changing input state. Recording must not advance the state twice.
+    let state = upload(g, &[1., 2., 3., 4.])?;
+    let eye = upload(g, &[1., 0., 0., 1.])?;
+    let packed = g.alloc(8)?;
+    g.run(Pack { len: 4 }, packed, eye, 0, 0)?;
+    g.set_bf16(true);
+    g.graph_begin();
+    g.run(
+        Linear {
+            m: 2,
+            n: 2,
+            k: 2,
+            bf16: true,
+        },
+        y,
+        state,
+        packed,
+        b,
+    )?;
+    g.run(
+        Copy {
+            src: 0,
+            dst: 0,
+            len: 4,
+        },
+        state,
+        y,
+        0,
+        0,
+    )?;
+    g.graph_end()?;
+    check(g, state, &[1.5, 4., 3.5, 6.])?;
+    assert!(g.graph_replay()?);
+    check(g, state, &[2., 6., 4., 8.])?;
+    assert!(g.graph_replay()?);
+    check(g, state, &[2.5, 8., 4.5, 10.])?;
     g.free(y)?;
+    assert!(!g.graph_replay()?);
     assert!(g.free(y).is_err());
     Ok(())
 }

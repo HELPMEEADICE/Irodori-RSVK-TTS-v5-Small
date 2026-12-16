@@ -21,6 +21,7 @@ parser.add_argument("--steps", type=int, default=40)
 parser.add_argument("--ref-wav")
 parser.add_argument("--noise", type=Path)
 parser.add_argument("--trim-tail", action="store_true")
+parser.add_argument("--no-tf32", action="store_true",help="Disable TF32 in cuBLAS and cuDNN")
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(args.reference.resolve()))
@@ -31,7 +32,12 @@ from irodori_tts import generation
 from irodori_tts.audio_io import load_audio
 from irodori_tts.inference_runtime import InferenceRuntime, RuntimeKey, SamplingRequest, save_wav
 
-manifest = {"args":vars(args), "torch":torch.__version__, "tensors":{}}
+if args.no_tf32:
+    torch.backends.cuda.matmul.allow_tf32=False
+    torch.backends.cudnn.allow_tf32=False
+manifest = {"args":vars(args), "torch":torch.__version__, "tensors":{},
+            "matmul_tf32":torch.backends.cuda.matmul.allow_tf32,
+            "cudnn_tf32":torch.backends.cudnn.allow_tf32}
 
 def save(key, x, *, codec=False, row=False):
     if key in manifest["tensors"]:

@@ -234,17 +234,30 @@ impl Device {
         let ts = s.schedule()?;
         let kv = self.contexts(c)?;
         let table = self.time_table(&ts[..s.num_steps])?;
-        let mut z = self.round(noise.clone())?;
+        let mut z = self.round(self.range(noise, 0, noise.rows)?)?;
         self.dump("noise", &z)?;
         if let Some(factor) = s.truncation_factor {
             ensure!(factor > 0., "invalid truncation");
             z = self.round(self.map(&z, 10, None, None, factor)?)?
         }
+        let time = self.empty(1, 3840)?;
+        let dt = self.empty(1, 1)?;
+        let deltas = self.put(&ts.windows(2).map(|v| v[1] - v[0]).collect::<Vec<_>>(), 1)?;
+        let graph = self.trace.is_none() && std::env::var_os("IRO_NO_GRAPH").is_none();
+        let mut recorded = None;
         for (step, pair) in ts.windows(2).enumerate() {
             let branches = s.branches(c, pair[0] as f64, step);
             let count = 1 + branches.len();
             self.dump(&format!("step_{step}"), &z)?;
-            let time = self.range(&table, step, 1)?;
+            self.copy(&time, &table, step * 3840, 0, 3840)?;
+            self.copy(&dt, &deltas, step, 0, 1)?;
+            if graph && recorded.as_ref() == Some(&branches) && self.replay()? {
+                continue;
+            }
+            let capture = graph && step > 0 && recorded.as_ref() != Some(&branches);
+            if capture {
+                self.graph_begin()
+            }
             let projected = self.linear(&z, "in_proj")?;
             if step == 0 {
                 self.dump("time", &time)?;
@@ -305,10 +318,12 @@ impl Device {
                 let diff = self.round(self.map(&full, 0, Some(&drop), None, -1.)?)?;
                 v = self.add(&v, &self.round(self.map(&diff, 10, None, None, scale)?)?)?;
             }
-            z = self.add(
-                &z,
-                &self.round(self.map(&v, 10, None, None, pair[1] - pair[0])?)?,
-            )?;
+            let next = self.add(&z, &self.round(self.map(&v, 1, Some(&dt), None, 1.)?)?)?;
+            self.copy(&z, &next, 0, 0, z.len())?;
+            if capture {
+                self.graph_end()?;
+                recorded = Some(branches)
+            }
         }
         self.dump(&format!("step_{}", s.num_steps), &z)?;
         self.dump("latent", &z)?;

@@ -123,8 +123,13 @@ impl Device {
     fn duration_head(&self, h: &T, name: &str) -> Result<T> {
         let prefix = format!("{ROOT}.{name}");
         let norm = self.norm(h, &format!("{prefix}_norm"), false)?;
-        let logits = self.linear(&norm, &format!("{prefix}_out_proj"))?;
-        self.dump(&format!("duration_{name}_out_proj"), &logits)?;
+        let suffix = if name == "scope_rate" {
+            "_out_proj"
+        } else {
+            "_proj"
+        };
+        let logits = self.linear(&norm, &format!("{prefix}{suffix}"))?;
+        self.dump(&format!("duration_{name}{suffix}"), &logits)?;
         Ok(logits)
     }
 

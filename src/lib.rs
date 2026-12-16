@@ -43,5 +43,6 @@ fn backend(name: &str, index: usize) -> Result<Box<dyn iro_gpu::Backend>> {
     }
 }
 pub mod audio;
-pub mod flow;
 mod duration;
+pub mod engine;
+pub mod flow;

@@ -11,6 +11,9 @@ float gelu(float x) {
     float q=0.5*t*(0.254829592+t*(-0.284496736+t*(1.421413741+t*(-1.453152027+t*1.061405429))))*exp(-z*z);
     return x*(x<0.0?q:1.0-q);
 }
+float activation(float x) {
+    return p[8]!=0?uintBitsToFloat(bf16(x)<<16):x;
+}
 float mapValue(uint i,uint d,uint kind,float scale) {
     float x=a[i];
     uint j=i%d;
@@ -18,9 +21,9 @@ float mapValue(uint i,uint d,uint kind,float scale) {
         case 0: return x+b[j]*scale;
         case 1: return x*b[j];
         case 2: return x/(1.0+exp(-x));
-        case 3: return (x/(1.0+exp(-x)))*b[j];
-        case 4: return gelu(x)*b[j];
-        case 5: return x/(1.0+exp(-b[j]));
+        case 3: return activation(x/(1.0+exp(-x)))*b[j];
+        case 4: return activation(gelu(x))*b[j];
+        case 5: return x*activation(1.0/(1.0+exp(-b[j])));
         case 6: return tanh(x);
         case 7: {
             float s=sin(x*b[j]);
@@ -59,8 +62,10 @@ void main(){
             float u=a[base],v=a[other];
             if (head<p[3]) {
                 float pos=uintBitsToFloat(p[6])+float(i/32/d)*uintBitsToFloat(p[7]);
-                float angle=pos*pow(uintBitsToFloat(p[4]),-float(pair)/32.0);
-                float co=cos(angle), si=sin(angle);
+                // ModernBERT stores inv_freq in model dtype and casts factors
+                // back before multiplying float queries. DiT keeps FP32 factors.
+                float angle=pos*activation(pow(uintBitsToFloat(p[4]),-float(pair)/32.0));
+                float co=activation(cos(angle)), si=activation(sin(angle));
                 y[base]=u*co-v*si;
                 y[other]=u*si+v*co;
             } else {y[base]=u; y[other]=v;}

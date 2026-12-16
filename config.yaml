@@ -1,0 +1,10 @@
+server:
+  host: 127.0.0.1
+  port: 9880
+model:
+  directory: models
+  device: auto
+  dtype: bf16
+inference:
+  num_steps: null
+  seed: null

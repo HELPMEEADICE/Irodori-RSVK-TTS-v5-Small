@@ -187,3 +187,29 @@ KERNEL col2im(float *y,const float *x,int length,int input,int channels,int k,in
     }
     y[i]=sum;
 }
+
+// A dilated 7-tap convolution is a set of ordinary convolutions on its
+// interleaved phases. Group each phase into runs of seven so consecutive
+// rows of a batched matrix are disjoint 7*C windows. Padding aligns phases
+// and makes the first/last sample semantics identical to zero-padded Conv1d.
+KERNEL conv7_input(float *y, const float *x, int length, int rows, int channels,
+                   int start, int pitch, int dilation) {
+    INDEX;
+    int pos=i/channels;
+    int src=start+pos/pitch+(pos%pitch-3)*dilation;
+    y[i]=(unsigned)src<(unsigned)rows ? x[src*channels+i%channels] : 0.f;
+}
+
+KERNEL conv7_weights(float *y,const float *x,int length,int channels) {
+    INDEX;
+    int oc=i/channels/7;
+    y[i]=x[(oc*channels+i%channels)*7+i/channels%7];
+}
+
+KERNEL conv7_out(float *y,const float *x,const float *bias,int length,
+                 int channels,int pitch,int dilation) {
+    INDEX;
+    int t=i/channels;
+    int row=(t%dilation)*pitch+t/dilation;
+    y[i]=x[row*channels+i%channels]+bias[i%channels];
+}
