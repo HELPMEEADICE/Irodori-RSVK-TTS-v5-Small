@@ -11,6 +11,7 @@ pub const DIT_WORKSPACE: usize = 2 << 20;
 
 #[derive(Clone, Copy)]
 struct Config {
+    algorithm: i32,
     tile: cublasLtMatmulTile_t,
     stages: cublasLtMatmulStages_t,
     splits: u32,
@@ -23,6 +24,17 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     // ranges of the row-count sweep (tools/golden/probe_dit.py). Outside
     // this range use the original direct BF16 projection path.
     let (tile, stages, splits) = match (n, k, rows) {
+        // Speaker and continuation encoders have a 1996-wide hidden
+        // layer. These non-aligned projections use algorithm 23, with
+        // BF16 split-K reduction only for the down projection.
+        (768, 1996, 2..=16) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 8),
+        (768, 1996, 17..=32) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 5),
+        (768, 1996, 33..=64) => (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_64x6, 5),
+        (768, 1996, 65..=128) => (CUBLASLT_MATMUL_TILE_64x128, CUBLASLT_MATMUL_STAGES_64x3, 5),
+        (768, 1996, 129..=160) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x3, 3),
+        (1996, 768, 2..=16) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (1996, 768, 17..=94) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (1996, 768, 95..=160) => (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_64x3, 0),
         // Latent input projection. Even for K=32, adding two separately
         // rounded K16 accumulators changes the subsequent bias addition.
         // Match the small-row sweep from probe_dit.py --input.
@@ -92,6 +104,7 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
         _ => return None,
     };
     Some(Config {
+        algorithm: if n == 1996 || k == 1996 { 23 } else { 21 },
         tile,
         stages,
         splits,
@@ -130,6 +143,7 @@ pub struct Velocity {
     plans: std::collections::HashMap<(usize, usize), Plan>,
     dit: bool,
     text: bool,
+    prefix: bool,
     handle: Handle,
     reference: bool,
 }
@@ -160,7 +174,7 @@ impl Velocity {
                 CUDA_R_16BF,
                 CUDA_R_16BF,
                 CUDA_R_16BF,
-                21,
+                config.algorithm,
                 algo.as_mut_ptr(),
             )
             .result()?;
@@ -216,6 +230,7 @@ impl Velocity {
         self.dit
             && self.reference
             && (self.text || (n >= 1280 && k >= 1280))
+            && (self.prefix || (n != 1996 && k != 1996))
             && projection(m, n, k).is_some()
     }
 
@@ -225,6 +240,7 @@ impl Velocity {
             plans: std::collections::HashMap::new(),
             dit: matches!(mode, "bf16dit" | "bf16text"),
             text: mode == "bf16text",
+            prefix: std::env::var("IRO_CUDA_PREFIX_LT").as_deref() == Ok("1"),
             handle: Handle(lt::create_handle()?),
             reference,
         })
@@ -303,6 +319,7 @@ impl Velocity {
                 projection(rows, n, k).unwrap()
             } else {
                 Config {
+                    algorithm: 21,
                     tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_32x32,
                     stages: if split {
                         CUBLASLT_MATMUL_STAGES_128x1
