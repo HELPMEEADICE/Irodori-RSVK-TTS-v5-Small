@@ -180,6 +180,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "qkv_pack",
             "gated_k8",
             "prefetch_k8",
+            "matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -234,7 +235,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
-        prefetch: std::env::var("IRO_CUDA_PREFETCH").as_deref() == Ok("1"),
+        gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
+            Ok("2") => "matrix_k8",
+            Ok("1") => "prefetch_k8",
+            _ => "gated_k8",
+        },
         flash: match flash.as_deref() {
             Ok("1") => Some("flash64"),
             Ok("pv16") => Some("flash64_pv16"),
@@ -347,7 +352,7 @@ struct Cuda {
     bf16_rf_bias: bool,
     reference: bool,
     reference_flash: bool,
-    prefetch: bool,
+    gate_kernel: &'static str,
     welford: Option<bool>,
     legacy_gelu: bool,
     sm80: bool,
@@ -542,10 +547,10 @@ impl Cuda {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let name = match (gate.is_some(), self.prefetch) {
-            (true, true) => "prefetch_k8",
-            (true, false) => "gated_k8",
-            (false, _) => "joint_k8",
+        let name = if gate.is_some() {
+            self.gate_kernel
+        } else {
+            "joint_k8"
         };
         measure!(self, name, Call::Kernel, unsafe {
             let mut call = self.stream.launch_builder(&self.f[name]);

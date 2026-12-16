@@ -125,7 +125,21 @@ struct KeyGaps {
     }
 };
 
-template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,typename Input>
+// Each warp supplies four aligned 8x8 tiles, two per consecutive MMA
+// output fragment. K is already transposed for QK; V needs a transpose.
+template<bool Transposed>
+__device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr) {
+    unsigned src=(unsigned)__cvta_generic_to_shared(ptr);
+    if(Transposed)
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+            :"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(src):"memory");
+    else
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
+            :"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(src):"memory");
+}
+
+template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
+         bool Matrix=false,typename Input>
 __device__ __forceinline__ void flash(
     float *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
@@ -151,6 +165,7 @@ __device__ __forceinline__ void flash(
     const float log2e=1.4426950408889634f;
     static_assert(!Prefetch || sizeof(Input)==2, "prefetch requires packed inputs");
     static_assert(!(Prefetch && Masked), "prefetch requires contiguous key rows");
+    static_assert(!Matrix || K8, "matrix loads require K8 MMA");
     if(Prefetch) {
         copy_tile(K,(const unsigned short*)k,stride,0,keys);
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -176,6 +191,16 @@ __device__ __forceinline__ void flash(
         float logits[8][4]={};
         #pragma unroll
         for(int i=0;i<4;i++){
+            if(Matrix) {
+                #pragma unroll
+                for(int j=0;j<8;j+=2) {
+                    unsigned b[4];
+                    load_k8_tiles<false>(b,&K[(j+lane/16)*8+lane%8][i*8+(lane/8%2)*4]);
+                    mma8(logits[j],Q[i],b[0],b[1]);
+                    mma8(logits[j+1],Q[i],b[2],b[3]);
+                }
+                continue;
+            }
             #pragma unroll
             for(int j=0;j<8;j++) {
                 unsigned b0=K[j*8+g][i*8+c], b1=K[j*8+g][i*8+c+4];
@@ -252,6 +277,16 @@ __device__ __forceinline__ void flash(
                 float *s=&logits[2*depth+i/2][2*(i%2)];
                 P[i]=pair_bits<HalfPV>(s[0],s[1]);
             }
+            if(Matrix) {
+                #pragma unroll
+                for(int j=0;j<8;j+=2) {
+                    unsigned b[4];
+                    load_k8_tiles<true>(b,&V[depth*16+lane%16][(j+lane/16)*4]);
+                    mma8(acc[j],P,b[0],b[1]);
+                    mma8(acc[j+1],P,b[2],b[3]);
+                }
+                continue;
+            }
             #pragma unroll
             for(int j=0;j<8;j++){
                 // Gather two consecutive V rows from the same channel.
@@ -326,6 +361,11 @@ extern "C" __global__ void __launch_bounds__(128) prefetch_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) matrix_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 #endif
 
