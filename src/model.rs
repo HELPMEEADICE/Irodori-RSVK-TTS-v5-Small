@@ -205,9 +205,58 @@ impl Device {
                 1.,
             )
         };
-        let q = qk("q")?;
-        let mut k = qk("k")?;
-        let mut v = project("wv")?;
+        let y = self.joint_sdpa(qk("q")?, qk("k")?, project("wv")?, ctx, trace_layer)?;
+        let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
+        self.linear(&h, &format!("{p}.wo"))
+    }
+    /// Only the linears and the head-wise norms span branches. Positions
+    /// restart at the continuation offset and each branch has its own keys.
+    pub fn cfg_joint(
+        &self,
+        x: &T,
+        p: &str,
+        parts: &[Vec<&(T, T)>],
+        offset: usize,
+        trace_layer: Option<usize>,
+    ) -> Result<T> {
+        let rows = x.rows / parts.len();
+        let project = |s: &str| self.linear(x, &format!("{p}.{s}"));
+        let q = self.norm(&project("wq")?, &format!("{p}.q_norm"), false)?;
+        let k = self.norm(&project("wk")?, &format!("{p}.k_norm"), false)?;
+        let v = project("wv")?;
+        let gate = project("gate")?;
+        let all = self.empty(x.rows, x.d)?;
+        for (j, ctx) in parts.iter().enumerate() {
+            let rot = |t| {
+                self.rope(
+                    &self.range(t, j * rows, rows)?,
+                    10,
+                    10000.,
+                    false,
+                    offset as f32,
+                    1.,
+                )
+            };
+            let y = self.joint_sdpa(
+                rot(&q)?,
+                rot(&k)?,
+                self.range(&v, j * rows, rows)?,
+                ctx,
+                trace_layer.filter(|_| j == 0),
+            )?;
+            self.copy(&all, &y, 0, j * y.len(), y.len())?;
+        }
+        let h = self.round(self.map(&all, 5, Some(&gate), None, 1.)?)?;
+        self.linear(&h, &format!("{p}.wo"))
+    }
+    fn joint_sdpa(
+        &self,
+        q: T,
+        mut k: T,
+        mut v: T,
+        ctx: &[&(T, T)],
+        trace_layer: Option<usize>,
+    ) -> Result<T> {
         if !ctx.is_empty() {
             k = self.cat(
                 &std::iter::once(&k)
@@ -229,8 +278,7 @@ impl Device {
         if let Some(i) = trace_layer {
             self.dump(&format!("attn_y_{i}"), &y)?;
         }
-        let h = self.round(self.map(&y, 5, Some(&project("gate")?), None, 1.)?)?;
-        self.linear(&h, &format!("{p}.wo"))
+        Ok(y)
     }
     pub fn gated(&self, x: &T, gate: &T, y: &T) -> Result<T> {
         self.add(x, &self.round(self.map(y, 1, Some(gate), None, 1.)?)?)

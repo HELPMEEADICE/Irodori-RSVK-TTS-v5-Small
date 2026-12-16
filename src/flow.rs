@@ -414,6 +414,8 @@ impl Device {
             && s.cfg_guidance_mode == "independent"
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
+        let batch_cfg =
+            self.dtype() == "bf16" && std::env::var("IRO_BATCH_CFG").as_deref() == Ok("1");
         let mut recorded = None;
         for (step, pair) in ts.windows(2).enumerate() {
             if step > 0 && !s.context_kv_cache && s.speaker_kv_scale.is_none() {
@@ -470,47 +472,67 @@ impl Device {
                 if step == 0 && self.trace.is_some() {
                     self.dump(&format!("attention_in_{i}"), &h)?;
                 }
-                let mut a = vec![];
-                for j in 0..count {
-                    let skip = if j == 0 {
-                        usize::MAX
-                    } else {
-                        branches[j - 1].0
-                    };
-                    let parts: Vec<_> = (0..5)
-                        .filter(|&k| k != skip || (k == 1 && speaker_noise.is_some()))
-                        .filter_map(|k| {
-                            ctx[if k == 1 && skip == 1 {
-                                6
-                            } else if k == 0 && skip == 5 {
-                                5
-                            } else {
-                                k
-                            }]
-                            .as_ref()
-                        })
-                        .collect();
-                    let row = if count == 1 {
-                        h.clone()
-                    } else {
-                        self.range(&h, j * z.rows, z.rows)?
-                    };
-                    let trace_layer = (step == 0 && j == 0 && self.trace.is_some()).then_some(i);
-                    a.push(self.joint(
-                        &row,
+                let parts: Vec<_> = (0..count)
+                    .map(|j| {
+                        let skip = if j == 0 {
+                            usize::MAX
+                        } else {
+                            branches[j - 1].0
+                        };
+                        (0..5)
+                            .filter(|&k| k != skip || (k == 1 && speaker_noise.is_some()))
+                            .filter_map(|k| {
+                                ctx[if k == 1 && skip == 1 {
+                                    6
+                                } else if k == 0 && skip == 5 {
+                                    5
+                                } else {
+                                    k
+                                }]
+                                .as_ref()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                let trace_layer = (step == 0 && self.trace.is_some()).then_some(i);
+                let att = if batch_cfg && count > 1 {
+                    let att = self.cfg_joint(
+                        &h,
                         &format!("{key}.attention"),
                         &parts,
                         c.offset,
                         trace_layer,
-                    )?);
-                }
-                if step == 0 {
-                    self.dump(&format!("attention_{i}"), &a[0])?
-                }
-                let att = if count == 1 {
-                    a.pop().unwrap()
+                    )?;
+                    if trace_layer.is_some() {
+                        let first = self.range(&att, 0, z.rows)?;
+                        self.dump(&format!("attention_{i}"), &first)?;
+                        self.copy(&att, &first, 0, 0, first.len())?;
+                    }
+                    att
                 } else {
-                    self.cat(&a.iter().collect::<Vec<_>>())?
+                    let mut a = Vec::with_capacity(count);
+                    for (j, ctx) in parts.iter().enumerate() {
+                        let row = if count == 1 {
+                            h.clone()
+                        } else {
+                            self.range(&h, j * z.rows, z.rows)?
+                        };
+                        a.push(self.joint(
+                            &row,
+                            &format!("{key}.attention"),
+                            ctx,
+                            c.offset,
+                            trace_layer.filter(|_| j == 0),
+                        )?);
+                    }
+                    if step == 0 {
+                        self.dump(&format!("attention_{i}"), &a[0])?
+                    }
+                    if count == 1 {
+                        a.pop().unwrap()
+                    } else {
+                        self.cat(&a.iter().collect::<Vec<_>>())?
+                    }
                 };
                 x = self.apply_mod(&x, &m, Some(&att))?;
                 let m = self.block_mod(
