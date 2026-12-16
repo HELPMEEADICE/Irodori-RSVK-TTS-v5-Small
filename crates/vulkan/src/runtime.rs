@@ -1,8 +1,8 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64, PACK_ROWS,
-        PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE,
+        Grid, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64,
+        PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -345,6 +345,12 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
+                || (i == JOINT
+                    && (!self.reference_rf
+                        || !self.efficient
+                        || !self.split_k
+                        || !self.dit_rope
+                        || !option("IRO_VULKAN_JOINT", false)))
                 || (i == MONO && !self.adapter.preferred("IRO_MONO7"))
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
@@ -367,7 +373,8 @@ impl Vulkan {
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
                 || matches!(i, RES7 | PROJECTION);
-            match self.create_pipeline(bytes, specialize) {
+            let mode = if i == JOINT { 2 } else { u32::from(specialize) };
+            match self.create_pipeline(bytes, mode) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
                     if matches!(
@@ -376,6 +383,7 @@ impl Vulkan {
                             | NORM64
                             | FMA_MLP
                             | EFFICIENT
+                            | JOINT
                             | MONO
                             | CONV96
                             | LAYER768
@@ -395,7 +403,7 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION => {}
+                        | PACK_ROWS | PROJECTION | JOINT => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -404,7 +412,7 @@ impl Vulkan {
             }
         }
         if self.adapter.mma && !super::coop::SHORT_SHADER.is_empty() && self.small_mma {
-            match self.create_pipeline(super::coop::SHORT_SHADER, false) {
+            match self.create_pipeline(super::coop::SHORT_SHADER, 0) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error) => eprintln!("Vulkan small matrix pipeline disabled: {error}"),
             }
@@ -413,7 +421,7 @@ impl Vulkan {
     }
 
     fn packed_buffer(&mut self) -> Result<Option<vk::DescriptorBufferInfo>> {
-        let bytes = if self.prefer_packed_mlp() {
+        let bytes = if self.prefer_packed_mlp() || self.prefer_joint_attention() {
             MLP_BYTES
         } else {
             3008 * 1280 * 2
@@ -434,7 +442,7 @@ impl Vulkan {
         Ok(Some(self.arena.view(id)?))
     }
 
-    unsafe fn create_pipeline(&self, bytes: &[u8], specialize: bool) -> Result<vk::Pipeline> {
+    unsafe fn create_pipeline(&self, bytes: &[u8], mode: u32) -> Result<vk::Pipeline> {
         let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
         let d = &self.dev;
         let module =
@@ -444,11 +452,11 @@ impl Vulkan {
             .stage(COMPUTE)
             .name(c"main");
         let entries = [vk::SpecializationMapEntry::default().constant_id(0).size(4)];
-        let enabled = vk::TRUE.to_ne_bytes();
+        let enabled = mode.to_ne_bytes();
         let spec = vk::SpecializationInfo::default()
             .map_entries(&entries)
             .data(&enabled);
-        if specialize {
+        if mode != 0 {
             stage = stage.specialization_info(&spec);
         }
         let info = vk::ComputePipelineCreateInfo::default()
@@ -499,6 +507,79 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn prefer_joint_attention(&self) -> bool {
+        self.reference_schedule() && self.pipelines[JOINT] != vk::Pipeline::null()
+    }
+    fn joint_attention(
+        &mut self,
+        out: Id,
+        q: Id,
+        k: Id,
+        v: Id,
+        ctx: &[(Id, Id, usize)],
+        rows: usize,
+        row_offset: usize,
+        start: usize,
+    ) -> Result<bool> {
+        if !self.prefer_joint_attention() || rows == 0 || start.saturating_add(rows) > 8192 {
+            return Ok(false);
+        }
+        let keys = ctx
+            .iter()
+            .fold(rows, |acc, &(_, _, n)| acc.saturating_add(n));
+        if keys > (MLP_BYTES / (1280 * 2) - rows) / 2 {
+            return Ok(false);
+        }
+        let end = rows
+            .checked_add(row_offset)
+            .context("invalid CFG row offset")?;
+        ensure!(end <= u32::MAX as usize / 1280, "CFG shader index overflow");
+        let view = |id, n| -> Result<_> {
+            let v = self.arena.view(id)?;
+            ensure!(v.range >= (n * 1280 * 4) as u64, "undersized CFG tensor");
+            Ok(v)
+        };
+        let output = view(out, end)?;
+        ensure!(![q, k, v].contains(&out), "CFG output alias");
+        let (q, k, v) = (view(q, end)?, view(k, end)?, view(v, end)?);
+        // Use the same descriptor base for every scratch read/write so
+        // graph scheduling sees partial writes and invalidates PACK_ROWS.
+        let Some(scratch) = self.packed_buffer()? else {
+            return Ok(false);
+        };
+        self.enqueue(
+            Grid::element(&[13, rows * 640, rows, keys, start, row_offset, 0])?,
+            [scratch, q, k, v],
+        )?;
+        let mut offset = rows;
+        for &(key, value, n) in ctx {
+            if n == 0 {
+                continue;
+            }
+            ensure!(out != key && out != value, "CFG context alias");
+            let (key, value) = (self.arena.view(key)?, self.arena.view(value)?);
+            ensure!(
+                key.range.min(value.range) >= (n * 1280 * 4) as u64,
+                "undersized CFG context"
+            );
+            self.enqueue(
+                Grid::element(&[13, n * 640, rows, keys, 0, 0, offset])?,
+                [scratch, key, key, value],
+            )?;
+            offset += n;
+        }
+        let mut constants = [0; 12];
+        constants[..5].copy_from_slice(&[rows as u32, keys as u32, 20, 0, row_offset as u32]);
+        self.enqueue(
+            Grid {
+                shader: JOINT,
+                groups: [rows.div_ceil(64) as u32, 20, 1],
+                constants,
+            },
+            [output, scratch, scratch, scratch],
+        )?;
+        Ok(true)
+    }
     fn prefer_packed_mlp(&self) -> bool {
         self.reference_schedule()
             && self.pipelines[MLP_GATE] != vk::Pipeline::null()

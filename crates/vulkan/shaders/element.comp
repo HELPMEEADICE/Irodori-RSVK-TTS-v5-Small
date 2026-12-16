@@ -271,5 +271,27 @@ void main(){
             }
             break;
         }
+        case 13: {
+            // One BF16 pair per invocation. A branch starts at p[5] in
+            // Q/K/V, but its position restarts at p[4]. Context pairs
+            // are already rotated and follow the dynamic keys in order.
+            uint src=i*2+p[5]*1280;
+            vec2 key=vec2(b[src],b[src+1]);
+            if(p[6]==0) {
+                vec2 query=vec2(a[src],a[src+1]);
+                if(i%640<320) {
+                    vec2 trig=ditRotation(float(p[4]+i/640)*ditFreq[i%32]);
+                    precise vec2 re=vec2(query.x,key.x)*trig.y-vec2(query.y,key.y)*trig.x;
+                    precise vec2 im=vec2(query.y,key.y)*trig.y+vec2(query.x,key.x)*trig.x;
+                    query=vec2(re.x,im.x);
+                    key=vec2(re.y,im.y);
+                }
+                y[i]=uintBitsToFloat(bf16(query.x)|(bf16(query.y)<<16));
+            }
+            uint base=(d+p[6])*640+i;
+            y[base]=uintBitsToFloat(bf16(key.x)|(bf16(key.y)<<16));
+            y[base+p[3]*640]=uintBitsToFloat(bf16(c[src])|(bf16(c[src+1])<<16));
+            break;
+        }
     }
 }

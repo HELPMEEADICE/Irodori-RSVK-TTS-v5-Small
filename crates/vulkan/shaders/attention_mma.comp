@@ -7,7 +7,10 @@
 #extension GL_EXT_control_flow_attributes : require
 // BF16 D64 Efficient SDPA candidate. Each of four subgroups owns 16
 // queries and shares 64 K/V rows. Never materialise a full score matrix.
-layout(constant_id=0) const bool splitK=false;
+// Mode 2 uses the same K=8 arithmetic on a prepacked CFG branch.
+layout(constant_id=0) const uint mode=0;
+const bool splitK=mode!=0;
+const bool joint=mode==2;
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec2 q[]; };
@@ -54,7 +57,8 @@ void main() {
     ACC rowMap;
     [[unroll]] for(uint i=0;i<16;i++){
         uint r=base+i;
-        QP[r*32+lane]=first+r<n?packPair(q[((first+r)*heads+head)*32+lane]):0u;
+        uint j=((first+r)*heads+head)*32+lane;
+        QP[r*32+lane]=first+r<n?(joint?floatBitsToUint(q[j/2][j%2]):packPair(q[j])):0u;
         S[r*64+lane]=float(r);
     }
     subgroupBarrier();
@@ -75,8 +79,9 @@ void main() {
         barrier();
         [[unroll]] for(uint i=0;i<16;i++){
             uint r=base+i, j=((t+r)*heads+head)*32+lane;
-            K[r*32+lane]=t+r<keys?packPair(k[j]):0u;
-            V[r*32+lane]=t+r<keys?packPair(v[j]):0u;
+            uint jk=n*heads*32+j,jv=jk+keys*heads*32;
+            K[r*32+lane]=t+r<keys?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
+            V[r*32+lane]=t+r<keys?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
         }
         barrier();
         [[unroll]] for(uint j=0;j<4;j++){
@@ -154,7 +159,11 @@ void main() {
         [[unroll]] for(uint j=0;j<8;j++) {
             uint z=8*j+2*c;
             vec2 outVal=vec2(S[row*64+z],S[row*64+z+1])*inv;
-            if(first+row<n) y[((first+row)*heads+head)*32+z/2]=outVal;
+            if(joint){
+                uint word=packPair(outVal);
+                outVal=uintBitsToFloat(uvec2(word<<16,word&0xffff0000u));
+            }
+            if(first+row<n) y[((first+row+(joint?p[4]:0u))*heads+head)*32+z/2]=outVal;
         }
     }
 }
