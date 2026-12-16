@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
 import audio
 from compare import measure
-from suite import LIMITS, digest, write
+from suite import LIMITS, codec_math, digest, requested_math, write
 
 
 def layers(prefix, n=12):
@@ -141,7 +141,8 @@ def run(args, mode, dst, base, extra, options):
         pair = pairs[name] = measure(inputs[name], dst / (name + ".f32"))
         if "max_abs" not in pair or (name in {"ids", "new_ids", "noise"} and not pair["bitwise_file"]):
             raise ValueError(f"invalid {name} comparison: {pair}")
-    row = dict(mode=mode, frames=stats["last"]["frames"], text_l2=pairs.get("text", {}).get("relative_l2"))
+    row = dict(mode=mode, frames=stats["last"]["frames"], codec_math=codec_math(stats, requested_math(env, args.backend)),
+               text_l2=pairs.get("text", {}).get("relative_l2"))
     for kind, count in (("step", 41), ("velocity", 40)):
         if all(f"{kind}_{i}" in pairs for i in range(count)):
             row[f"first_{kind}_diff"] = next((i for i in range(count)
@@ -163,7 +164,7 @@ def run(args, mode, dst, base, extra, options):
                    wav_snr_db=m["snr_db"], wav_cosine=m["cosine"], lsd_db=spec[1]["log_spectral_distance_db"],
                    wav_within_limits=m["max_abs"] <= limits["audio_abs"] and m["cosine"] >= limits["audio_cosine"]
                    and float(m["relative_l2"]) <= limits["relative_l2"])
-    write(dst / "report.json", dict(step=detail, injected=injected, pairs=pairs))
+    write(dst / "report.json", dict(step=detail, injected=injected, pairs=pairs, codec_math=row["codec_math"]))
     return row
 
 
@@ -226,7 +227,7 @@ def main():
                  and k not in {"IRO_TRACE_STEP", "IRO_INJECT_DIR", "IRO_TRACE_FILTER"}}))
     failed = False
     with (args.out / "results.csv").open("w", encoding="utf8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["mode", "frames", "predicted_frames", "text_l2",
+        writer = csv.DictWriter(f, fieldnames=["mode", "frames", "codec_math", "predicted_frames", "text_l2",
             "first_step_diff", "first_velocity_diff",
             "latent_l2", "wav_max_abs", "wav_snr_db", "wav_cosine", "lsd_db", "wav_within_limits"])
         writer.writeheader()

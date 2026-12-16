@@ -63,6 +63,7 @@ def main():
     if f"injected {key} " not in (args.out / "trace.log").read_text("utf8"):
         raise ValueError("step input was not injected")
     stats = json.loads((args.out / "stats.json").read_text("utf8"))
+    math_mode = suite.codec_math(stats, suite.requested_math(env, args.backend))
     if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
             stats["last"]["steps"], stats["last"]["seed"]) != (args.backend, "bf16", "fp32", 48000, 40, cfg["seed"]):
         raise ValueError("wrong replay parameters")
@@ -73,7 +74,7 @@ def main():
             raise ValueError(f"invalid comparison {name}: {m}")
         if m["different_values"]:
             print(name, m["different_values"], m["relative_l2"])
-    suite.write(args.out / "report.json", dict(injected=key, pairs=pairs, exe_sha256=suite.digest(args.exe),
+    suite.write(args.out / "report.json", dict(injected=key, pairs=pairs, codec_math=math_mode, exe_sha256=suite.digest(args.exe),
                 flags={k: v for k, v in os.environ.items() if k.startswith("IRO_")
                        and k not in {"IRO_TRACE_STEP", "IRO_INJECT_DIR", "IRO_TRACE_FILTER"}}))
 

@@ -496,3 +496,26 @@ foreach ($b in 'cuda','vulkan') {
 ~~~
 
 `summarize.py` 的 status 需同时核查原始错误、声学指标和相对发行版的变化。过原阈值仍可能有局部退化。参考噪声长度不匹配时保留失败，不裁剪、不拼接。
+
+### DACVAE 严格 FP32 与 TF32 同输入对照
+
+`codec=fp32` 表示张量存储类型，`codec_math` 表示解码运算策略。旧版程序仅支持严格 FP32，缺少后者时按 `fp32` 处理。请求 TF32 时必须明确收到 `codec_math=tf32`。两个模式沿用相同的 BF16 或 FP32 主模型验收阈值。Python 原始套件及 60 秒 Golden 继续禁用 cuBLAS 和 cuDNN 的 TF32。一般回归用 `--variant tf32:IRO_CUDA_TF32=1` 选择 CUDA 候选，`suite.py` 和 `replay.py` 读取同名环境变量。Vulkan 保持严格 FP32。
+
+`probe_decoder.py` 可以单独检查解码误差。先以未剪尾、无续写历史的严格 Golden 为输入，验证噪声、最终 latent 和音频摘要。Python 直接调用只读参考项目的 DACVAE，用同一个 latent 解码两次。严格组必须复现原有张量与 WAV，第二组只开启 cuDNN 的 TF32 许可，cuBLAS 保持关闭。该许可不能证明每个卷积都执行了 TF32 指令。默认对不超过 64 帧的样本保存 out_proj 和 decoder_0 到 decoder_24，长句仅保留完整波形。按需显式指定 `--layers all`，注意磁盘及显存开销。
+
+~~~powershell
+$probe = "tools/golden/probe_decoder.py"
+$root = "golden/phase2/decoder-check"
+foreach ($seconds in 2,60) {
+    $base = if ($seconds -eq 2) { "golden/suite/python/bf16" } else { "golden/phase2/long60" }
+    $pair = "$root/python-$seconds"
+    & $py -B -X utf8 $probe --reference $ref --golden $base --out $pair --plan
+    & $py -B -X utf8 $probe --reference $ref --golden $base --out $pair
+    & $py -B -X utf8 $probe --reference $ref --compare $pair --out "$root/compare-$seconds"
+    foreach ($mode in "fp32","tf32") {
+        & $py -B -X utf8 $probe --reference $ref --compare $pair --inject $base --exe $exe --decoder-math $mode --out "$root/rust-$seconds-$mode"
+    }
+}
+~~~
+
+`--plan` 和不带 `--inject` 的 `--compare` 仅用 CPU。其余命令需要独占 GPU。注入仅支持固定长度纯文本 BF16 输入。程序仍使用同一噪声执行 40 步，并在解码前仅替换最终 latent。报告分别记录注入前的 Rust 摘要和实际解码输入摘要。已有同一 latent 的未注入追踪可直接使用 `--rust DIR`，要求包含 stats.json、latent.f32、所选解码层、audio.f32 和 audio.wav。报告中的三组结果分别比较严格 Python 与允许 TF32 的 Python、严格 Python 与 Rust、允许 TF32 的 Python 与 Rust。追踪包含同步回读，禁止据此报告性能。端到端精度还需用无注入的生产和追踪双路径验证。

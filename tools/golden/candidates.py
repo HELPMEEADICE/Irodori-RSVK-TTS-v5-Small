@@ -56,6 +56,7 @@ def synth(args, backend, common, env, work, name, extra):
     with (work / f"{name}.json").open("wb") as out, (work / f"{name}.log").open("wb") as err:
         subprocess.run(cmd, env=env, stdout=out, stderr=err, check=True)
     stats = json.loads((work / f"{name}.json").read_text("utf8"))
+    suite.codec_math(stats, suite.requested_math(env, backend))
     if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
         stats["last"]["steps"], stats["last"]["seed"]) != (backend, "bf16", "fp32", 48000, 40, 42):
         raise ValueError("backend, dtype, codec, sample rate, steps or seed mismatch")
@@ -72,7 +73,8 @@ def fixed(args, backend, env, ref, spec, work):
     stats = synth(args, backend, common, env, work, "replay-stats", ["--output", work / "replay.wav"])
     synth(args, backend, common, env, work, "stats",
           ["--output", work / "audio.wav", "--trace", work, "--tile", "0"])
-    errors = suite.compare("bf16", ref, work, replay=True, backend=backend)
+    errors = suite.compare("bf16", ref, work, replay=True, backend=backend,
+                           expected_math=suite.requested_math(env, backend))
     pairs = json.loads((work / "report.json").read_text("utf8"))["pairs"]
     replay = pairs["replay.wav"]
     x, y = audio.read(ref / "audio.wav"), audio.read(work / "replay.wav")
@@ -83,7 +85,7 @@ def fixed(args, backend, env, ref, spec, work):
         spectra=spectra, transients=audio.transients(x, y, [])))
     delta = suite.measure(work / "audio.wav", work / "replay.wav")
     suite.write(work / "trace_vs_replay.json", delta)
-    return dict(frames=stats["last"]["frames"], pairs=len(pairs),
+    return dict(frames=stats["last"]["frames"], pairs=len(pairs), codec_math=suite.codec_math(stats),
                 first_step_diff=first_mismatch(pairs, "step", suite.STEPS + 1),
                 first_velocity_diff=first_mismatch(pairs, "velocity", suite.STEPS),
                 text_l2=pairs["text.f32"]["relative_l2"], latent_l2=pairs["latent.f32"]["relative_l2"],
@@ -107,8 +109,9 @@ def duration(args, backend, env, ref, spec, work):
         errors.append("predicted frame count mismatch")
     if any(v["relative_l2"] > suite.LIMITS["bf16"]["relative_l2"] for v in pairs.values()):
         errors.append("duration trace relative_l2")
-    suite.write(work / "report.json", dict(pairs=pairs, reference=values[0], actual=values[1], errors=errors))
-    return dict(frames=stats["last"]["frames"], pairs=len(pairs), predicted=values[1],
+    suite.write(work / "report.json", dict(pairs=pairs, reference=values[0], actual=values[1], errors=errors,
+                                          codec_math=suite.codec_math(stats)))
+    return dict(frames=stats["last"]["frames"], pairs=len(pairs), predicted=values[1], codec_math=suite.codec_math(stats),
                 text_l2=pairs["text"]["relative_l2"], errors=" | ".join(errors))
 
 
@@ -141,7 +144,7 @@ def main():
         return 0
     args.out.mkdir(parents=True)
     suite.write(args.out / "run.json", plan)
-    fields = ["variant", "backend", "case", "frames", "predicted", "pairs",
+    fields = ["variant", "backend", "case", "codec_math", "frames", "predicted", "pairs",
               "first_step_diff", "first_velocity_diff", "text_l2", "latent_l2",
               "audio_snr", "replay_snr", "replay_max", "replay_cosine", "replay_lsd", "replay_sha256",
               "trace_replay_exact", "trace_replay_max", "errors"]

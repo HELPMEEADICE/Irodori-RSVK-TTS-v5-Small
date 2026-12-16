@@ -5,13 +5,19 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import suite
+
 
 def rows(directory):
     for key, errors in json.loads((directory / "summary.json").read_text("utf8")).items():
         path = directory / key
         row = dict(case=key, errors=len(errors))
         if (path / "report.json").is_file():
-            pairs = json.loads((path / "report.json").read_text("utf8"))["pairs"]
+            report = json.loads((path / "report.json").read_text("utf8"))
+            stats = json.loads((path / "stats.json").read_text("utf8"))
+            row["codec_math"] = suite.codec_math(stats, report.get("codec_math"))
+            pairs = report["pairs"]
             row["pairs"] = len(pairs)
             row["exact_noise"] = pairs.get("noise.f32", {}).get("bitwise_file")
             row["exact_ids"] = pairs.get("ids.f32", {}).get("bitwise_file")

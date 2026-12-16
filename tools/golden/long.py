@@ -107,15 +107,22 @@ def verify(root):
     print(f"Verified {len(KEYS)} tensors and {SAMPLES} PCM samples in {root}", flush=True)
 
 
-def seam_offsets(step, compact):
-    """Match src/codec.rs decode and tail_tiles for the two supported layouts."""
+def seam_offsets(step, compact, window=0):
+    """Match decode_tiles and tail_tiles, including the optional fixed TF32 window."""
+    if window and (window != 120 or step < 4096 or not compact):
+        raise ValueError("invalid decoder_window, tile or compact_tail in runtime stats")
     if step == 0:
         return []
-    block = ((step + 119) // 120) * 3
-    if 1500 <= block:
-        return list(range(step * 16, SAMPLES, step * 16))
-    if compact:
-        block = step * 3 // 120
+    if window:
+        # Both halos are retained during decoding. Tail starts are relative
+        # to the kept region, including a left-shifted final window.
+        block = min(step * 3 // 120, window - 16)
+    else:
+        block = ((step + 119) // 120) * 3
+        if 1500 <= block:
+            return list(range(step * 16, SAMPLES, step * 16))
+        if compact:
+            block = step * 3 // 120
     cuts = set()
     for start in range(0, 1500, block):
         left = start if compact else max(0, start - 8)
@@ -135,6 +142,7 @@ def replay(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("IRO_")}
     env.update(flags)
     suite.write(out / "run.json", dict(label=label, flags=flags, backend=args.backend,
+                requested_codec_math=suite.requested_math(env, args.backend),
                 exe_sha256=suite.digest(args.exe), manifest_sha256=suite.digest(ref / "manifest.json")))
     common = ["--text", TEXT, "--noise", ref / "noise.f32", "--seconds", "60"]
     wav = out / "replay.wav"
@@ -170,7 +178,7 @@ def replay(args):
         compare("trace.wav", ref / "audio.wav", trace / "audio.wav")
         compare("replay.wav", ref / "audio.wav", wav)
         compare("trace_vs_replay.wav", trace / "audio.wav", wav)
-    suite.write(out / "report.json", dict(pairs=pairs, limits=limits, errors=errors))
+    suite.write(out / "report.json", dict(pairs=pairs, limits=limits, errors=errors, codec_math=suite.codec_math(stats)))
     x, y = audio.read(ref / "audio.wav"), audio.read(wav)
     step = stats["last"]["tile"]
     compact = flags.get("IRO_COMPACT_TAIL")
@@ -182,10 +190,14 @@ def replay(args):
         layouts = [False]
     else:
         layouts = [compact == "1"] if compact is not None else [False, True]
-    cuts = sorted({i for layout in layouts for i in seam_offsets(step, layout)})
+    window = stats["last"].get("decoder_window", 0)
+    if window and suite.codec_math(stats) != "tf32":
+        raise ValueError("unexpected decoder_window for strict FP32")
+    cuts = sorted({i for layout in layouts for i in seam_offsets(step, layout, window)})
     suite.write(out / "spectral.json", dict(reference=audio.stats(x, ref / "audio.wav"),
                 actual=audio.stats(y, wav), spectra=[audio.spectrum(x, y, n) for n in (512, 1024, 2048)],
-                candidate_compact_layouts=layouts, tile=step, transients=audio.transients(x, y, cuts)))
+                candidate_compact_layouts=layouts, tile=step, decoder_window=window,
+                transients=audio.transients(x, y, cuts)))
     print(errors)
     return int(bool(errors))
 
@@ -217,7 +229,7 @@ def main():
     if len({name.lower() for name, _ in variants}) != len(variants):
         p.error("variant names must be unique")
     args.out.mkdir(parents=True)
-    fields = ["variant", "backend", "text_l2", "velocity0_l2", "velocity20_l2", "latent_l2", "audio_snr",
+    fields = ["variant", "backend", "codec_math", "text_l2", "velocity0_l2", "velocity20_l2", "latent_l2", "audio_snr",
               "replay_snr", "replay_lsd", "pcm_rail_count", "nan", "inf", "trace_replay_exact", "sha256", "errors"]
     failed = False
     with (args.out / "results.csv").open("x", encoding="utf8", newline="") as f:
@@ -233,7 +245,7 @@ def main():
                 spec = json.loads((dst / "spectral.json").read_text("utf8"))
                 pairs = report["pairs"]
                 wav = pairs["replay.wav"]
-                row.update(text_l2=pairs["text"]["relative_l2"], latent_l2=pairs["latent"]["relative_l2"],
+                row.update(codec_math=report["codec_math"], text_l2=pairs["text"]["relative_l2"], latent_l2=pairs["latent"]["relative_l2"],
                            velocity0_l2=pairs["velocity_0"]["relative_l2"], velocity20_l2=pairs["velocity_20"]["relative_l2"],
                            audio_snr=pairs["audio"]["snr_db"], replay_snr=wav["snr_db"],
                            replay_lsd=spec["spectra"][1]["log_spectral_distance_db"],

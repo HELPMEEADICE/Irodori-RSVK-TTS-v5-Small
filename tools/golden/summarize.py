@@ -11,7 +11,7 @@ import suite
 import audio
 
 
-FIELDS = ("run variant backend case dtype status errors frames predicted pairs first_step_diff "
+FIELDS = ("run variant backend case dtype codec_math status errors frames predicted pairs first_step_diff "
           "first_velocity_diff text_l2 velocity0_l2 velocity20_l2 latent_l2 latent_max "
           "audio_snr audio_nan audio_inf pcm_path samples pcm_max pcm_cosine pcm_snr pcm_rail_count "
           "lsd1024 lsd_path trace_replay_exact flagged_boundaries reference_sha256 actual_sha256").split()
@@ -49,14 +49,19 @@ def discover(root):
         raise ValueError("expected a suite run, candidates matrix or long result directory")
 
 
-def details(path, case, backend, prior):
+def details(path, case, backend, prior, expected_math=None):
     report = read(path / "report.json")
     errors = max(prior, len(report["errors"]))
     pairs = {k.removesuffix(".f32"): v for k, v in report["pairs"].items()}
     stats = read(path / ("trace-stats.json" if case == "long60" else "stats.json"))
     if stats["backend"] != backend or stats["dtype"] not in ("fp32", "bf16"):
         raise ValueError("backend or dtype mismatch")
-    row = dict(dtype=stats["dtype"], frames=int(stats["last"]["frames"]), pairs=len(pairs), errors=errors,
+    actual_math = suite.codec_math(stats, expected_math)
+    if report.get("codec_math", actual_math) != actual_math:
+        raise ValueError("codec math differs from the trace")
+    if (path / "replay-stats.json").exists():
+        suite.codec_math(read(path / "replay-stats.json"), actual_math)
+    row = dict(dtype=stats["dtype"], codec_math=actual_math, frames=int(stats["last"]["frames"]), pairs=len(pairs), errors=errors,
                status="fail" if errors else "pass", text_l2=pairs["text"]["relative_l2"])
     if case == "duration":
         row["predicted"] = float(report["actual"])
@@ -104,10 +109,14 @@ def main():
         name, sep, folder = item.partition("=")
         if not sep or not folder:
             p.error("expected NAME=DIRECTORY")
-        for variant, backend, case, path, prior in discover(Path(folder)):
+        root = Path(folder)
+        plan = read(root / "run.json") if (root / "run.json").exists() else {}
+        for variant, backend, case, path, prior in discover(root):
             row = dict(run=label(name), variant=variant, backend=backend, case=case)
             try:
-                row.update(details(path, case, backend, prior))
+                run = read(path / "run.json") if (path / "run.json").exists() else plan
+                flags = dict(run.get("variants", [])).get(variant, run.get("flags", {}))
+                row.update(details(path, case, backend, prior, suite.requested_math(flags, backend)))
             except (KeyError, ValueError, TypeError, StopIteration, OSError) as exc:
                 print(name, variant, backend, case, "incomplete", str(exc), file=sys.stderr)
                 row.update(status="incomplete", errors=max(prior, 1))

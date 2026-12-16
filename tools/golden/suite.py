@@ -50,6 +50,26 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def requested_math(env, backend):
+    if backend == "vulkan":
+        return "fp32"
+    flag = env.get("IRO_CUDA_TF32", "0")
+    if flag not in ("0", "1"):
+        raise ValueError("IRO_CUDA_TF32 must be 0 or 1")
+    return "tf32" if flag == "1" else "fp32"
+
+
+def codec_math(stats, expected=None):
+    # Legacy binaries only supported strict FP32. A missing field must
+    # never validate a requested TF32 run, even with FP32 storage.
+    actual = stats.get("codec_math", "fp32")
+    if (stats["codec"] != "fp32" or actual not in ("tf32", "fp32")
+            or actual == "tf32" and stats["backend"] != "cuda"
+            or expected is not None and actual != expected):
+        raise ValueError(f"unexpected codec storage/math {stats['codec']}/{actual}, expected fp32/{expected}")
+    return actual
+
+
 def run_metadata(args, backends, jobs):
     # Keep local paths and unrelated environment variables out of run.json.
     # Only record project switches named in the runtime source, not user secrets.
@@ -74,6 +94,7 @@ def run_metadata(args, backends, jobs):
     return dict(started_utc=datetime.now(timezone.utc).isoformat(), exe_sha256=digest(args.exe),
                 suite_sha256=digest(HERE / "suite.py"), backends=backends, cases=list(references),
                 steps=STEPS, seed=SEED, replay=args.replay, limits=LIMITS, flags=flags,
+                requested_codec_math={b: requested_math(os.environ, b) for b in backends},
                 host=dict(system=platform.system(), version=platform.version(), machine=platform.machine(),
                           python=platform.python_version()), references=references)
 
@@ -120,7 +141,7 @@ def required(case):
     return keys
 
 
-def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None):
+def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None, expected_math="fp32"):
     dtype = dtype or ("bf16" if case == "bf16" else "fp32")
     limits = LIMITS[dtype]
     pairs, errors = {}, []
@@ -128,9 +149,11 @@ def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None
     files.append((ref / "audio.wav", dst / "audio.wav"))
     if replay:
         files.append((ref / "audio.wav", dst / "replay.wav"))
+    actual_math = None
     if backend:
         for name in (["stats.json", "replay-stats.json"] if replay else ["stats.json"]):
             stats = json.loads((dst / name).read_text("utf8"))
+            actual_math = codec_math(stats, expected_math)
             if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
                 stats["last"]["steps"], stats["last"]["seed"]) != (backend, dtype, "fp32", 48000, STEPS, SEED):
                 errors.append(name + ": backend, dtype, codec, sample rate, steps or seed mismatch")
@@ -153,7 +176,7 @@ def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None
         if key in {"audio.f32", "audio.wav", "replay.wav"}:
             if metrics["max_abs"] > limits["audio_abs"] or metrics["cosine"] < limits["audio_cosine"]:
                 errors.append(key + ": max_abs or cosine")
-    report = dict(case=case, limits=limits, errors=errors, pairs=pairs)
+    report = dict(case=case, limits=limits, errors=errors, pairs=pairs, codec_math=actual_math)
     write(dst / "report.json", report)
     print(f"{case}: {len(pairs)} pairs, {len(errors)} errors. {dst / 'report.json'}")
     for error in errors:
@@ -309,7 +332,8 @@ def main():
                 if args.replay:
                     synth([*cmd, "--output", dst / "replay.wav"], dst / "replay-stats.json")
                 if not args.plan:
-                    results[key] = compare(case, ref, dst, args.replay, backend)
+                    results[key] = compare(case, ref, dst, args.replay, backend,
+                                           expected_math=metadata["requested_codec_math"][backend])
                 run([sys.executable, "-B", HERE / "audio.py", ref / "audio.wav", dst / "audio.wav",
                      "--report", dst / "spectral.json"], args.plan, dst / "spectral.log")
             except (subprocess.CalledProcessError, ValueError, OSError) as e:

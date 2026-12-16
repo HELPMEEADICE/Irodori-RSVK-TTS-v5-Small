@@ -94,12 +94,14 @@ def replay(args):
     name, flags = args.variant
     env = {k: v for k, v in os.environ.items() if not k.startswith("IRO_")}
     env.update(flags)
+    backends = ("cuda", "vulkan") if args.backend == "both" else (args.backend,)
     suite.write(args.out / "run.json", dict(candidate=name, flags=flags,
+                requested_codec_math={b: suite.requested_math(env, b) for b in backends},
                 exe_sha256=suite.digest(args.exe), limits=suite.LIMITS["bf16"]))
     summary = {}
     for case in args.cases:
         ref, rust, _ = prepare(args, case)
-        for backend in (("cuda", "vulkan") if args.backend == "both" else (args.backend,)):
+        for backend in backends:
             key = f"{backend}-{case}"
             dst = args.out / key
             dst.mkdir()
@@ -113,7 +115,7 @@ def replay(args):
                         subprocess.run([*cmd, *params, "--output", dst / wav], env=runenv,
                                        check=True, stdout=out, stderr=log)
                 summary[key] = suite.compare(case, ref, dst, replay=True, backend=backend,
-                                             dtype="bf16", keys=keys(case))
+                                             dtype="bf16", keys=keys(case), expected_math=suite.requested_math(env, backend))
                 x, y = audio.read(ref / "audio.wav"), audio.read(dst / "replay.wav")
                 if len(x) != len(y):
                     raise ValueError("unaligned audio")
