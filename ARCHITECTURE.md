@@ -44,3 +44,9 @@ FP32 解码器按 12、10、8、2 上采样，每帧输出 1920 点，25 帧每�
 9109bdc 之后的候选保持默认关闭。参考编码器的 FP32 卷积在 im2col 后、或 1×1 卷积直接投影时，经 Backend::prefer_encoder_linear 查询是否尝试 encoder_linear。只有 encoder.* 与 quantizer.in_proj 可以调用它。CUDA Lt 使用不可分段的 FP32 点积和独立偏置加法，要求零工作区。无可用计划时回到原 GPU GEMM。解码反卷积、残差链、输出卷积均不经过该接口。
 
 prefix 和 speaker 使用 12 头注意力。参考实现显式传入单条语音的全有效掩码，两后端可通过 prefer_encoder_attention 选择空 gaps 的 masked_attention，K16 分块独立于 RF 的 K8 和实际有洞的掩码。说话人摘要仅在 BF16 主模型且 IRO_SPEAKER_MEAN=1 时走 SpeakerMean，分别舍入分子、分母和商。普通 Mean 不变。IRO_HISTORY_DTYPE=1 将续写使用的最多 25 帧历史在拼接前舍入到采样张量类型，解码仍用 FP32。
+
+## CUDA 解码精度边界
+
+模型参数、编解码器输入、累加和输出保留 FP32。CUDA 通过设备能力和 NVIDIA_TF32_OVERRIDE 判断 TF32 可用性。Engine 只在 DACVAE 解码期间设置乘法模式，退出作用域后恢复，参考音频编码、时长和 RF 不受影响。BF16 主模型的 all 表示允许所有符合条件的卷积使用 TF32，FP32 主模型的 late 只允许后两级的 192 / 96 通道残差卷积。严格 FP32 和 Vulkan 的 scope 为 off。健康状态以 codec_math 和 decoder_tf32_scope 指示实际选择，codec 表示存储精度。
+
+TF32 下长句按 120 帧固定窗口、每侧最多 8 帧上下文做 overlap-save。末块向前平移并裁出真实样本，避免尾块改变 GEMM 归约顺序。小工作区窄分块按需扩大真实输入范围到 1408 行后裁剪。没有复制末样本填充卷积，没有更改目标输出长度。

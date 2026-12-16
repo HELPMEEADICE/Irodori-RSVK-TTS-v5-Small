@@ -64,3 +64,10 @@ CUDA 指针数组 SgemmBatched 实验在复测中淘汰。五次预热、30 次�
 - C14。基于 R01 的独立 BF16 GEMM 探针。M=1500/3000，N×K=1280×1280 时 cuBLAS 76.94/146.41 µs，八种零工作区 Lt 候选中最快 78.84/149.20 µs。3680×1280 为 218.83/433.87 与 218.69/429.50 µs，1280×3680 为 219.26/399.36 与 209.90/400.07 µs。A/B/A 三轮各七次，输出逐位相同，仅一组有约 4% 优势，无端到端结论，未引入 Lt 依赖。
 
 - N05。41b7f77、0cb0bae、6fb4228、b1973cf、e2e0689。修改公共 Backend、src/codec.rs、src/model.rs、src/engine.rs 及双端内核。独立区分参考编码器、有效掩码、说话人均值和左侧上下文舍入。续写 Vulkan 从 26.19 到 104.24 dB，CUDA 组合降至 27.11 dB。详见 [验证](NUMERICAL_VALIDATION.md)。默认关闭。未进行独立性能验收，零 Lt 工作区不代表进程显存无增量。
+
+## CUDA 解码与数值收尾
+
+* D1（53189d5、557df16）在 crates/cuda 中引入 TF32 乘法及 FP32 累加。首版在 106、449、1500 帧等长度未过接缝门槛。单独限制算子或单独锁定 Lt 分块仍有失败。保留[消融结果](benchmarks/phase2-tf32-seams.csv)。
+* D2（9222b5b）在解码调度中统一窗口与尾块。RTX 5080 Laptop、benchmarks/long.txt、BF16、40 步、60 秒，严格 FP32 的 1787.198 ms 降至 1462.409 / 1490.171 ms，加速 1.22 / 1.20 倍。活跃峰值 1509.11 → 1512.19 MiB，应用池预留 1964.11 → 1960.66 MiB。固定噪声 PCM SNR 66.883 dB，常规宽度 20 组接缝逐位相同。744363a 修复窄块裁剪，另 12 组逐位相同。
+* D3（bbad588、a4073cf）在 crates/cuda 和 src/device.rs 区分 BF16 与 FP32 主模型的解码卷积范围。全卷积 TF32 在 FP32 主模型有三例超限，完整数据见[原批次](benchmarks/phase2-tf32-all.csv)。后两级限定不影响 BF16 计时。FP32 主模型未单独测加速比。后续优先检查扩大范围时的逐级误差。
+* R1（2600107、dcd2014）短句 Lt 算法和交替 CFG 投影分支保留为 IRO_CUDA_SHORT_LT=1、IRO_ALTERNATING_SPLIT=1 开关。联用时两个后端分别达到 PCM SNR 97.45 和 98.68 dB，单独拆分收益不稳，不默认启用。见[对照](benchmarks/phase2-alternating.csv)。
