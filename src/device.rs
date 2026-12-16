@@ -186,7 +186,8 @@ impl Device {
             }
         }
         Ok(Self {
-            early_release: std::env::var("IRO_EARLY_RELEASE").as_deref() == Ok("1"),
+            early_release: std::env::var("IRO_EARLY_RELEASE")
+                .map_or_else(|_| bf && backend.reference_schedule(), |v| v == "1"),
             stages: (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1"))
                 .then(Default::default),
             main,
