@@ -260,3 +260,18 @@ $extra = "golden/phase2/rf-bf16"
 ~~~
 
 `summarize.py` 只用 CPU，按 `--run 标签=目录` 读取带 `summary.json` 的 suite 批次、带 `run.json` 的候选矩阵或单次 60 秒结果，也支持多组长句的 `results.csv` 目录。重新核对实际 WAV 的 SHA256。CSV 仅含便携标签、指标、状态和摘要值，不拷贝异常文本或本地路径。未测量项目留空，原报告超限标为 `fail`，缺少文件或 WAV 损坏标为 `incomplete`，任一情况均返回非零。长句的 `first_step_diff` 和 `first_velocity_diff` 仅指已保存步骤中的首处差异。`pcm_path` 与 `lsd_path` 分别注明 PCM 指标与频谱来源。新版 `long.py` 优先按 `last.compact_tail` 选取实际分块接缝。
+
+### 五组独立 BF16 回归
+
+~~~powershell
+& $py -B -X utf8 tools/golden/bf16_cases.py --reference $ref --golden golden/phase2/bf16-extra --plan
+& $py -B -X utf8 tools/golden/bf16_cases.py --reference $ref --golden golden/phase2/bf16-extra --capture
+& $py -B -X utf8 tools/golden/bf16_cases.py --reference $ref --golden golden/phase2/bf16-extra --verify
+& $py -B -X utf8 tools/golden/bf16_cases.py --reference $ref --golden golden/phase2/bf16-extra --exe $exe --out golden/phase2/bf16-eval --backend both
+~~~
+
+复用原始套件的 `ref`、`tag`、`continuation`、`caption`、`alternating` 输入，分别检查参考音频、标签时长、续写、声音和风格描述、交替 CFG。原始 20 项套件不变。附加回归固定使用 BF16 主干、FP32 DACVAE、40 步、seed 42、禁用 TF32，保留原参数、自动时长与每个用例的初始噪声。参考音频默认只读 `golden/suite/python/fp32/audio.wav`，也可通过 `--audio` 显式指定已有参考。输入指纹必须匹配。
+
+`--plan` 和 `--verify` 仅用 CPU。首次 `--capture` 在新目录内用临时完整追踪验证后，按用例保留 30–35 个张量及 PCM16 波形，随后释放临时文件。两端回放依次运行无图整段及生产分块，核验同一噪声、条件、步状态、最终 latent、FP32 音频和两份 WAV。时长跨帧导致无法对齐时保留失败。全部指标直接调用原 `suite.compare` 与 `LIMITS["bf16"]`，同样支持 `summarize.py --run extra=golden/phase2/bf16-eval` 汇总。
+
+文本末端定位可在 `probe_text.py` 追加 `--final-only`，仅存 9 个张量，含 final norm、两个残差投影、SiLU、主投影和残差归一化，跳过逐层导出和行数扫描。核对条件 KV 投影时使用 `probe_dit.py --models "$ref/models" --trace golden/phase2/long60 --kv --rows @(1..256) --log golden/phase2/textkv.log`，日志与 M=110、220 的主分支输入重复投影仅用于检查调度及舍入差异。

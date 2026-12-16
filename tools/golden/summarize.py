@@ -39,7 +39,7 @@ def discover(root):
     elif (root / "summary.json").exists():
         for name, errors in read(root / "summary.json").items():
             backend, case = label(name).split("-", 1)
-            yield backend + "_suite", backend, case, root / name, len(errors)
+            yield label(run.get("candidate", backend + "_suite")), backend, case, root / name, len(errors)
     elif (root / "results.csv").exists():
         with (root / "results.csv").open(encoding="utf8", newline="") as f:
             for row in csv.DictReader(f):
