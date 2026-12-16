@@ -2,3 +2,6 @@
 "tf-release-0","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","22","53.12..75.75","12.53..174.39","180..2632","405..14001","0..100","0..30"
 "tf-release-1","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","26","64.16..81.72","32.4..178.34","660..2565","9001..14001","0..100","0..16"
 "tf-release-2","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","22","69.56..83.72","35.68..175.03","1162..2550","14001..14001","0..100","0..29"
+"tf-lengths","cuda-standard.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","60","60.91..86.09","21.71..174.2","180..2565","9001..14001","0..100","0..32"
+"tf-mixed","cuda-mixed.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","56","74.03..88.09","36.72..174.32","1822..2497","14001..14001","13..100","1..29"
+"tf-variable","cuda-variable.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","40","75.97..88.22","34.46..172.22","1702..2782","14001..14001","0..100","0..28"
