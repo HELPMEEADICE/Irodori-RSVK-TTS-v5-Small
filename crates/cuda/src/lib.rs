@@ -362,20 +362,57 @@ enum DecoderTf32 {
     Conv7,
     Residual,
     Upsample,
+    Late,
+    Late7,
+    Late96,
     All,
 }
 
 impl DecoderTf32 {
-    fn pointwise(self) -> bool {
-        matches!(self, Self::Residual | Self::Upsample | Self::All)
+    fn conv7(self, channels: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Late | Self::Late7 => matches!(channels, 96 | 192),
+            Self::Late96 => channels == 96,
+            _ => true,
+        }
+    }
+    fn pointwise(self, channels: usize) -> bool {
+        !matches!(self, Self::Conv7 | Self::Late7) && self.conv7(channels)
     }
     fn linear(self, n: usize, k: usize, bias: bool) -> bool {
         // Include the unfused path, so chunk length and tracing cannot
         // accidentally change which layers are eligible for TF32.
         self == Self::All
-            || self != Self::Off && k == n * 7
-            || self.pointwise() && k == n
+            || k == n * 7 && self.conv7(n)
+            || k == n && self.pointwise(n)
             || self == Self::Upsample && n > k && !bias
+    }
+}
+
+#[test]
+fn late_tf32_decoder_products() {
+    use DecoderTf32::*;
+    for mode in [Late, Late7, Late96] {
+        for c in [96, 192, 384, 768] {
+            let seven = c == 96 || c == 192 && mode != Late96;
+            let one = seven && mode != Late7;
+            assert_eq!(mode.conv7(c), seven);
+            assert_eq!(mode.pointwise(c), one);
+            assert_eq!(mode.linear(c, c * 7, true), seven);
+            assert_eq!(mode.linear(c, c, true), one);
+        }
+        for (n, k, bias) in [
+            (1024, 32, true),
+            (1536, 7 * 1024, true),
+            (24 * 768, 1536, false),
+            (20 * 384, 768, false),
+            (16 * 192, 384, false),
+            (4 * 96, 192, false),
+            (1, 7 * 96, true),
+        ] {
+            assert!(!mode.linear(n, k, bias));
+        }
     }
 }
 
@@ -907,7 +944,7 @@ impl Cuda {
             // mode only the products change; all three buffers stay FP32.
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
-                if self.decoder_tf32 != DecoderTf32::Off {
+                if self.decoder_tf32.conv7(channels) {
                     if let Some(lt) = &mut self.tf32_lt {
                         measure!(self, "conv7_tf32_lt", Call::Blas, unsafe {
                             lt.run(
@@ -1156,8 +1193,13 @@ impl Backend for Cuda {
                 Ok("7") => DecoderTf32::Conv7,
                 Ok("71") => DecoderTf32::Residual,
                 Ok("71u") => DecoderTf32::Upsample,
+                Ok("late") => DecoderTf32::Late,
+                Ok("late7") => DecoderTf32::Late7,
+                Ok("late96") => DecoderTf32::Late96,
                 Ok("all") | Err(std::env::VarError::NotPresent) => DecoderTf32::All,
-                _ => anyhow::bail!("IRO_CUDA_TF32_OPS must be 7, 71, 71u or all"),
+                _ => anyhow::bail!(
+                    "IRO_CUDA_TF32_OPS must be 7, 71, 71u, late, late7, late96 or all"
+                ),
             }
         } else {
             DecoderTf32::Off
@@ -1283,7 +1325,7 @@ impl Backend for Cuda {
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
         // Preserve the FP32 bias and skip order for both compute modes.
-        let (name, compute) = if self.decoder_tf32.pointwise() {
+        let (name, compute) = if self.decoder_tf32.pointwise(channels) {
             ("conv1_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
         } else {
             ("gemm_ex", CUBLAS_COMPUTE_32F)
@@ -1291,7 +1333,7 @@ impl Backend for Cuda {
         if let Some(lt) = self
             .tf32_lt
             .as_mut()
-            .filter(|_| self.decoder_tf32.pointwise())
+            .filter(|_| self.decoder_tf32.pointwise(channels))
         {
             measure!(self, "conv1_tf32_lt", Call::Blas, unsafe {
                 lt.run(
