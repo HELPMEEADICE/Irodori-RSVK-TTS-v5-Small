@@ -499,7 +499,9 @@ impl Device {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
     }
     pub(crate) fn direct_branch(&self) -> bool {
-        self.trace.is_none() && self.pool.borrow().backend.prefer_joint_attention()
+        let pool = self.pool.borrow();
+        self.trace.is_none()
+            && (pool.backend.prefer_joint_attention() || pool.backend.prefer_packed_attention())
     }
     pub(crate) fn joint_branch(
         &self,
