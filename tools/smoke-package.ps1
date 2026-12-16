@@ -19,7 +19,9 @@ param(
     [ValidateRange(0,65535)][int]$CudaDevice = 0,
     [ValidateRange(0,65535)][int]$VulkanDevice = 0,
     [string]$OutputDirectory = "$PSScriptRoot\..\artifacts\package-smoke",
-    [ValidateRange(1,3600)][int]$TimeoutSeconds = 180
+    [ValidateRange(1,3600)][int]$TimeoutSeconds = 180,
+    [ValidateSet('auto','fp32','tf32')][string]$DecoderMath,
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$ReleaseId
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -91,6 +93,8 @@ function Measure-ReleaseWave([string]$File) {
 
 if (!$env:SystemRoot -or ![Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell.' }
 if ($Package -and $Backend -eq 'all') { throw 'Choose one package type when using -Package.' }
+if ($Backend -eq 'vulkan' -and $DecoderMath -eq 'tf32') { throw 'Vulkan cannot use TF32.' }
+if ($Package -and $ReleaseId) { throw 'Use either -Package or -ReleaseId.' }
 if ($Models) { $Models = (Resolve-Path -LiteralPath $Models).Path }
 $out = Join-Path $OutputDirectory ([Guid]::NewGuid().ToString('N'))
 $out = (New-Item -ItemType Directory -Path $out).FullName
@@ -98,7 +102,9 @@ $packages = if ($Backend -eq 'all') { 'both','cuda','vulkan' } else { $Backend.T
 # ASCII script source keeps the Japanese prompt intact in Windows PowerShell 5.1.
 $text = -join [char[]](0x3053,0x3093,0x306b,0x3061,0x306f)
 foreach ($build in $packages) {
-    $dir = if ($Package) { $Package } else { "$PSScriptRoot\..\dist\irodori-$build" }
+    $dir = if ($Package) { $Package } elseif ($ReleaseId) {
+        "$PSScriptRoot\..\dist\$ReleaseId\irodori-$build"
+    } else { "$PSScriptRoot\..\dist\irodori-$build" }
     $dir = (Resolve-Path -LiteralPath $dir).Path
     $devices = Invoke-ReleaseCommand $dir 'devices'
     $expected = if ($build -eq 'both') { 'cuda','vulkan' } else { $build }
@@ -114,15 +120,21 @@ foreach ($build in $packages) {
         }
         $wav = Join-Path $out "$build-$api.wav"
         $cmd = "synthesize --backend $api --device $id --text $text --seed 42 --steps 40 --seconds 2 --no-trim --output `"$wav`""
+        $math=if($api -ne 'cuda'){'fp32'}elseif($DecoderMath){$DecoderMath.ToLowerInvariant()}else{'auto'}
+        if($DecoderMath){$cmd+=" --decoder-math $math"}
         $result = Invoke-ReleaseCommand $dir $cmd
-        if ($result.status -ne 'ok' -or $result.backend -ne $api -or $result.device -ne $id -or
+        if ($math -eq 'auto') {
+            $math=if($result.PSObject.Properties['decoder_tf32_supported'] -and $result.decoder_tf32_supported){'tf32'}else{'fp32'}
+        }
+        $actual=if($result.PSObject.Properties['codec_math']){$result.codec_math}else{'fp32'}
+        if ($actual -ne $math -or $result.status -ne 'ok' -or $result.backend -ne $api -or $result.device -ne $id -or
             $result.last.steps -ne 40 -or $result.last.seed -ne 42 -or
             $result.last.samples -ne 96000 -or $result.sample_rate -ne 48000) {
             throw "Unexpected inference metadata for $build / $api"
         }
         $level = Measure-ReleaseWave $wav
         [pscustomobject]@{
-            package = $build; backend = $api; device = $list[$id]; dtype = $result.dtype
+            package = $build; backend = $api; device = $list[$id]; dtype = $result.dtype; codec_math = $actual
             ac_rms_dbfs = $level; sha256 = (Get-FileHash -LiteralPath $wav -Algorithm SHA256).Hash
             file = $wav
         }

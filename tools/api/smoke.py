@@ -11,6 +11,7 @@ import requests
 p = argparse.ArgumentParser()
 p.add_argument("--exe", type=Path, default=Path("dist/irodori-both/irodori.exe"))
 p.add_argument("--backend", choices=["cuda", "vulkan"], required=True)
+p.add_argument("--decoder-math", choices=["auto", "fp32", "tf32"])
 p.add_argument("--matrix", action="store_true")
 p.add_argument("--repeat", type=int, default=3)
 p.add_argument("--warmup", type=int, default=1)
@@ -31,6 +32,8 @@ exe = args.exe.resolve()
 client = requests.Session()
 client.trust_env = False
 cmd = [exe, "serve", "--backend", args.backend, "--bind", address]
+if args.decoder_math:
+    cmd.extend(["--decoder-math", args.decoder_math])
 if args.models:
     cmd.extend(["--models", args.models.resolve(strict=True)])
 if args.matrix and args.out and args.out.exists():
@@ -43,6 +46,11 @@ try:
         try:
             health = client.get(url + "/healthz", timeout=2).json()
             assert health["backend"] == args.backend
+            expected = args.decoder_math or "auto"
+            if expected == "auto":
+                expected = "tf32" if args.backend == "cuda" and health.get("decoder_tf32_supported") else "fp32"
+            assert health.get("codec_math", "fp32") == expected
+            print("decoder math", expected)
             break
         except requests.ConnectionError:
             time.sleep(0.25)

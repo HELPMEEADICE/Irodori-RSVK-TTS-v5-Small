@@ -2,7 +2,8 @@
 param(
     [ValidateSet("both","cuda","vulkan")][string]$Backend="both",
     [string]$ModelSource,
-    [switch]$Zip
+    [switch]$Zip,
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$ReleaseId
 )
 $ErrorActionPreference='Stop'
 $Backend=$Backend.ToLowerInvariant()
@@ -14,9 +15,9 @@ try {
         $env:IRO_CUDA_EMBED_PTX='1'
         if (!$env:CUDA_PATH) { throw 'Set CUDA_PATH to the local CUDA 13.3 Toolkit.' }
     }
-    cargo build --release --locked --no-default-features --features $features
+    cargo build --release --locked --target-dir target --no-default-features --features $features
     if ($LASTEXITCODE -ne 0) {throw "cargo build failed with $LASTEXITCODE"}
-    $dest="dist/irodori-$Backend"
+    $dest=if($ReleaseId){"dist/$ReleaseId/irodori-$Backend"}else{"dist/irodori-$Backend"}
     New-Item -ItemType Directory -Force $dest,"$dest/licenses","$dest/voices" | Out-Null
     $files=@("README.md","PROGRESS.md","ARCHITECTURE.md","PERFORMANCE.md","models-lock.json",
              "crates/cuda/README.md","crates/vulkan/README.md","tools/verify-models.ps1",
@@ -30,7 +31,9 @@ try {
              "benchmarks/phase2-telemetry.csv","benchmarks/phase2-long.csv",
              "benchmarks/phase2-validation.csv")
     foreach($report in 'acceptance','sensors','memory','regression','http','age','reuse','release','release-http',
-                        'release-sensors','release-numerics','release-regression','experiments','cubin') {
+                        'release-sensors','release-numerics','release-regression','experiments','cubin',
+                        'encoder','shortlt','alternating','tf32-aba','tf32-sensors','tf32-numerics',
+                        'tf32-matrix','tf32-seams','decoder','decoder-layers','tf32-http','tf32-checks') {
         $item="benchmarks/phase2-$report.csv"
         if(Test-Path -LiteralPath $item){$files+=$item}
     }
