@@ -12,11 +12,9 @@ fn upload(g: &mut dyn Backend, v: &[f32]) -> Result<Id> {
 #[ignore = "requires CUDA SM80+"]
 fn bf16_gelu() -> Result<()> {
     const LEN: usize = 1 << 16;
-    let Some(file) = std::env::var_os("IRO_CUDA_TEST_GELU") else {
-        return Ok(());
-    };
-    let expected = std::fs::read(file)?;
-    assert_eq!(expected.len(), LEN * 4);
+    let mut golden = std::env::var_os("IRO_CUDA_TEST_GELU")
+        .map(std::fs::read)
+        .transpose()?;
     let inputs = (0..LEN)
         .map(|i| {
             let value = f32::from_bits((i as u32) << 16);
@@ -52,6 +50,12 @@ fn bf16_gelu() -> Result<()> {
         }
         let mut actual = vec![0; LEN * 4];
         g.download(y, &mut actual)?;
+        for (value, expected) in [(0f32, 0f32), (-8., -0.), (8., 8.)] {
+            let offset = (value.to_bits() >> 16) as usize * 4;
+            assert_eq!(&actual[offset..offset + 4], &expected.to_le_bytes());
+        }
+        let expected = golden.get_or_insert_with(|| actual.clone());
+        assert_eq!(expected.len(), LEN * 4);
         let mut different = 0;
         for (i, (a, b)) in actual
             .as_chunks::<4>()
@@ -76,6 +80,7 @@ fn bf16_gelu() -> Result<()> {
     }
     Ok(())
 }
+
 fn check(g: &mut dyn Backend, id: Id, v: &[f32]) -> Result<()> {
     let mut buf = vec![0u8; 4 * v.len()];
     g.download(id, &mut buf)?;
