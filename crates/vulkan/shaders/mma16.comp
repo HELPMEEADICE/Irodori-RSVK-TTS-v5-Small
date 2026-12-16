@@ -25,12 +25,12 @@ void main(){
     coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> total=accum;
     uint boundary=p[7];
     for(uint t=0;t<k;) {
-        // A 616-element interval ends with eight elements. Suppress
-        // the unused A half and keep the whole B load inside each row.
-        // At the very end, mask the low half instead of reading past K.
+        // A 616-element interval begins with an eight-element residue.
+        // Consuming it at the end changes every MMA rounding boundary.
+        // Mask the unused A half and keep the B load inside the row.
         uint stop=p[7]!=0?min(boundary,k):k;
         uint start=min(t,k-16);
-        uint next=min(t+16,stop);
+        uint next=t+(((stop-t)&8u)!=0 ? 8u : 16u);
         coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for(uint i=0;i<2;i++){
             uint r=row+i*8+lane/4;
