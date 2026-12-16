@@ -72,6 +72,9 @@ enum Action {
         reference_audio: Option<PathBuf>,
         #[arg(long)]
         mixed: bool,
+        /// Diagnostic check after GPU readback. Do not use for formal timings.
+        #[arg(long)]
+        verify_hashes: bool,
         #[arg(long)]
         noise: Option<PathBuf>,
         #[arg(long, default_value_t = 42)]
@@ -184,6 +187,7 @@ fn main() -> Result<()> {
             warmup,
             reference_audio,
             mixed,
+            verify_hashes,
             noise,
             seed,
         } => {
@@ -203,6 +207,16 @@ fn main() -> Result<()> {
                     let y = e.synth(&req, noise.as_deref())?;
                     ensure!(y.len() == (sec * 48000.) as usize, "length mismatch");
                     let mut info = e.info();
+                    if verify_hashes {
+                        use sha2::{Digest, Sha256};
+                        info["last"]["diagnostic"] = json!(true);
+                        info["fp32_sha256"] = json!(format!(
+                            "{:x}",
+                            Sha256::digest(bytemuck::cast_slice::<f32, u8>(&y))
+                        ));
+                        info["wav_sha256"] =
+                            json!(format!("{:x}", Sha256::digest(audio::wav(&y)?)));
+                    }
                     info["warmup"] = json!(i < warmup);
                     info["seconds"] = json!(sec);
                     println!("{info}");
