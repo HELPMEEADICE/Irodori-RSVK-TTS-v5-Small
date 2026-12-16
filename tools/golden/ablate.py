@@ -35,6 +35,8 @@ TEXT_LAYERS = [f"text_layers.{i}" for i in range(25)]
 MODES = {
     "baseline": [], "text": ["text"], "embedding": ["text_embeddings"],
     "text_qkv": sdpa("text", 25), "text_y": layers("text_y", 25),
+    "text_norm": layers("text_attn_norm", 25)[1:] + layers("text_mlp_norm", 25),
+    "text_norm_y": layers("text_attn_norm", 25)[1:] + layers("text_mlp_norm", 25) + layers("text_y", 25),
     "text_layers": ["text_embeddings", *TEXT_LAYERS],
     "kv": KV, "timestep": ["timestep"], "time": ["time_table"], "mods": MOD,
     "kv_mods": KV + MOD, "steps": STEPS, "step_inputs": KV + MOD + STEPS,
@@ -55,6 +57,8 @@ def watched(mode, inject):
         return {"ids", "noise", *inject}
     if mode == "reference":
         return {"ids", "noise", "reference_latent", "speaker", "latent"}
+    if mode in {"text_norm", "text_norm_y"}:
+        keys.update(layers("text_qkv", 25) + layers("text_wo", 25))
     return keys | {"noise", "in_proj", "timestep", "time_table", "modulations",
                    "latent", "step_40", *STEPS, *layers("velocity", 40),
                    *layers("attention"), *layers("block"), *KV,

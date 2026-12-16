@@ -40,9 +40,22 @@ def measure(ref, actual):
         return dict(result,empty=True)
 
     max_abs = sum_abs = err2 = ref2 = got2 = dot = 0.
+    different = 0
+    first = None
     for start in range(0,x.size,1<<18):
-        u = x[start:start+(1<<18)].astype(np.float64)
-        v = y[start:start+(1<<18)].astype(np.float64)
+        left = x[start:start+(1<<18)]
+        right = y[start:start+(1<<18)]
+        if not result["bitwise_file"]:
+            # Values are decoded float32 for both PCM and raw captures.
+            # Include signed zero and distinguish a WAV header-only change.
+            mask = left.view(np.uint32) != right.view(np.uint32)
+            count = int(np.count_nonzero(mask))
+            different += count
+            if first is None and count:
+                i = int(np.argmax(mask))
+                first = dict(index=start+i, reference=float(left[i]), actual=float(right[i]))
+        u = left.astype(np.float64)
+        v = right.astype(np.float64)
         err = u-v
         max_abs = max(max_abs,float(np.max(np.abs(err))))
         sum_abs += np.sum(np.abs(err))
@@ -54,7 +67,8 @@ def measure(ref, actual):
     snr = 10*math.log10(ref2/err2) if err2 and ref2 else ("+inf" if not err2 else "-inf")
     cosine = dot/math.sqrt(ref2*got2) if ref2 and got2 else float(ref2==got2)
     relative = math.sqrt(err2/ref2) if ref2 else ("+inf" if err2 else 0.)
-    return dict(result,max_abs=max_abs,mean_abs=sum_abs/x.size,relative_l2=relative,
+    return dict(result,different_values=different,first_difference=first,
+                max_abs=max_abs,mean_abs=sum_abs/x.size,relative_l2=relative,
                 rmse=math.sqrt(err2/x.size),cosine=min(1.,max(-1.,cosine)),snr_db=snr)
 
 
