@@ -39,7 +39,7 @@ KERNEL bias_round(float *y, const float *bias, int length, int d,int fp16) {
 }
 
 KERNEL point(float *y, const float *x, const float *b, const float *c,
-             int length, int d, int op, float scale,int fp16) {
+             int length, int d, int op, float scale,int fp16,int rounding) {
     INDEX;
     float v=x[i], w;
     switch(op) {
@@ -65,7 +65,7 @@ KERNEL point(float *y, const float *x, const float *b, const float *c,
         case 104: v = round_mixed(fp16,(0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
         case 105: v *= round_mixed(fp16,1.f/(1.f+expf(-b[i%d]))); break;
     }
-    y[i]=v;
+    y[i]=rounding ? round_mixed(rounding-1,v) : v;
 }
 
 KERNEL gather(float *y, const float *x, const unsigned *ids, int length, int d, unsigned limit) {
@@ -99,7 +99,7 @@ __device__ __forceinline__ float warp_sum(float sum) {
 
 // One warp per row. Keep four independent sums for aligned wide rows and
 // strided pairs for 64-wide Q/K. No contracted square or affine operations.
-KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int groups, int mode) {
+KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int groups, int mode,int rounding) {
     int row=(blockIdx.x*blockDim.x+threadIdx.x)/32;
     int lane=threadIdx.x%32;
     if(row>=rows) return;
@@ -129,12 +129,12 @@ KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int g
     for(int j=lane;j<d;j+=32) {
         float v=(x[j]-mu)*inv;
         if(mode!=2 && w) v*=w[(row%groups)*d+j];
-        y[j]=v;
+        y[j]=rounding ? round_mixed(rounding-1,v) : v;
     }
 }
 
 KERNEL rope(float *y, const float *x, int length, int heads, int rot, float theta,
-            int split, float start, float step,int fp16) {
+            int split, float start, float step,int fp16,int rounding) {
     INDEX;
     int head=i/32%heads, lane=i%32, t=i/32/heads;
     int a=(i/32)*64+(split ? lane : lane*2);
@@ -149,8 +149,12 @@ KERNEL rope(float *y, const float *x, int length, int heads, int rot, float thet
         float angle=(start+step*t)*f;
         float c=cosf(angle),s=sinf(angle);
         if(split==2){ c=round_mixed(fp16,c); s=round_mixed(fp16,s); }
-        y[a]=u*c-v*s; y[b]=u*s+v*c;
-    } else { y[a]=u; y[b]=v; }
+        float r=u*c-v*s;
+        v=u*s+v*c;
+        u=r;
+    }
+    y[a]=rounding ? round_mixed(rounding-1,u) : u;
+    y[b]=rounding ? round_mixed(rounding-1,v) : v;
 }
 
 // One CTA per (head,query), overwriting logits in place. Softmax denominator
@@ -229,10 +233,10 @@ KERNEL conv7_out(float4 *y,const float4 *x,const float4 *bias,int length,
 
 // Philox4x32-10 + Box-Muller. PyTorch maps each CUDA thread to its own
 // subsequence, writing the four normal lanes at one grid stride intervals.
-KERNEL gaussian(float *y,int length,unsigned long long seed,unsigned span) {
+KERNEL gaussian(float *y,int length,unsigned long long seed,unsigned span,unsigned offset) {
     INDEX;
     unsigned lane=i/span;
-    unsigned a=lane/4,b=0,c=i%span,d=0;
+    unsigned a=lane/4+offset,b=(a<offset),c=i%span,d=0;
     unsigned k0=(unsigned)seed,k1=(unsigned)(seed>>32);
     #pragma unroll
     for(int j=0;j<10;j++) {

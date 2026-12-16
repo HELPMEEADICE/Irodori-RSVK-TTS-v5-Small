@@ -191,8 +191,8 @@ impl Device {
     }
     pub fn encode_audio(&self, wav: &[f32]) -> Result<T> {
         ensure!(
-            wav.len() > 1920 && wav.len() <= 120 * 48000,
-            "reference length outside (0.04,120] seconds"
+            wav.len() > 960 && wav.len() <= 120 * 48000,
+            "reference length outside (0.02,120] seconds"
         );
         let frames = wav.len().div_ceil(1920);
         let mut padded = wav.to_vec();

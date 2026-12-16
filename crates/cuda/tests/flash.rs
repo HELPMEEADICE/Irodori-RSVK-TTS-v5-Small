@@ -26,9 +26,18 @@ fn get(g: &mut dyn Backend, id: Id, n: usize) -> Result<Vec<f32>> {
 #[test]
 #[ignore = "requires SM80+ GPU"]
 fn fused_and_flash() -> Result<()> {
-    std::env::set_var("IRO_CUDA_FLASH", "1");
+    verify("1", false)?;
+    verify("pv16", false)?;
+    verify("1", true)
+}
+
+fn verify(mode: &str, half: bool) -> Result<()> {
+    std::env::set_var("IRO_CUDA_FLASH", mode);
     let mut gpu = iro_cuda::open(0)?;
     let g = &mut *gpu;
+    if half {
+        g.set_fp16()?;
+    }
     let mut seed = 0x127f229bu32;
     let mut gen = |n: usize| {
         (0..n)
@@ -71,8 +80,11 @@ fn fused_and_flash() -> Result<()> {
             mse += f64::from(err).powi(2);
         }
         let rmse = (mse / n as f64).sqrt();
-        eprintln!("{attn:?} max={max:.7} rmse={rmse:.7}");
+        eprintln!("{attn:?} mode={mode} half={half} max={max:.7} rmse={rmse:.7}");
         assert!(max < 0.01 && rmse < 0.001);
+        if half || mode == "pv16" {
+            assert!(max < 0.001 && rmse < 0.0001);
+        }
         for id in [q, k, v, y] {
             g.free(id)?
         }

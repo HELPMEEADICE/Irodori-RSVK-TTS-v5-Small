@@ -224,30 +224,46 @@ impl Vulkan {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
-            let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
-            let module =
-                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .module(module)
-                .stage(COMPUTE)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(self.layout);
-            let pipeline = d.create_compute_pipelines(self.cache, &[info], None);
-            d.destroy_shader_module(module, None);
-            if i == SHUFFLE && pipeline.is_err() {
-                self.adapter.shuffle = false;
-                self.pipelines.push(vk::Pipeline::null());
-                continue;
+            match self.create_pipeline(bytes) {
+                Ok(pipeline) => self.pipelines.push(pipeline),
+                Err(error) if i == SHUFFLE || i == SHADERS.len() => {
+                    eprintln!("Vulkan optional pipeline {i} disabled: {error}");
+                    if i == SHUFFLE {
+                        self.adapter.shuffle = false;
+                        self.pipelines.push(vk::Pipeline::null());
+                    } else {
+                        self.adapter.mma = false;
+                    }
+                }
+                Err(error) => return Err(error).with_context(|| format!("Vulkan pipeline {i}")),
             }
-            if i == SHADERS.len() && pipeline.is_err() {
-                self.adapter.mma = false;
-                break;
-            }
-            self.pipelines.extend(pipeline.map_err(|(_, error)| error)?);
         }
         Ok(())
+    }
+
+    unsafe fn create_pipeline(&self, bytes: &[u8]) -> Result<vk::Pipeline> {
+        let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
+        let d = &self.dev;
+        let module =
+            d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .module(module)
+            .stage(COMPUTE)
+            .name(c"main");
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(self.layout);
+        let result = d.create_compute_pipelines(self.cache, &[info], None);
+        d.destroy_shader_module(module, None);
+        match result {
+            Ok(pipelines) => Ok(pipelines[0]),
+            Err((partial, error)) => {
+                for pipeline in partial {
+                    d.destroy_pipeline(pipeline, None);
+                }
+                Err(error.into())
+            }
+        }
     }
 
     // Only one command buffer is in flight. Each dispatch has its own immutable
@@ -293,11 +309,17 @@ impl Backend for Vulkan {
             "bf16"
         }
     }
-    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()> {
+    fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()> {
         let y = self.arena.view(out)?;
         ensure!(len <= y.range as usize / 4, "undersized noise buffer");
         self.enqueue(
-            Grid::element(&[10, len, seed as u32 as usize, (seed >> 32) as usize])?,
+            Grid::element(&[
+                10,
+                len,
+                seed as u32 as usize,
+                (seed >> 32) as usize,
+                offset as usize,
+            ])?,
             [y; 4],
         )
     }

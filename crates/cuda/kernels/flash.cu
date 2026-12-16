@@ -1,25 +1,34 @@
-// D=64 BF16 Tensor Core SDPA. One CTA owns 64 queries of one head. Reuse
+// D=64 Tensor Core SDPA. One CTA owns 64 queries of one head. Reuse
 // transposed K and untransposed V in shared memory across four warps.
 // Accumulate logits, online softmax denominator and weighted sums in FP32.
 // No workspace proportional to the product of query and sequence lengths.
 #if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ unsigned pair_bf(float lo,float hi) {
+template<bool Half>
+__device__ __forceinline__ unsigned pair_bits(float lo,float hi) {
     unsigned out;
-    asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(out) : "f"(hi),"f"(lo));
+    if(Half) asm("cvt.rn.f16x2.f32 %0,%1,%2;" : "=r"(out) : "f"(hi),"f"(lo));
+    else asm("cvt.rn.bf16x2.f32 %0,%1,%2;" : "=r"(out) : "f"(hi),"f"(lo));
     return out;
 }
+template<bool Half>
 __device__ __forceinline__ unsigned load_pair(const float *x) {
     float2 v=*(const float2*)x;
-    return pair_bf(v.x,v.y);
+    return pair_bits<Half>(v.x,v.y);
 }
+template<bool Half>
 __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsigned b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+    if(Half) asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+        : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
+        : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
+    else asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
         : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
         : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
 }
 
-extern "C" __global__ void __launch_bounds__(128) flash64(
+template<bool HalfQK,bool HalfPV>
+__device__ __forceinline__ void flash(
     float *y,const float *q,const float *k,const float *v,
     int rows,int keys,int heads,int window) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
@@ -33,7 +42,7 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
         #pragma unroll
         for(int j=0;j<4;j++) {
             int r=first+g+(j%2)*8, d=i*16+(j/2)*8+2*c;
-            Q[i][j]=r<rows ? load_pair(q+r*stride+d):0;
+            Q[i][j]=r<rows ? load_pair<HalfQK>(q+r*stride+d):0;
         }
     }
     float acc[8][4]={}, den[2]={};
@@ -45,8 +54,8 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
         #pragma unroll
         for(int r=threadIdx.x/32;r<64;r+=4){
             int i=(start+r)*stride+2*lane;
-            K[r][lane]=start+r<keys?load_pair(k+i):0;
-            V[r][lane]=start+r<keys?load_pair(v+i):0;
+            K[r][lane]=start+r<keys?load_pair<HalfQK>(k+i):0;
+            V[r][lane]=start+r<keys?load_pair<HalfPV>(v+i):0;
         }
         __syncthreads();
         float logits[8][4]={};
@@ -54,7 +63,7 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
         for(int i=0;i<4;i++){
             #pragma unroll
             for(int j=0;j<8;j++)
-                mma(logits[j],Q[i],K[j*8+g][i*8+c],K[j*8+g][i*8+c+4]);
+                mma<HalfQK>(logits[j],Q[i],K[j*8+g][i*8+c],K[j*8+g][i*8+c+4]);
         }
         #pragma unroll
         for(int r=0;r<2;r++) {
@@ -93,7 +102,7 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
             #pragma unroll
             for(int i=0;i<4;i++) {
                 float *s=&logits[2*depth+i/2][2*(i%2)];
-                P[i]=pair_bf(s[0],s[1]);
+                P[i]=pair_bits<HalfPV>(s[0],s[1]);
             }
             #pragma unroll
             for(int j=0;j<8;j++){
@@ -102,7 +111,7 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
                 unsigned perm=(g&1)?0x7632:0x5410;
                 unsigned b0=__byte_perm(V[row][col],V[row+1][col],perm);
                 unsigned b1=__byte_perm(V[row+8][col],V[row+9][col],perm);
-                mma(acc[j],P,b0,b1);
+                mma<HalfPV>(acc[j],P,b0,b1);
             }
         }
     }
@@ -122,5 +131,14 @@ extern "C" __global__ void __launch_bounds__(128) flash64(
         }
     }
 }
+#define FLASH64(name,qk_half,pv_half) \
+extern "C" __global__ void __launch_bounds__(128) name( \
+    float *y,const float *q,const float *k,const float *v, \
+    int rows,int keys,int heads,int window) { \
+    flash<qk_half,pv_half>(y,q,k,v,rows,keys,heads,window); \
+}
+FLASH64(flash64,false,false)
+FLASH64(flash64_half,true,true)
+FLASH64(flash64_pv16,false,true)
 #endif
 

@@ -145,7 +145,15 @@ fn decode_compressed(path: &Path) -> Result<(Vec<f32>, usize)> {
 }
 
 pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>> {
-    let (mono, rate) = if path
+    prepare_reference(path, normalize_db, true, 120.)
+}
+pub fn prepare_reference(
+    path: &Path,
+    normalize_db: Option<f32>,
+    ensure_max: bool,
+    seconds: f64,
+) -> Result<Vec<f32>> {
+    let (mut mono, rate) = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
     {
@@ -153,6 +161,7 @@ pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>
     } else {
         decode_compressed(path).with_context(|| format!("decode {}", path.display()))?
     };
+    mono.truncate(((seconds * rate as f64) as usize).max(1));
     let mut x = if rate == RATE {
         mono
     } else {
@@ -166,6 +175,9 @@ pub fn load_reference(path: &Path, normalize_db: Option<f32>) -> Result<Vec<f32>
         }
     }
     ensure!(x.iter().all(|v| v.is_finite()), "nonfinite processed audio");
+    if normalize_db.is_none() && !ensure_max {
+        return Ok(x);
+    }
     let peak = x.iter().fold(1f32, |p, v| p.max(v.abs()));
     let gain = peak.recip();
     for v in &mut x {
@@ -403,7 +415,7 @@ mod tests {
             ),
             (
                 96000,
-                &[0.36066964, 0.40397781, -0.24489981, 0.08384012][..],
+                &[0.36066964, 0.403_977_8, -0.24489981, 0.08384012][..],
             ),
         ] {
             let y = resample(&x, rate);

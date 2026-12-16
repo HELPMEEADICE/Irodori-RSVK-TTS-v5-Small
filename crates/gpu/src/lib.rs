@@ -97,7 +97,7 @@ pub trait Backend {
         "bf16"
     }
     // Same stream/command ordering as run(). Fills len f32 values with independent N(0,1).
-    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()>;
+    fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()>;
     // t: rows FP32 values (already bf16 rounded if needed). out: rows x 512 FP32.
     fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()>;
     #[allow(clippy::too_many_arguments, unused_variables)]

@@ -31,7 +31,7 @@ fn components() -> Result<()> {
             offset: 0,
             plain: None,
         };
-        d.flow(&c, &noise, &flow::Sampling::default())?
+        d.flow(&c, &noise, &flow::Sampling::default(), 42)?
     } else {
         z
     };
@@ -52,5 +52,41 @@ fn components() -> Result<()> {
         .fold(0f32, f32::max);
     eprintln!("tile max error {err}, {:?}", d.stats());
     ensure!(err < 1e-4, "tile mismatch");
+    Ok(())
+}
+
+/// Compare every sample across two unrelated tilings on an actual DACVAE.
+/// A smaller direct whole-tensor run also exercises both levels of overlap.
+#[test]
+#[ignore = "real model and GPU, up to 60 s"]
+fn decode_seams() -> Result<()> {
+    use std::path::PathBuf;
+    let root = PathBuf::from(std::env::var("IRODORI_MODELS")?);
+    let backend = backend(&std::env::var("BACKEND")?, 0)?;
+    let d = device::Device::open(backend, &root, false, 6144, None)?;
+    for frames in [103, 106, 449, 1500] {
+        let z = d.normal(frames, 32, 531, 0)?;
+        let y = d.read(&d.decode(&z, 4096)?)?;
+        let direct = d.read(&d.decode(&z, if frames <= 106 { 0 } else { 6912 })?)?;
+        assert_eq!(y.len(), frames * 1920);
+        assert_eq!(direct.len(), y.len());
+        let mut peak = 0f32;
+        let mut seam = 0f32;
+        let mut mse = 0.;
+        let mut energy = 0.;
+        for (i, (x, y)) in direct.iter().zip(y).enumerate() {
+            let delta = (x - y).abs();
+            peak = peak.max(delta);
+            let j = i % (105 * 1920);
+            if !(32..105*1920-32).contains(&j) || !(32..65536-32).contains(&(j%65536)) {
+                seam = seam.max(delta)
+            }
+            mse += (delta as f64).powi(2);
+            energy += (*x as f64).powi(2);
+        }
+        let snr = 10. * (energy / mse).log10();
+        eprintln!("frames={frames} max={peak:e} seam={seam:e} snr={snr:.2}");
+        ensure!(peak < 1e-4 && snr > 95., "DACVAE tile deviation");
+    }
     Ok(())
 }

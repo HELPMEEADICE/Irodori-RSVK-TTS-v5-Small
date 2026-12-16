@@ -143,7 +143,7 @@ impl Arena {
             limits.max_storage_buffer_range
         );
         let aligned =
-            (bytes as u64).next_multiple_of(limits.min_storage_buffer_offset_alignment.max(4));
+            (bytes as u64).next_multiple_of(limits.min_storage_buffer_offset_alignment.max(16));
         let dedicated = aligned > PAGE / 2;
         let found = self.pages.iter_mut().enumerate().find_map(|(idx, p)| {
             let page = p.as_mut()?;

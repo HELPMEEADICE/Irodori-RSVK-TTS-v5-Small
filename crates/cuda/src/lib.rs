@@ -20,6 +20,7 @@ use cudarc::{
 };
 use iro_gpu::{Backend, Id, Op};
 use std::{collections::HashMap, sync::Arc};
+mod fuse;
 
 /// CUDA driver counters in bytes. Device free space includes other processes.
 /// Pool high watermarks cover this process's default stream-ordered allocator
@@ -152,7 +153,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         f.insert(name, module.load_function(name)?);
     }
     if major >= 8 {
-        f.insert("flash64", module.load_function("flash64")?);
+        for name in ["flash64", "flash64_half", "flash64_pv16"] {
+            f.insert(name, module.load_function(name)?);
+        }
     }
     Ok(Box::new(Cuda {
         stream,
@@ -166,7 +169,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         sm80: major >= 8,
         mixed: false,
         fp16: major < 8,
-        flash: std::env::var("IRO_CUDA_FLASH").as_deref() == Ok("1"),
+        flash: match std::env::var("IRO_CUDA_FLASH").as_deref() {
+            Ok("1") => Some("flash64"),
+            Ok("pv16") => Some("flash64_pv16"),
+            _ => None,
+        },
         conv7: match std::env::var("IRO_CUDA_CONV7").as_deref() {
             Ok("0") => Some(false),
             Ok("1") => Some(true),
@@ -175,6 +182,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         recording: None,
         graph: None,
         enable_graphs: std::env::var("IRO_CUDA_GRAPHS").as_deref() != Ok("0"),
+        fold_rounds: std::env::var("IRO_CUDA_FUSE_ROUND").as_deref() == Ok("1"),
     }))
 }
 
@@ -185,6 +193,7 @@ struct Cuda {
     graph: Option<CudaGraph>,
     recording: Option<Vec<Command>>,
     enable_graphs: bool,
+    fold_rounds: bool,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     f: HashMap<&'static str, CudaFunction>,
@@ -198,7 +207,7 @@ struct Cuda {
     sm80: bool,
     mixed: bool,
     fp16: bool,
-    flash: bool,
+    flash: Option<&'static str>,
     conv7: Option<bool>,
 }
 
@@ -371,7 +380,11 @@ impl Cuda {
         heads: usize,
         window: usize,
     ) -> Result<()> {
-        if self.mixed && self.sm80 && !self.fp16 && self.flash && heads <= 65535 {
+        if let Some(name) = self
+            .flash
+            .filter(|_| self.mixed && self.sm80 && heads <= 65535)
+        {
+            let name = if self.fp16 { "flash64_half" } else { name };
             let cfg = LaunchConfig {
                 grid_dim: ((rows as u32).div_ceil(64), heads as u32, 1),
                 block_dim: (128, 1, 1),
@@ -381,7 +394,7 @@ impl Cuda {
             // actual key and query counts, including non-aligned tail tiles.
             unsafe {
                 self.stream
-                    .launch_builder(&self.f["flash64"])
+                    .launch_builder(&self.f[name])
                     .arg(&y)
                     .arg(&q)
                     .arg(&k)
@@ -464,7 +477,7 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
-    fn normal(&mut self, out: Id, len: usize, seed: u64) -> Result<()> {
+    fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()> {
         self.packed = None;
         use driver::sys::CUdevice_attribute::{
             CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR as THREADS,
@@ -476,7 +489,7 @@ impl Backend for Cuda {
         let threads = ctx.attribute(THREADS)? as u32;
         let y = self.fp(out, size(&[len])?)?;
         let span = (sms * (threads / 256)).min((len as u32).div_ceil(256)) * 256;
-        launch!(self, "gaussian", len, y, len as u32, seed, span);
+        launch!(self, "gaussian", len, y, len as u32, seed, span, offset);
         Ok(())
     }
     fn timestep(&mut self, out: Id, t: Id, rows: usize) -> Result<()> {
@@ -533,9 +546,7 @@ impl Backend for Cuda {
             self.enable_graphs = false;
             return Ok(());
         }
-        let submitted = cmds
-            .into_iter()
-            .try_for_each(|(op, out, a, b, c)| self.run(op, out, a, b, c));
+        let submitted = self.capture(&cmds);
         // Always leave capture mode, including after a rejected operation.
         let finished = self.stream.end_capture(CUgraphInstantiate_flags(0));
         self.packed = None;
@@ -635,6 +646,27 @@ impl Backend for Cuda {
     }
 
     fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()> {
+        self.execute((op, out, a, b, c), false)
+    }
+}
+
+impl Cuda {
+    fn capture(&mut self, mut cmds: &[Command]) -> Result<()> {
+        while let Some(mut command) = cmds.first().copied() {
+            let fold = self.fold_rounds && self.mixed && fuse::fold(cmds);
+            if fold {
+                command.1 = cmds[1].1;
+                cmds = &cmds[2..];
+            } else {
+                cmds = &cmds[1..];
+            }
+            self.execute(command, fold)?;
+        }
+        Ok(())
+    }
+
+    fn execute(&mut self, (op, out, a, b, c): Command, round: bool) -> Result<()> {
+        let rounding = if round { 1 + self.fp16 as u32 } else { 0 };
         if self.packed.is_some_and(|(id, _)| id == out) {
             self.packed = None;
         }
@@ -707,7 +739,7 @@ impl Backend for Cuda {
                 } else if bias != 0 {
                     launch!(
                         self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32,
-                        0u32
+                        0u32, 0u32
                     );
                 }
             }
@@ -792,7 +824,8 @@ impl Backend for Cuda {
                     rows as u32,
                     d as u32,
                     groups as u32,
-                    layer as u32
+                    layer as u32,
+                    rounding
                 );
             }
             Op::WeightNorm { rows, d } => {
@@ -810,7 +843,8 @@ impl Backend for Cuda {
                     rows as u32,
                     d as u32,
                     1u32,
-                    2u32
+                    2u32,
+                    0u32
                 );
             }
             Op::Rope {
@@ -842,7 +876,8 @@ impl Backend for Cuda {
                     },
                     start,
                     step,
-                    self.fp16 as u32
+                    self.fp16 as u32,
+                    rounding
                 );
             }
             Op::Attn {
@@ -896,7 +931,8 @@ impl Backend for Cuda {
                     d as u32,
                     code,
                     scale,
-                    self.fp16 as u32
+                    self.fp16 as u32,
+                    rounding
                 );
             }
             Op::Mean { rows, d } => {

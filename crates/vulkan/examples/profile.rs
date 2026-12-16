@@ -18,7 +18,21 @@ fn main() -> Result<()> {
     let [out, a, w, c] = ids;
     let packed = g.alloc(data.len() * 2)?;
     g.run(Op::Pack { len: data.len() }, packed, w, 0, 0)?;
-    for op in [
+    let short = std::env::args().any(|a| a == "--short");
+    let small = [
+        (25, 1280, 1280),
+        (50, 1280, 1280),
+        (25, 3840, 1280),
+        (25, 1280, 3840),
+        (125, 1280, 1280),
+    ]
+    .map(|(m, n, k)| Op::Linear {
+        m,
+        n,
+        k,
+        bf16: true,
+    });
+    let large = [
         Op::Linear {
             m: 600,
             n: 1280,
@@ -49,7 +63,9 @@ fn main() -> Result<()> {
             heads: 20,
             window: 0,
         },
-    ] {
+    ];
+    let repeat = if short { 32 } else { 1 };
+    for op in if short { small } else { large } {
         let (b, c, len) = match op {
             Op::Linear { bf16, m, n, .. } => (if bf16 { packed } else { w }, 0, m * n),
             Op::Attn { rows, heads, .. } => (w, c, rows * heads * 64),
@@ -60,16 +76,18 @@ fn main() -> Result<()> {
         let mut us = Vec::new();
         for _ in 0..7 {
             let t = Instant::now();
-            g.run(op, out, a, b, c)?;
+            for _ in 0..repeat {
+                g.run(op, out, a, b, c)?;
+            }
             g.sync()?;
-            us.push(t.elapsed().as_micros());
+            us.push(t.elapsed().as_secs_f64() * 1e6 / repeat as f64);
         }
-        us.sort_unstable();
+        us.sort_by(f64::total_cmp);
         let mut output = vec![0f32; len];
         g.download(out, bytemuck::cast_slice_mut(&mut output))?;
         assert!(output.iter().all(|v| v.is_finite()));
         println!(
-            "{op:?} median {} us, sum {:.6}",
+            "{op:?} median {:.3} us, sum {:.6}",
             us[3],
             output.iter().map(|&v| v as f64).sum::<f64>()
         );

@@ -298,7 +298,13 @@ impl Device {
     pub fn linear(&self, x: &T, name: &str) -> Result<T> {
         let key = format!("{name}.weight");
         let bias = format!("{name}.bias");
-        let packed = self.bf && self.main.get(&key)?.shape[1] % 2 == 0;
+        let packed = self.bf
+            && self
+                .main
+                .get(&key)?
+                .shape
+                .get(1)
+                .is_some_and(|n| n.is_multiple_of(2));
         let w = self.cached(&key, || self.raw(false, &key, packed, true))?;
         let b = self
             .main
@@ -433,12 +439,12 @@ impl Device {
     }
 }
 impl Device {
-    pub fn normal(&self, rows: usize, seed: u64) -> Result<T> {
-        let y = self.empty(rows, 32)?;
+    pub fn normal(&self, rows: usize, d: usize, seed: u64, offset: u32) -> Result<T> {
+        let y = self.empty(rows, d)?;
         self.pool
             .borrow_mut()
             .backend
-            .normal(y.id(), y.len(), seed)?;
+            .normal(y.id(), y.len(), seed, offset)?;
         Ok(y)
     }
     pub fn timestep(&self, times: &[f32]) -> Result<T> {

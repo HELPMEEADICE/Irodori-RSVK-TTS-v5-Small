@@ -46,7 +46,8 @@ enum Action {
         reference_audio: Vec<PathBuf>,
         #[arg(long)]
         continuation_wav: Option<PathBuf>,
-        #[arg(long)]original_text:Option<String>,
+        #[arg(long)]
+        original_text: Option<String>,
         #[arg(long)]
         noise: Option<PathBuf>,
         #[arg(long)]
@@ -131,7 +132,8 @@ fn main() -> Result<()> {
             seed,
             steps,
             reference_audio,
-            continuation_wav,original_text,
+            continuation_wav,
+            original_text,
             noise,
             voice_caption,
             style_caption,
@@ -151,7 +153,7 @@ fn main() -> Result<()> {
             r.voice_caption = voice_caption.or(r.voice_caption);
             r.style_caption = style_caption.or(r.style_caption);
             r.continuation_wav = continuation_wav.or(r.continuation_wav);
-            r.original_text=original_text.or(r.original_text);
+            r.original_text = original_text.or(r.original_text);
             if no_trim {
                 r.trim_tail = false
             }
@@ -217,4 +219,3 @@ fn main() -> Result<()> {
 mod server;
 mod stream;
 use server::serve;
-

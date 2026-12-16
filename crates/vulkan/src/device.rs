@@ -86,6 +86,12 @@ impl Instance {
                 let mma = !super::coop::SHADER.is_empty()
                     && props.api_version >= vk::API_VERSION_1_2
                     && subgroup.subgroup_size == 32
+                    && subgroup
+                        .supported_stages
+                        .contains(vk::ShaderStageFlags::COMPUTE)
+                    && subgroup
+                        .supported_operations
+                        .contains(vk::SubgroupFeatureFlags::BASIC)
                     && supported("VK_KHR_shader_bfloat16")
                     && supported("VK_KHR_cooperative_matrix")
                     && super::coop::available(self, gpu);

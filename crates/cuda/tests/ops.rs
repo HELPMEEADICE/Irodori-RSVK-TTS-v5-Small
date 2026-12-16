@@ -28,7 +28,7 @@ fn ops() -> Result<()> {
     let b = upload(g, &[0.5, 2.])?;
     let pack = g.alloc(12)?;
     let y = g.alloc(8192)?;
-    g.normal(y, 1600, 42)?;
+    g.normal(y, 1600, 42, 0)?;
     // First 16 samples from torch 2.10.0+cu128 on the reference GPU.
     let expected = [
         0x3E46ACDD, 0x400A53F2, 0xBE302DEF, 0x3F595C01, 0xBFF652B5, 0x3F272A0F, 0xBF2641C1,
@@ -52,6 +52,22 @@ fn ops() -> Result<()> {
         eprintln!("noise bit differences {mismatch} / 1600");
         assert_eq!(mismatch, 0);
     }
+    g.normal(y, 16, 42, 1)?;
+    // Counter block one, checked against scalar Philox + double Box-Muller.
+    check(
+        g,
+        y,
+        &[
+            0.1391375,
+            -0.10821651,
+            -0.7174223,
+            0.75664866,
+            0.37148824,
+            -1.0049413,
+            0.00829469,
+            0.32765788,
+        ],
+    )?;
     let t = upload(g, &[0., 0.5, 0.999])?;
     g.timestep(y, t, 3)?;
     let mut table = vec![0u8; 3 * 512 * 4];

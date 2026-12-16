@@ -53,3 +53,46 @@ pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
     }
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::Grid;
+    use iro_gpu::Op;
+    fn map(out: u64, input: u64, kind: u32) -> Node {
+        let buffers = [out, input, input, input]
+            .map(|i| DescriptorBufferInfo::default().offset(i * 256).range(64));
+        let grid = Grid::for_op(
+            Op::Map {
+                len: 16,
+                d: 16,
+                kind,
+                scale: 1.,
+            },
+            [64; 4],
+        )
+        .unwrap();
+        Node { grid, buffers }
+    }
+    #[test]
+    fn preserves_both_outputs() {
+        let graph = fuse(vec![map(1, 0, 2), map(2, 1, 11)]);
+        assert_eq!(graph.len(), 1);
+        let node = &graph[0];
+        for output in [1, 2] {
+            assert!(node.conflicts(&map(3, output, 6)));
+            assert!(map(3, output, 6).conflicts(node));
+            assert!(node.conflicts(&map(output, 4, 2)));
+        }
+        assert!(!node.conflicts(&map(5, 0, 2)));
+    }
+    #[test]
+    fn rejects_aliases_and_third_operand() {
+        assert_eq!(fuse(vec![map(1, 0, 8), map(2, 1, 11)]).len(), 2);
+        assert_eq!(fuse(vec![map(1, 0, 2), map(0, 1, 11)]).len(), 2);
+        assert_eq!(fuse(vec![map(1, 0, 2), map(2, 0, 11)]).len(), 2);
+        let mut short = map(2, 1, 11);
+        short.grid.constants[1] = 15;
+        assert_eq!(fuse(vec![map(1, 0, 2), short]).len(), 2);
+    }
+}

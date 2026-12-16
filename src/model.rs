@@ -58,7 +58,14 @@ impl Device {
         )?)
     }
     pub fn text(&self, ids: &[u32], kind: &str) -> Result<T> {
-        let tower = if kind == "text" { "text" } else { "caption" };
+        // All transcript variants share weights, but each has its own trace keys.
+        let name = match kind {
+            "text" | "new" | "plain" => "text",
+            "voice" => "caption",
+            "style" => "style",
+            _ => anyhow::bail!("invalid text branch {kind}"),
+        };
+        let tower = if name == "text" { "text" } else { "caption" };
         let key = format!("pretrained_{tower}_backbone.backbone");
         let w = self.w(&format!("{key}.embeddings.tok_embeddings.weight"))?;
         ensure!(
@@ -66,9 +73,14 @@ impl Device {
             "embedding range"
         );
         let tokens = self.put(ids, 1)?;
-        if self.trace.is_some() && kind == "text" {
+        if self.trace.is_some() {
+            let key = if kind == "text" {
+                "ids".to_owned()
+            } else {
+                format!("{kind}_ids")
+            };
             self.dump(
-                "ids",
+                &key,
                 &self.put(&ids.iter().map(|&x| x as f32).collect::<Vec<_>>(), 1)?,
             )?;
         }
@@ -119,7 +131,6 @@ impl Device {
             self.dump(&format!("{kind}_layers.{i}"), &x)?;
         }
         x = self.norm(&x, &format!("{key}.final_norm"), true)?;
-        let name = if kind == "voice" { "caption" } else { kind };
         let p = format!("{name}_encoder");
         let h = self.norm(&x, &format!("{p}.residual_norm"), false)?;
         let h = self.silu(&self.linear(&h, &format!("{p}.residual_up"))?)?;

@@ -25,6 +25,13 @@ pub struct Sampling {
     pub t_schedule_mode: String,
     pub sway_coeff: f32,
     pub truncation_factor: Option<f32>,
+    pub rescale_k: Option<f64>,
+    pub rescale_sigma: Option<f64>,
+    pub speaker_kv_scale: Option<f32>,
+    pub speaker_kv_max_layers: Option<usize>,
+    pub speaker_kv_min_t: Option<f32>,
+    pub speaker_uncond_mode: String,
+    pub context_kv_cache: bool,
 }
 impl Default for Sampling {
     fn default() -> Self {
@@ -44,6 +51,13 @@ impl Default for Sampling {
             t_schedule_mode: "linear".into(),
             sway_coeff: -1.,
             truncation_factor: None,
+            rescale_k: None,
+            rescale_sigma: None,
+            speaker_kv_scale: None,
+            speaker_kv_max_layers: None,
+            speaker_kv_min_t: None,
+            speaker_uncond_mode: "mask".into(),
+            context_kv_cache: true,
         }
     }
 }
@@ -143,7 +157,7 @@ struct Mod {
     gate: T,
 }
 impl Device {
-    fn contexts(&self, c: &Conditions) -> Result<Kv> {
+    fn contexts(&self, c: &Conditions, speaker_noise: Option<&T>) -> Result<Kv> {
         let mut layers = vec![];
         for i in 0..12 {
             let p = format!("blocks.{i}.attention");
@@ -155,6 +169,7 @@ impl Device {
                 ("style", c.style.as_ref()),
                 ("latent", c.prefix.as_ref()),
                 ("text", c.plain.as_ref()),
+                ("speaker", speaker_noise),
             ] {
                 ctx.push(if let Some(x) = x {
                     let mut k = self.norm(
@@ -247,9 +262,78 @@ impl Device {
             None => self.modulation(time, p),
         }
     }
-    pub fn flow(&self, c: &Conditions, noise: &T, s: &Sampling) -> Result<T> {
+    fn scale_speaker(&self, kv: &mut Kv, scale: f32, s: &Sampling) -> Result<()> {
+        for ctx in kv.iter_mut().take(s.speaker_kv_max_layers.unwrap_or(12)) {
+            for i in [1, 6] {
+                if let Some((k, v)) = ctx[i].as_mut() {
+                    *k = self.round(self.map(k, 10, None, None, scale)?)?;
+                    *v = self.round(self.map(v, 10, None, None, scale)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn speaker_noise(&self, x: &T, seed: u64) -> Result<T> {
+        let flat = x.shape(x.len(), 1);
+        let avg = self.op(
+            1,
+            1,
+            Op::Mean {
+                rows: x.len(),
+                d: 1,
+            },
+            &flat,
+            None,
+            None,
+        )?;
+        let centered = self.map(&flat, 0, Some(&avg), None, -1.)?;
+        let square = self.map(&centered, 1, Some(&centered), None, 1.)?;
+        let variance = self.op(
+            1,
+            1,
+            Op::Mean {
+                rows: x.len(),
+                d: 1,
+            },
+            &square,
+            None,
+            None,
+        )?;
+        let std = (self.read(&variance)?[0] * x.len() as f32 / (x.len() - 1) as f32)
+            .sqrt()
+            .max(1e-6);
+        let std = self.round(self.put(&[std], 1)?)?;
+        let noise = self.round(self.normal(x.rows, x.d, seed, 1)?)?;
+        self.round(self.map(&noise, 1, Some(&std), None, 1.)?)
+    }
+    pub fn flow(&self, c: &Conditions, noise: &T, s: &Sampling, seed: u64) -> Result<T> {
         let ts = s.schedule()?;
-        let kv = self.contexts(c)?;
+        ensure!(
+            matches!(s.speaker_uncond_mode.as_str(), "mask" | "noise"),
+            "invalid speaker_uncond_mode"
+        );
+        ensure!(
+            matches!((s.rescale_k, s.rescale_sigma), (None, None))
+                || (s.rescale_k.unwrap_or(0.) > 0. && s.rescale_sigma.unwrap_or(0.) > 0.),
+            "positive rescale_k and rescale_sigma must be supplied together"
+        );
+        let speaker_noise = if s.speaker_uncond_mode == "noise" && s.cfg_scale_speaker > 0. {
+            c.speaker
+                .as_ref()
+                .map(|x| self.speaker_noise(x, seed))
+                .transpose()?
+        } else {
+            None
+        };
+        let mut kv = self.contexts(c, speaker_noise.as_ref())?;
+        let threshold = s.speaker_kv_min_t.unwrap_or(0.9);
+        if let Some(k) = s.speaker_kv_scale {
+            ensure!(
+                k > 0. && (0.0..=1.0).contains(&threshold),
+                "invalid speaker KV options"
+            );
+            self.scale_speaker(&mut kv, k, s)?;
+        }
         let table = self.time_table(&ts[..s.num_steps])?;
         let packed = if s.num_steps <= 128 && std::env::var_os("IRO_NO_TABLE").is_none() {
             Some(self.precompute_modulations(&table, &ts)?)
@@ -266,9 +350,17 @@ impl Device {
         let time = self.empty(1, 3840)?;
         let dt = self.empty(1, 1)?;
         let deltas = self.put(&ts.windows(2).map(|v| v[1] - v[0]).collect::<Vec<_>>(), 1)?;
-        let graph = self.trace.is_none() && std::env::var_os("IRO_NO_GRAPH").is_none();
+        let graph = s.rescale_k.is_none()
+            && s.speaker_kv_scale.is_none()
+            && s.context_kv_cache
+            && s.cfg_guidance_mode == "independent"
+            && self.trace.is_none()
+            && std::env::var_os("IRO_NO_GRAPH").is_none();
         let mut recorded = None;
         for (step, pair) in ts.windows(2).enumerate() {
+            if step > 0 && !s.context_kv_cache && s.speaker_kv_scale.is_none() {
+                kv = self.contexts(c, speaker_noise.as_ref())?
+            }
             let branches = s.branches(c, pair[0] as f64, step);
             let count = 1 + branches.len();
             self.dump(&format!("step_{step}"), &z)?;
@@ -324,8 +416,17 @@ impl Device {
                         branches[j - 1].0
                     };
                     let parts: Vec<_> = (0..5)
-                        .filter(|&k| k != skip)
-                        .filter_map(|k| ctx[if k == 0 && skip == 5 { 5 } else { k }].as_ref())
+                        .filter(|&k| k != skip || (k == 1 && speaker_noise.is_some()))
+                        .filter_map(|k| {
+                            ctx[if k == 1 && skip == 1 {
+                                6
+                            } else if k == 0 && skip == 5 {
+                                5
+                            } else {
+                                k
+                            }]
+                            .as_ref()
+                        })
                         .collect();
                     let row = if count == 1 {
                         h.clone()
@@ -366,6 +467,24 @@ impl Device {
                 let drop = self.range(&all, (i + 1) * z.rows, z.rows)?;
                 let diff = self.round(self.map(&full, 0, Some(&drop), None, -1.)?)?;
                 v = self.add(&v, &self.round(self.map(&diff, 10, None, None, scale)?)?)?;
+            }
+            if let (Some(k), Some(sigma)) = (s.rescale_k, s.rescale_sigma) {
+                let t = pair[0] as f64;
+                let remain = 1. - t;
+                let power = (remain / t).powi(2) * sigma * sigma;
+                let ratio = (power + 1.) / (power / k + 1.);
+                let data = self.add(
+                    &self.round(self.map(&v, 10, None, None, remain as f32)?)?,
+                    &z,
+                )?;
+                let adjusted = self.round(self.map(&data, 10, None, None, ratio as f32)?)?;
+                let centered = self.round(self.map(&adjusted, 0, Some(&z), None, -1.)?)?;
+                v = self.round(self.map(&centered, 10, None, None, (1. / remain) as f32)?)?;
+            }
+            if let Some(k) = s.speaker_kv_scale {
+                if pair[1] < threshold && pair[0] >= threshold {
+                    self.scale_speaker(&mut kv, k.recip(), s)?
+                }
             }
             let next = self.add(&z, &self.round(self.map(&v, 1, Some(&dt), None, 1.)?)?)?;
             self.copy(&z, &next, 0, 0, z.len())?;

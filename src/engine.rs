@@ -31,11 +31,16 @@ pub struct Request {
     pub max_seconds: Option<f64>,
     pub duration_scale: f32,
     pub trim_tail: bool,
+    pub tail_window_size: usize,
+    pub tail_std_threshold: f32,
+    pub tail_mean_threshold: f32,
     pub seed: Option<u64>,
     #[serde(alias = "ref_wav", alias = "refer_wav_path")]
     pub reference_audio: Option<Reference>,
     pub ref_normalize_db: Option<f32>,
-    pub original_text:Option<String>,
+    pub ref_ensure_max: bool,
+    pub max_ref_seconds: Option<f64>,
+    pub original_text: Option<String>,
     pub continuation_wav: Option<PathBuf>,
     pub voice_caption: Option<String>,
     #[serde(alias = "emotion_text")]
@@ -52,10 +57,16 @@ impl Default for Request {
             max_seconds: None,
             duration_scale: 1.,
             trim_tail: true,
+            tail_window_size: 20,
+            tail_std_threshold: 0.05,
+            tail_mean_threshold: 0.1,
             seed: None,
             reference_audio: None,
             ref_normalize_db: Some(-16.),
-            original_text:None, continuation_wav: None,
+            ref_ensure_max: true,
+            max_ref_seconds: None,
+            original_text: None,
+            continuation_wav: None,
             voice_caption: None,
             style_caption: None,
             sampler: Sampling::default(),
@@ -88,13 +99,15 @@ pub fn devices() -> Value {
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.
 }
-fn trim(z: &[f32]) -> usize {
+fn trim(z: &[f32], r: &Request) -> usize {
+    let size = r.tail_window_size.clamp(1, 1500);
+    let width = (size * 32) as f32;
     let n = z.len() / 32;
     for i in 0..n {
-        let window = &z[i * 32..((i + 20).min(n) * 32)];
-        let mean = window.iter().sum::<f32>() / 640.;
-        let var = window.iter().map(|v| v * v).sum::<f32>() / 640. - mean * mean;
-        if mean.abs() < 0.1 && var < 0.05 * 0.05 {
+        let window = &z[i * 32..((i + size).min(n) * 32)];
+        let mean = window.iter().sum::<f32>() / width;
+        let var = window.iter().map(|v| v * v).sum::<f32>() / width - mean * mean;
+        if mean.abs() < r.tail_mean_threshold && var.max(0.).sqrt() < r.tail_std_threshold {
             return i;
         }
     }
@@ -162,7 +175,13 @@ impl Engine {
         if paths.is_empty() {
             return Ok((None, false));
         }
-        let mut key = format!("{:?}", r.ref_normalize_db);
+        let limit = r
+            .max_ref_seconds
+            .filter(|&s| s > 0.)
+            .unwrap_or(120.)
+            .min(120.);
+        let cap = (limit * 25.).ceil() as usize;
+        let mut key = format!("{:?}:{}:{}", r.ref_normalize_db, r.ref_ensure_max, limit);
         for p in paths {
             let m = fs::metadata(p)?;
             key += &format!("{:?}:{}:{:?}", p.canonicalize()?, m.len(), m.modified()?);
@@ -175,12 +194,14 @@ impl Engine {
         let mut parts = vec![];
         let mut frames = 0;
         for path in paths {
-            let mut wav = audio::load_reference(path, r.ref_normalize_db)?;
-            wav.truncate((3000 - frames) * 1920);
-            let z = self.d.encode_audio(&wav)?;
+            let wav = audio::prepare_reference(path, r.ref_normalize_db, r.ref_ensure_max, limit)?;
+            let mut z = self.d.encode_audio(&wav)?;
+            if z.rows > cap - frames {
+                z = self.d.range(&z, 0, cap - frames)?;
+            }
             frames += z.rows;
             parts.push(z);
-            if frames >= 3000 {
+            if frames >= cap {
                 break;
             }
         }
@@ -200,12 +221,15 @@ impl Engine {
             r.min_seconds > 0. && r.duration_scale > 0.,
             "invalid duration"
         );
-        let original=r.original_text.as_deref().unwrap_or_default();
-        ensure!(r.continuation_wav.is_some()== !original.trim().is_empty(),"continuation requires original_text and original audio");
-        let new_text=iro_weights::normalize(&r.text);
-        ensure!(!new_text.trim().is_empty(),"empty normalized text");
-        let combined=iro_weights::normalize(original)+&new_text;
-        let ids=self.tok.encode_raw(combined.trim(),1024)?;
+        let original = r.original_text.as_deref().unwrap_or_default();
+        ensure!(
+            r.continuation_wav.is_some() == !original.trim().is_empty(),
+            "continuation requires original_text and original audio"
+        );
+        let new_text = iro_weights::normalize(&r.text);
+        ensure!(!new_text.trim().is_empty(), "empty normalized text");
+        let combined = iro_weights::normalize(original) + &new_text;
+        let ids = self.tok.encode_raw(combined.trim(), 1024)?;
         let (speaker, hit) = self.speaker(r)?;
         let d = &self.d;
         let text = if let Some((_, state)) = self.last_text.as_ref().filter(|(k, _)| *k == ids) {
@@ -239,26 +263,31 @@ impl Engine {
                 60.
             });
         ensure!(max >= r.min_seconds, "bad duration bounds");
+        ensure!((max * 48000.) >= 1., "duration shorter than a sample");
         let samples = if let Some(seconds) = r.seconds {
             ensure!(seconds > 0. && seconds.is_finite(), "bad seconds");
-            (seconds.clamp(r.min_seconds, max) * 48000.) as usize
+            ((seconds.clamp(r.min_seconds, max) * 48000.) as usize).max(1)
         } else {
-            let pred=if r.continuation_wav.is_some(){
-                let new_ids=self.tok.encode_raw(new_text.trim(),1024)?;
-                let previous=std::mem::replace(&mut c.text,d.text(&new_ids,"text")?);
-                let estimate=d.duration(&new_ids,&c)?;
-                c.text=previous;estimate
-            }else{d.duration(&ids,&c)?};
+            let pred = if r.continuation_wav.is_some() {
+                let new_ids = self.tok.encode_raw(new_text.trim(), 1024)?;
+                let previous = std::mem::replace(&mut c.text, d.text(&new_ids, "new")?);
+                let estimate = d.duration(&new_ids, &c)?;
+                c.text = previous;
+                estimate
+            } else {
+                d.duration(&ids, &c)?
+            };
             ensure!(pred.is_finite(), "duration not finite");
             ((pred * r.duration_scale).round_ties_even() as usize)
                 .min((max * 48000.) as usize / 1920)
-                .max((r.min_seconds * 25.).ceil() as usize) * 1920
+                .max((r.min_seconds * 25.).ceil() as usize)
+                * 1920
         }
         .min((max * 48000.) as usize);
         let frames = samples.div_ceil(1920);
         if let Some(plain) = iro_weights::tag_dropout(combined.trim()) {
             let ids = self.tok.encode_raw(&plain, 1024)?;
-            c.plain = Some(d.text(&ids, "text")?);
+            c.plain = Some(d.text(&ids, "plain")?);
         }
         let mut history = None;
         if let Some(path) = &r.continuation_wav {
@@ -278,23 +307,30 @@ impl Engine {
                 frames * 32 * 4
             );
             let noise: Vec<_> = buf
-                .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             ensure!(noise.iter().all(|v| v.is_finite()), "bad noise");
             d.put(&noise, 32)?
         } else {
-            d.normal(frames, seed)?
+            d.normal(frames, 32, seed, 0)?
         };
         d.sync()?;
         let prepare_ms = ms(start);
         let t = Instant::now();
-        let z = d.flow(&c, &initial, &r.sampler)?;
+        ensure!(
+            noise_path.is_none() || r.sampler.speaker_uncond_mode != "noise",
+            "external noise is incompatible with speaker noise"
+        );
+        let z = d.flow(&c, &initial, &r.sampler, seed)?;
         d.sync()?;
         let sample_ms = ms(t);
         let t = Instant::now();
         let mut keep = samples;
         if r.trim_tail {
-            let end = trim(&d.read(&z)?);
+            let end = trim(&d.read(&z)?, r);
             if end > 0 {
                 keep = keep.min(end * 1920)
             }
@@ -326,8 +362,8 @@ impl Engine {
 }
 #[test]
 fn flat_tail() {
-    assert_eq!(trim(&[0.; 640]), 0);
-    assert_eq!(trim(&[0.6; 640]), 20);
+    assert_eq!(trim(&[0.; 640], &Request::default()), 0);
+    assert_eq!(trim(&[0.6; 640], &Request::default()), 20);
 }
 #[cfg(windows)]
 fn rss() -> Value {
@@ -364,4 +400,3 @@ fn rss() -> Value {
 fn rss() -> Value {
     Value::Null
 }
-

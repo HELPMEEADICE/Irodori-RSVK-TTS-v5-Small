@@ -56,7 +56,7 @@ fn compute() -> Result<()> {
     let g = dev.as_mut();
     let noise = g.alloc(48000 * 4)?;
     let mut values = vec![0f32; 48000];
-    g.normal(noise, values.len(), 42)?;
+    g.normal(noise, values.len(), 42, 0)?;
     g.download(noise, bytemuck::cast_slice_mut(&mut values))?;
     let first = [
         0.1940188, 2.161374, -0.1720502, 0.8490601, -1.924399, 0.6529855, -0.6494408, -0.8175247,
@@ -80,6 +80,22 @@ fn compute() -> Result<()> {
             data.len() / 4
         );
         assert!(max < 2e-5);
+    }
+    // Independent Philox4x32-10 integer calculation with counter[0] = 1.
+    g.normal(noise, 8, 42, 1)?;
+    g.download(noise, bytemuck::cast_slice_mut(&mut values[..8]))?;
+    let second = [
+        0.13913749,
+        -0.10821651,
+        -0.7174223,
+        0.75664866,
+        0.37148824,
+        -1.0049413,
+        0.00829469,
+        0.32765788,
+    ];
+    for (&v, target) in values.iter().zip(second) {
+        assert!((v - target).abs() < 2e-5);
     }
     let times = [0.999f32, 0.55, 0.125, 0.];
     let t = g.alloc(16)?;

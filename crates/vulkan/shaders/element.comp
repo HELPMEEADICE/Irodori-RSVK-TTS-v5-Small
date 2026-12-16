@@ -70,7 +70,7 @@ float mapValue(uint i,uint d,uint kind,float scale) {
 // First sample of a CUDA Philox4x32-10 subsequence. The model's maximum
 // latent length fits one independent counter per scalar on the reference GPU.
 float normal(uint i,uvec2 key){
-    uvec4 ctr=uvec4(0,0,i,0);
+    uvec4 ctr=uvec4(p[4],0,i,0);
     for(uint round=0;round<10;round++){
         uint hi0,lo0,hi1,lo1;
         umulExtended(0xd2511f53u,ctr.x,hi0,lo0);

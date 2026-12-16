@@ -29,6 +29,17 @@ unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for BfloatFeatures {}
 unsafe impl vk::ExtendsDeviceCreateInfo for BfloatFeatures {}
 
 pub unsafe fn available(instance: &Instance, gpu: vk::PhysicalDevice) -> bool {
+    let mut capabilities = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+    instance.raw.get_physical_device_properties2(
+        gpu,
+        &mut vk::PhysicalDeviceProperties2::default().push_next(&mut capabilities),
+    );
+    if !capabilities
+        .cooperative_matrix_supported_stages
+        .contains(vk::ShaderStageFlags::COMPUTE)
+    {
+        return false;
+    }
     let mut bf = BfloatFeatures::new(vk::FALSE);
     let mut mat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
