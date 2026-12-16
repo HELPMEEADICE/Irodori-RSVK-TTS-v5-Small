@@ -30,14 +30,15 @@ KERNEL pack16(unsigned short *y, const float *x, int length,int fp16) {
     y[i] = pack_value(x[i],fp16);
 }
 
-// A BF16 cuBLAS result has already been rounded by the GEMM epilogue.
-KERNEL expand_bf16(float *y, const unsigned short *x, int length) {
-    INDEX;
-    y[i] = __uint_as_float((unsigned)x[i]<<16);
-}
-
 __device__ __forceinline__ float round_mixed(int fp16,float x) {
     return unpack_value(pack_value(x,fp16),fp16);
+}
+// Direct BF16 output already includes the GEMM epilogue rounding.
+// The optional bias is applied as a separate BF16 add, as in RF out_proj.
+KERNEL expand_bf16(float *y, const unsigned short *x, const float *bias, int length, int d) {
+    INDEX;
+    float value = unpack_value(x[i],0);
+    y[i] = bias ? round_mixed(0,value+bias[i%d]) : value;
 }
 KERNEL bias_round(float *y, const float *bias, int length, int d,int fp16) {
     INDEX;

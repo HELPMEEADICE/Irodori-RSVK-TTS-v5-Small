@@ -24,6 +24,7 @@ fn download(g: &mut dyn Backend, y: Id, n: usize) -> Result<Vec<u8>> {
 #[test]
 #[ignore = "requires CUDA"]
 fn mono_conv() -> Result<()> {
+    std::env::set_var("IRO_MONO7", "1");
     let mut gpu = iro_cuda::open(0)?;
     let g = &mut *gpu;
     let mut seed = 0x96330291;

@@ -181,7 +181,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         scratch: None,
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
-        bf16_output: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16out"),
+        bf16_output: matches!(
+            std::env::var("IRO_CUDA_GEMM").as_deref(),
+            Ok("bf16out" | "bf16bias")
+        ),
+        bf16_rf_bias: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16bias"),
         welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
         sm80: major >= 8,
         mixed: false,
@@ -225,6 +229,7 @@ struct Cuda {
     packed: Option<(Id, usize)>,
     reuse_input: bool,
     bf16_output: bool,
+    bf16_rf_bias: bool,
     welford: bool,
     sm80: bool,
     mixed: bool,
@@ -803,9 +808,13 @@ impl Cuda {
                 let mut x = self.fp(a, xlen)?;
                 let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
-                // Keep the existing bias-before-rounding contract. Only
-                // bias-free projections can directly use a BF16 C matrix.
-                let direct = self.bf16_output && bf16 && self.mixed && !self.fp16 && bias == 0;
+                // Only the final RF velocity projection has been validated
+                // with BF16 bias added *after* the GEMM epilogue rounds.
+                let direct = self.bf16_output
+                    && bf16
+                    && self.mixed
+                    && !self.fp16
+                    && (bias == 0 || (self.bf16_rf_bias && n == 32 && k == 1280));
                 let mut dst = y;
                 let dt = if bf16 {
                     let tmp = if direct {
@@ -860,7 +869,7 @@ impl Cuda {
                     )?;
                 });
                 if direct {
-                    launch!(self, "expand_bf16", len, y, dst, len as u32);
+                    launch!(self, "expand_bf16", len, y, dst, bias, len as u32, n as u32);
                 } else if self.mixed && bf16 {
                     launch!(
                         self,
