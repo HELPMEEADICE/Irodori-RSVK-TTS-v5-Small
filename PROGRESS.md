@@ -25,6 +25,10 @@
 - 本机试听文件在 artifacts/listen，使用 python、cuda、vulkan 前缀，bf16 是「こんにちは」，continuation 是「今日はいい天気ですね。」。另有 intel-bf16.wav。目录与 Golden 数据不入库。
 - ./tools/smoke-package.ps1 -Backend all -Models ./models 清理子进程 PATH 后检查三包，默认双端还可不传 -Models 使用包内模型。用参考项目的 Python 运行 tools/api/smoke.py --backend cuda --matrix 或 --backend vulkan --matrix 测本机私有端口，Python 仅用于开发期请求和检查。
 
+## 三句补充测试
+
+短句套件外另有 7.08 秒三句回归未满足相同报警阈值。参看 [passage.csv](benchmarks/passage.csv) 和性能记录。应继续排查多句时长预测跨舍入点、采样累积误差和 DACVAE 对细小扰动的敏感性。不要把短句通过率外推到整套模型。试听文件后缀 natural 表示自动时长，aligned 为固定 177 帧并加载对应 Python 初始噪声的 BF16 对照，ieee 为相同帧数下的 FP32 对照。
+
 ## 限制及继续工作
 
 1. 本机 Rust 比实时快，但 RTX 的 60 秒耗时仍高于本机 Python。优先改进联合注意力和 FP32 卷积。实验 Flash 不默认启用。当前未采用 cuDNN，也未对不同机器做离线算子调优。图在一个请求的相同分支间复用。跨请求复用的是权重、部分条件、时间特征与显存池。

@@ -63,10 +63,20 @@ $check = Join-Path 'golden/suite' $latest.Name
 
 默认在基线目录旁创建 `replay-时间-随机串/`，可用 `--out` 改变其父目录。`run.json` 记录程序 SHA256 和任务列表。每个案例保存 `replay.wav` 与 `replay-stats.json`。新旧 Rust 的同后端 WAV 文件 SHA256 必须相同，且实际精度、后端、采样率、步数和种子必须符合预期。程序失败或检查不符时返回非零退出码。若变更内核后输出有差异，请重跑逐层回归并试听。
 
-## 三份实测 CSV 的区别
+## 附加多句诊断
+
+使用开发 Python 运行以下命令，在同一份 177 帧噪声下逐后端比较，不同精度各自生成 Python 参考。逐层套件以外的这个输入目前有波形超限，脚本返回 1 并保留 CSV。输出目录另选新路径可保留旧结果。可传 `--existing` 指向此前生成的六个对照文件所在目录，仅做 CPU 复核。
+
+~~~powershell
+& "$ref/build_venv/python.exe" -B -X utf8 tools/golden/passage.py --reference $ref --out golden/passage
+~~~
+
+## 实测 CSV 的区别
 
 | 仓库记录 | 生成方式与读法 |
 | --- | --- |
+| [benchmarks/passage.csv](../../benchmarks/passage.csv) | 补充三句测试结果，按原短句的波形阈值给出 within_short_limits。 |
+| [benchmarks/optimized.csv](../../benchmarks/optimized.csv) | 逐词元上传等改动后的 60 秒长句复测。 |
 | [benchmarks/results.csv](../../benchmarks/results.csv) | `benchmarks/summarize.ps1` 汇总性能基准。按引擎、场景和时长分组，`first_ms` 为首次预热合成，`n` 为预热后计时次数，`p50_ms` 等为耗时分位数。显存和 RSS 的统计口径见 [PERFORMANCE.md](../../PERFORMANCE.md)。 |
 | [benchmarks/accuracy.csv](../../benchmarks/accuracy.csv) | `results.py` 从完整套件报告导出。本次 20 项共 4,630 对数据。以 Python 为基准，`latent_*`、`audio_*`、`wav_*`、`replay_*` 依次比较最终 latent、FP32 波形、追踪 WAV 和无追踪 WAV。`exact_replay` 比较同一 Rust 程序同一后端的追踪和无追踪 WAV。`flagged_blocks` 是需听审的瞬态候选数量。 |
 | [benchmarks/replay.csv](../../benchmarks/replay.csv) | `replay.py` 的新旧构建复测记录。20 项 `exact` 均为 True，表示同后端新旧 WAV 的 SHA256 一致。检查时还应确认 `error` 为空。`total_ms` 是单次引擎合成时间，`wall_s` 包含进程启动和文件写入，`peak_bytes` 是应用池活跃峰值。 |
