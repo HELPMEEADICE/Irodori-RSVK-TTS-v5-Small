@@ -257,7 +257,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
-        decoder_tf32: false,
+        decoder_tf32: DecoderTf32::Off,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
@@ -355,6 +355,29 @@ struct Recording {
     groups: Vec<(Vec<Command>, Fused)>,
     commands: Vec<Command>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderTf32 {
+    Off,
+    Conv7,
+    Residual,
+    Upsample,
+    All,
+}
+
+impl DecoderTf32 {
+    fn pointwise(self) -> bool {
+        matches!(self, Self::Residual | Self::Upsample | Self::All)
+    }
+    fn linear(self, n: usize, k: usize, bias: bool) -> bool {
+        // Include the unfused path, so chunk length and tracing cannot
+        // accidentally change which layers are eligible for TF32.
+        self == Self::All
+            || self != Self::Off && k == n * 7
+            || self.pointwise() && k == n
+            || self == Self::Upsample && n > k && !bias
+    }
+}
+
 struct Cuda {
     // A graph may reference every buffer, scratch and cuBLAS workspace. Drop
     // this first. Never retain a graph if its storage can be released.
@@ -386,7 +409,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
-    decoder_tf32: bool,
+    decoder_tf32: DecoderTf32,
     fast_decode: bool,
     mixed: bool,
     fp16: bool,
@@ -882,7 +905,7 @@ impl Cuda {
             // mode only the products change; all three buffers stay FP32.
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
-                if self.decoder_tf32 {
+                if self.decoder_tf32 != DecoderTf32::Off {
                     measure!(self, "conv7_tf32", Call::Blas, unsafe {
                         cublas::result::gemm_ex(
                             *self.blas.handle(),
@@ -1111,16 +1134,27 @@ impl Backend for Cuda {
                 "CUDA decoder TF32 disabled by NVIDIA_TF32_OVERRIDE=0"
             );
         }
-        if self.decoder_tf32 != enabled {
+        let mode = if enabled {
+            match std::env::var("IRO_CUDA_TF32_OPS").as_deref() {
+                Ok("7") => DecoderTf32::Conv7,
+                Ok("71") => DecoderTf32::Residual,
+                Ok("71u") => DecoderTf32::Upsample,
+                Ok("all") | Err(std::env::VarError::NotPresent) => DecoderTf32::All,
+                _ => anyhow::bail!("IRO_CUDA_TF32_OPS must be 7, 71, 71u or all"),
+            }
+        } else {
+            DecoderTf32::Off
+        };
+        if self.decoder_tf32 != mode {
             // Graph nodes capture the compute type. Never reuse a recording
             // made under a different mode or change handle-wide math state.
             self.graph_abort();
-            self.decoder_tf32 = enabled;
+            self.decoder_tf32 = mode;
         }
         Ok(())
     }
     fn decoder_tf32(&self) -> bool {
-        self.decoder_tf32
+        self.decoder_tf32 != DecoderTf32::Off
     }
     fn normal(&mut self, out: Id, len: usize, seed: u64, offset: u32) -> Result<()> {
         self.packed = None;
@@ -1224,7 +1258,7 @@ impl Backend for Cuda {
         let bias = self.fp(b3, channels)?;
         let c = channels as i32;
         // Preserve the FP32 bias and skip order for both compute modes.
-        let (name, compute) = if self.decoder_tf32 {
+        let (name, compute) = if self.decoder_tf32.pointwise() {
             ("conv1_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
         } else {
             ("gemm_ex", CUBLAS_COMPUTE_32F)
@@ -1862,7 +1896,7 @@ impl Cuda {
                     CUDA_R_32F
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
-                let (kernel, compute) = if self.decoder_tf32 && !bf16 {
+                let (kernel, compute) = if !bf16 && self.decoder_tf32.linear(n, k, bias != 0) {
                     ("gemm_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
                 } else if direct {
                     ("gemm_bf16out", CUBLAS_COMPUTE_32F)
