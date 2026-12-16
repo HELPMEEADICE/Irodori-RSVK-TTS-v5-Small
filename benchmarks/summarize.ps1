@@ -16,7 +16,8 @@ function Get-PeakMiB($Values) {
     return [math]::Round(($Values | Measure-Object -Maximum).Maximum / 1MB,2)
 }
 foreach($backend in 'python','cuda','vulkan','flash'){
-  $expectedMath=if($backend -eq 'cuda'){$DecoderMath}else{'fp32'}
+  $expectedMath=if($backend -eq 'cuda'){$DecoderMath.ToLowerInvariant()}else{'fp32'}
+  $expectedBackend=if($backend -eq 'flash'){'cuda'}else{$backend}
   foreach($case in 'standard','reference','long','mixed','variable'){
     $file=Join-Path $Out "$backend-$case.jsonl"
     if($case -eq 'standard' -and !(Test-Path $file)){
@@ -32,13 +33,15 @@ foreach($backend in 'python','cuda','vulkan','flash'){
         $times=if($py){$data.wall_ms}else{$data.last.total_ms}
         $sample=if($py){$data.sample_rf_s|ForEach-Object {$_*1000}}else{$data.last.sample_ms}
         $decode=if($py){$data.decode_latent_s|ForEach-Object {$_*1000}}else{$data.last.decode_ms}
-        foreach($m in $data) {
+        foreach($m in $group.Group) {
             $n=if($py){$m.samples}else{$m.last.samples}
             if($n -ne [int]($m.seconds*48000)){throw "Unexpected length $n in $file"}
             if($py){
                 if($m.steps -ne 40 -or $m.gpu_steps -ne 40){throw "Unexpected Python step count in $file"}
-            } elseif(($m.codec_math -and $m.codec_math -ne $expectedMath) -or
-                     ($expectedMath -eq 'tf32' -and $m.codec_math -ne 'tf32')){
+            } elseif($m.backend -ne $expectedBackend){
+                throw "Unexpected backend in $file, expected $expectedBackend"
+            } elseif(($m.PSObject.Properties['codec_math'] -or $expectedMath -eq 'tf32') -and
+                     $m.codec_math -ne $expectedMath){
                 throw "Unexpected decoder math in $file, expected $expectedMath"
             } elseif($m.last.steps -ne 40 -or $m.sample_rate -ne 48000 -or
                      $m.dtype -ne 'bf16' -or $m.codec -ne 'fp32' -or $m.last.diagnostic){

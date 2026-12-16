@@ -5,10 +5,10 @@ param(
     [string]$Exe='target/release/irodori.exe',
     [string]$Out='artifacts',
     [string]$Voice,
-    [ValidateSet('fp32','tf32')][string]$DecoderMath,
     [ValidateRange(0,1000)] [int]$Warmup=3,
     [ValidateRange(1,10000)] [int]$Runs=10,
-    [switch]$Telemetry
+    [switch]$Telemetry,
+    [ValidateSet('fp32','tf32')][string]$DecoderMath
 )
 $ErrorActionPreference='Stop'
 $seconds='1,2,5,10,20,30,45,60'
@@ -17,7 +17,7 @@ if($DecoderMath) {
     if($Backend -eq 'python' -or ($Backend -eq 'vulkan' -and $DecoderMath -eq 'tf32')){
         throw 'DecoderMath requires a Rust backend and TF32 requires CUDA'
     }
-    $argumentsList+=@('--decoder-math',$DecoderMath)
+    $argumentsList+=@('--decoder-math',$DecoderMath.ToLowerInvariant())
 }
 if ($Case -eq 'long') {
     $seconds='60'
