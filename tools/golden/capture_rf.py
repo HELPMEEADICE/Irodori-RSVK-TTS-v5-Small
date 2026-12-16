@@ -197,6 +197,14 @@ def capture(rt, base, args, stack):
         hook(model.prefix_encoder.in_proj, trace_prefix("prefix_in_proj"))
         for i, block in enumerate(model.prefix_encoder.blocks):
             hook(block, trace_prefix(f"prefix_{i}"))
+        first = model.prefix_encoder.blocks[0]
+        hook(first.attention, trace_prefix("prefix_attention_0"))
+        hook(first.mlp_norm, trace_prefix("prefix_mlp_norm_0"))
+        for name in ("w1", "w2", "w3"):
+            hook(getattr(first.mlp, name), trace_prefix(f"prefix_{name}_0"))
+        def save_swiglu(module, inputs):
+            save("prefix_swiglu_0", inputs[0][0])
+        hook(first.mlp.w2, save_swiglu, before=True)
         hook(model.prefix_norm, trace_prefix("prefix"))
     for i, block in enumerate(model.blocks):
         if i < args.blocks:

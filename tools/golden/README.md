@@ -315,3 +315,48 @@ $cont = "golden/phase2/bf16-extra/python/continuation"
 `audit_reference.py` 仅用 CPU，支持 48 kHz 单声道 PCM16、目标 −16 LUFS、时长为 200 ms 的整数倍且不少于半秒。先核对原始采样，再分别比较两级滤波器前馈与反馈的计算次序，最后统计进入 BF16 编码器时不同的元素及四帧块。2 秒参考录音中，前馈使用融合乘加、反馈使用普通乘加与 Python 的两级输出逐位相同，归一化增益为 0.9619909525。
 
 轻量续写可从同一参考音频的完整记录补入 `reference`，须先匹配 FP32 编码器末级和参考 latent 的哈希。各个模式独立运行，依次为不注入、输入波形、编码器末级、参考 latent、前缀状态、最终 latent。说话人条件用 `speaker` 代替 `prefix`。轻量记录缺少部分步时，不填首次偏离步数。CSV 中的 WAV 报警仅检查音频，正式验收仍查 `bf16_cases.py` 的全部检查项。
+
+### CFG 掩码与 12 层 SDPA 复核
+
+单请求在 `model.py` 的 `geometry` 和 `project_context` 中按相同顺序拼接键值与掩码。下表为本模型的实测宽度规则。每个分支保留整段宽度，包括中间全部被屏蔽的列。表中 T 为生成帧数，R 为参考帧数，H 为裁剪后实际保留的历史帧数。
+
+| 顺序 | 段 | 存在时的宽度 | 缺省屏蔽宽度 |
+|---|---|---|---|
+| 0 | 动态帧 | T | 必需 |
+| 1 | 文本 | 原词元数，启用标签分支时取与去标签词元数的较大值 | 必需 |
+| 2 | 说话人 | 1 个汇总词元加 ceil(R/4) | 2 |
+| 3 | 声音描述 | 含 `Voice: ` 前缀的词元数 | 4 |
+| 4 | 风格描述 | 含 `Style: ` 前缀的词元数 | 4 |
+| 5 | 前文音频 | ceil(H/4)，位置为 0、4、8 等，目标起点按帧计 | 1 |
+
+缺省描述长度由 `tokenizer.py` 对空描述仍编码前缀得到，数值仅适用于本词表。空声纹为一个汇总词元和一个占位块。实际原始套件每段有效数与宽度可用下述 `--suite` 复算。短句主分支宽度为 50、2、2、4、4、1，共 63 行，有效 52 行。声纹参考为 39、2、14、4、4、1，共 64 行，有效 55 行。双描述为 50、2、2、7、7、1，共 69 行，有效 66 行。续写为 48、6、2、4、4、13，共 77 行，有效 67 行。
+
+`rf.py` 的 independent 模式先放完整条件，再按文本、说话人、声音、风格、标签依次选择当前生效的分支。普通 drop 只把对应的掩码段置零。说话人噪声模式保留有效掩码，替换其状态。标签分支改用去标签文本并在右侧补零到共享宽度。前文音频不随 CFG 丢弃。alternating 在本步生效的条件间轮换，标签项随文本轮次。参考音频与声音描述互斥。上述规则来自 `conditions.py`、`model.py` 和 `rf.py`，套件覆盖其中部分组合。
+
+~~~powershell
+$rf = "golden/phase2/cont-rf"
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $cont --out $rf --all-steps
+& $py -B -X utf8 tools/golden/audit_masks.py --suite golden/suite/python --rf $rf --full $full
+~~~
+
+第一条命令额外用每层真实 Q/K/V 做两次单分支对照，均不参与模型前向。第一次保留原掩码，第二次去除屏蔽列并保持偏置跨度按 8 对齐。以下操作用独立 PowerShell 会话执行，逐层回灌时在 `feed` 目录保留输入，结束后关闭该会话，防止注入变量污染正式测试。
+
+~~~powershell
+$dst = "golden/phase2/cont-qkv-vk"
+$feed = New-Item -ItemType Directory -Path "$dst/feed" -ErrorAction Stop
+Copy-Item -LiteralPath "$cont/prefix.f32" -Destination $feed
+$names = foreach ($i in 0..11) {
+    foreach ($k in @("q","k","v")) {
+        Copy-Item -LiteralPath "$rf/attn_${k}_$i.f32" -Destination $feed
+        "attn_${k}_$i"
+    }
+    "attn_y_$i"
+}
+$cfg = (Get-Content "$cont/manifest.json" -Raw | ConvertFrom-Json).args
+$env:IRO_INJECT_DIR = $feed.FullName
+$env:IRO_TRACE_FILTER = $names -join ","
+& $exe synthesize --models "$ref/models" --backend vulkan --dtype bf16 --seed 42 --steps 40 --no-trim --text $cfg.text --trace $dst --tile 0 --output "$dst/audio.wav" --noise "$cont/noise.f32" --continuation-wav $cfg.continuation_wav --original-text $cfg.original_text > "$dst/stats.json" 2> "$dst/trace.log"
+& $py -B -X utf8 tools/golden/audit_masks.py --rf $rf --full $full --rust $dst --injected --expect compact
+~~~
+
+`audit_masks.py` 只在 CPU 上检查。启用 `--injected` 会核对 37 份注入文件哈希与日志。磁盘上的 Q/K/V 是注入前快照。只注入前缀时省去 `--injected`，仅输入完全一致的层可用于算子归因。旧 Vulkan 使用 `--expect compact`，验证保留真实掩码位置的候选用 `--expect dense`。与 Python 复算相比，原始位置的 12 层共 737,280 项全部相同，去掉第 54 至 63 列后差 14,390 项，其中首层差 1,192 项。逐层回灌后旧 Vulkan 与紧排结果全部一致。只回灌前缀时首层 Q/K/V 全等，第 1 至 11 层已受前序漂移影响。该实验只覆盖本次续写第 0 步主分支，不能代替无注入的完整音频验收。

@@ -534,7 +534,10 @@ impl Device {
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg = bf16_flag("IRO_BATCH_CFG");
         let direct_branch = self.direct_branch();
-        let restore_gaps = reference && std::env::var("IRO_VULKAN_MASKED").as_deref() == Ok("1");
+        let restore_gaps = reference
+            && ["IRO_VULKAN_MASKED", "IRO_CUDA_MASKED"]
+                .iter()
+                .any(|key| std::env::var(key).as_deref() == Ok("1"));
         let widths = [
             c.text.rows.max(c.plain.as_ref().map_or(0, |v| v.rows)),
             c.speaker.as_ref().map_or(2, |v| v.rows),
