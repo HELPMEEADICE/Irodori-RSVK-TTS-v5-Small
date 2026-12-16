@@ -15,6 +15,7 @@ pub(super) struct Profile {
     labels: Vec<String>,
     totals: BTreeMap<String, (u64, f64)>,
     submits: usize,
+    timing_barriers: usize,
     pub dispatches: usize,
     pub barriers: usize,
     pub sets: usize,
@@ -126,6 +127,22 @@ impl Profile {
             (self.labels.len() * 2) as u32,
         );
         self.barriers += 1;
+        self.isolate(d, cmd);
+    }
+    // A timestamp orders previous work, but a later dispatch can overlap
+    // the timestamp itself. Add an execution dependency after each timestamp
+    // to prevent attribution to neighbouring operators. No memory flushes.
+    unsafe fn isolate(&mut self, d: &Device, cmd: vk::CommandBuffer) {
+        d.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[],
+        );
+        self.timing_barriers += 1;
     }
     pub unsafe fn end(&mut self, d: &Device, cmd: vk::CommandBuffer, name: String) {
         d.cmd_write_timestamp(
@@ -135,6 +152,7 @@ impl Profile {
             (self.labels.len() * 2 + 1) as u32,
         );
         self.labels.push(name);
+        self.isolate(d, cmd);
     }
     pub unsafe fn dispatched(&mut self, d: &Device, cmd: vk::CommandBuffer, grid: &Grid) {
         self.dispatches += 1;
@@ -166,6 +184,7 @@ impl Profile {
     pub unsafe fn finish(self, gpu: &Vulkan) {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
+        eprintln!("vk_timing extra_execution_barriers={}", self.timing_barriers);
         eprintln!("vk_profile submits={} fence_waits={} dispatches={} barriers={} descriptor_updates={} captures={} capture_cpu_ms={:.6} replays={} h2d_bytes={} d2h_bytes={} copy_bytes={} page_allocations={} page_peak_bytes={} staging_bytes={} pending={} failed={}", self.submits,self.submits,self.dispatches,self.barriers,self.sets,self.captures,self.record_time.as_secs_f64()*1e3,self.replays,self.h2d,self.d2h,self.copy,a.allocations,a.peak,gpu.staging.as_ref().map_or(0,|b| b.allocated),self.labels.len(),gpu.failed);
         let mut rows: Vec<_> = self.totals.into_iter().collect();
         rows.sort_by(|(_, (_, a)), (_, (_, b))| b.total_cmp(a));
