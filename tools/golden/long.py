@@ -1,9 +1,11 @@
 """Compact 60 s same-noise regression. Capture and replay run in separate processes."""
 import argparse
+import csv
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -143,6 +145,7 @@ def replay(args):
     def compare(name, source, actual):
         m = pairs[name] = suite.measure(source, actual)
         if "max_abs" not in m:
+            suite.write(out / "report.json", dict(pairs=pairs, limits=limits, errors=errors + [name + ": invalid"]))
             raise ValueError(f"invalid comparison {name}: {m}")
         if name in {"ids", "noise"} and not m["bitwise_file"]:
             errors.append(name + ": expected bitwise identity")
@@ -173,7 +176,12 @@ def replay(args):
     compact = flags.get("IRO_COMPACT_TAIL")
     # Older stats omit the adapter's tile policy. Mark the union as candidates
     # rather than infer the policy from the Vulkan backend name.
-    layouts = [False] if step < 1024 else [compact == "1"] if compact is not None else [False, True]
+    if "compact_tail" in stats["last"]:
+        layouts = [stats["last"]["compact_tail"]]
+    elif step < 1024 or args.backend == "cuda" and compact is None:
+        layouts = [False]
+    else:
+        layouts = [compact == "1"] if compact is not None else [False, True]
     cuts = sorted({i for layout in layouts for i in seam_offsets(step, layout)})
     suite.write(out / "spectral.json", dict(reference=audio.stats(x, ref / "audio.wav"),
                 actual=audio.stats(y, wav), spectra=[audio.spectrum(x, y, n) for n in (512, 1024, 2048)],
@@ -190,7 +198,7 @@ def main():
     p.add_argument("--exe", type=Path, default=Path("target/release/irodori.exe"))
     p.add_argument("--models", type=Path, default=Path("models"))
     p.add_argument("--backend", choices=("cuda", "vulkan"))
-    p.add_argument("--variant", type=candidates.variant, default=("default", {}))
+    p.add_argument("--variant", type=candidates.variant, action="append", help="repeat to run candidates serially")
     p.add_argument("--out", type=Path)
     args = p.parse_args()
     if args.capture:
@@ -202,7 +210,43 @@ def main():
         return 0
     if not args.out or not args.backend:
         p.error("replay requires --backend and --out")
-    return replay(args)
+    variants = args.variant or [("default", {})]
+    if len(variants) == 1:
+        args.variant = variants[0]
+        return replay(args)
+    if len({name.lower() for name, _ in variants}) != len(variants):
+        p.error("variant names must be unique")
+    args.out.mkdir(parents=True)
+    fields = ["variant", "backend", "text_l2", "velocity0_l2", "velocity20_l2", "latent_l2", "audio_snr",
+              "replay_snr", "replay_lsd", "pcm_rail_count", "nan", "inf", "trace_replay_exact", "sha256", "errors"]
+    failed = False
+    with (args.out / "results.csv").open("x", encoding="utf8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        for variant in variants:
+            dst = args.out / variant[0]
+            params = argparse.Namespace(**dict(vars(args), variant=variant, out=dst))
+            row = dict(variant=variant[0], backend=args.backend)
+            try:
+                replay(params)
+                report = json.loads((dst / "report.json").read_text("utf8"))
+                spec = json.loads((dst / "spectral.json").read_text("utf8"))
+                pairs = report["pairs"]
+                wav = pairs["replay.wav"]
+                row.update(text_l2=pairs["text"]["relative_l2"], latent_l2=pairs["latent"]["relative_l2"],
+                           velocity0_l2=pairs["velocity_0"]["relative_l2"], velocity20_l2=pairs["velocity_20"]["relative_l2"],
+                           audio_snr=pairs["audio"]["snr_db"], replay_snr=wav["snr_db"],
+                           replay_lsd=spec["spectra"][1]["log_spectral_distance_db"],
+                           pcm_rail_count=spec["actual"]["pcm_rail_count"], sha256=wav["actual"]["sha256"],
+                           nan=pairs["audio"]["actual"]["nan"], inf=pairs["audio"]["actual"]["inf"],
+                           trace_replay_exact=pairs["trace_vs_replay.wav"]["bitwise_file"],
+                           errors=" | ".join(report["errors"]))
+            except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+                row["errors"] = str(error)
+            writer.writerow(row)
+            f.flush()
+            failed |= bool(row["errors"])
+    return int(failed)
 
 
 if __name__ == "__main__":
