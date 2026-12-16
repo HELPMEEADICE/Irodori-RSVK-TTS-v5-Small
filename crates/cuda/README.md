@@ -24,11 +24,16 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 ## 精度与优化
 
+- `IRO_CUDA_RF=1` 仅在 SM120 的 BF16 主模型选择参考采样路径，默认关闭。等价于联合启用 `IRO_CUDA_GEMM=bf16text`、`IRO_CUDA_FLASH=k8`、`IRO_CUDA_WELFORD=1`、`IRO_CUDA_GELU=legacy` 和共享层的 `IRO_BF16_DT=1`、`IRO_BATCH_CFG=1`、`IRO_CFG_TABLE=1`。明确指定任一单项参数时以该项为准，包括设为 0。
+
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
 - `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。
 - `IRO_CUDA_GEMM=bf16bias`、`bf16lt`、`bf16ref` 均包含 bf16out 的无偏置投影。对 RF 末端 1280 到 32 维的速度投影，bf16bias 使用 BF16 输出再加偏置。bf16lt 采用 cuBLASLt 默认启发式和偏置尾处理。bf16ref 在 SM120 尝试复现本机 PyTorch 2.10、cuBLAS 12.8 的分段归约和偏置舍入位置。cuBLASLt 只保存一个按行数和设备地址校验的计划，1 MiB 临时空间取自现有工作区。尝试指定算法前用库接口校验支持情况与工作区需求，失败则改用启发式结果。其他架构直接采用启发式。库和 GPU 改变后需要复验。
 - `IRO_CUDA_WELFORD=1` 对 BF16 的 768 维文本 LayerNorm 使用与 [ATen](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L122-L229) 相同的四个 warp 合并顺序。逐线程处理连续四个值，再按 512 元素步长继续。向量化读取和显式乘加保留分组的舍入点。
-- `IRO_MONO7=1` 在 CUDA 上启用 FP32 末端单声道直接卷积。每个线程块从共享内存中读取 22 个输入位置和 672 个权重，计算 16 个输出。保留本机长向量 GEMV 的 512 加 160 分段、16 组顺序求和及偏置顺序，跳过完整 im2col。
+- `IRO_CUDA_GEMM=bf16dit` 继承 bf16ref，并在 SM120 使用实测 DiT 无偏置投影的分段归约配置。`bf16text` 在此基础上还覆盖文本投影。形状区间来自 [probe_dit.py](../../tools/golden/probe_dit.py) 和 [probe_text.py](../../tools/golden/probe_text.py) 的 cuBLASLt 日志。每个已知权重形状只缓存最近一个计划，分段投影至多使用 2 MiB 工作区，和速度投影共用后端已有的临时空间。
+- `IRO_CUDA_GELU=legacy` 使用 CUDA 12.8 对应的 FP32 分段误差函数近似，再按 BF16 舍入。仅用于 BF16 GeGLU。以 60 秒文本第 10 层为例，Wi 输出逐位相同，GeGLU 在索引 212315 首次出现 0.0000152587890625 的偏差。第 12 层开始传到残差输出。本机 CUDA 13.3 的 erff 和 12.8 在近似多项式上有差异，BF16 舍入后仍可出现不同的结果。
+- SM120 默认启用紧凑解码、融合残差和单声道卷积。`IRO_CUDA_DECODE=0` 恢复旧的默认选择，`IRO_COMPACT_TAIL`、`IRO_RESIDUAL7`、`IRO_MONO7` 可分别设为 0 或 1 覆盖。融合残差适用于 96、192、384 通道且主激活不少于 2097152 个元素。第一、二次 Snake 分别合入七点卷积的输入重排和输出偏置处理，1×1 卷积后再一次性累加偏置与残差，保留 FP32 和原加法顺序。
+- FP32 末端单声道直接卷积每个线程块从共享内存中读取 22 个输入位置和 672 个权重，计算 16 个输出。保留本机长向量 GEMV 的 512 加 160 分段、16 组顺序求和及偏置顺序，跳过完整 im2col。
 - SM80 及更新架构可使用 BF16，SM75 混合精度选择 FP16，显式 FP16 也可在更新的 GPU 使用。混合精度权重在 GPU 上打包，激活在关键位置取整后以 FP32 暂存。投影用 16 位输入与权重、32 位累加。FP16 的指数范围小于 BF16，长文本或特殊输入需要额外校验。
 - 参考注意力拆为两次按头批处理的 GEMM 和一次稳定 softmax，按查询分片，保留全部合法键。SM80 及更新架构可设置 IRO_CUDA_FLASH=1，在混合精度下改用内嵌的 64×64 分块 Tensor Core 内核，包含局部掩码与尾块处理。在线 softmax 及概率舍入会产生数值差异。实验选项 IRO_CUDA_FLASH=pv16 会在 BF16 主模型保留 QK 的 BF16 输入，单独把概率和值转换成 FP16 做乘积，以增加概率尾数位。极小概率可能因 FP16 范围下溢，极大的 V 也可能溢出。
 - 默认在图捕获时检查 Map、Norm、RoPE 紧接同长度精度取整的序列。仅当后续命令在原临时数据被读取前完整覆盖该区间，且改写后的输出与输入不重叠时，才将取整合入前一个内核。这样既保留原舍入点，也保留图外可见的缓冲内容。可用 IRO_CUDA_FUSE_ROUND=0 和 IRO_NO_MODULATE=1 分别关闭图内舍入折叠和调制表直接读取。
@@ -63,6 +68,8 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 $env:IRO_CUDA_GEMM = 'bf16ref'
 cargo run --offline --release -p iro-cuda --example velocity -- golden/phase2/outrows
 ~~~
+
+另可将 [probe_gemv.py](../../tools/golden/probe_gemv.py) 导出的 `gelu.f32` 传给 `IRO_CUDA_TEST_GELU`，并设置 `IRO_CUDA_GELU=legacy`。运行 `cargo test --release -p iro-cuda --test ops bf16_gelu -- --ignored`。本机 GPU 在 65280 个有限 BF16 编码及统一映射为零的 256 个非有限编码上，常规执行与图重放均逐位匹配 PyTorch 全表。
 
 RTX 5080 Laptop 上逐一检查 1 到 768 行，PyTorch 在 52 到 532 行间使用算法 21 的 32×32 分块和 BF16 分段归约。日志中的 split 数 8 和 9 对应相同的 192 宽分段，最后一段宽 128。CUDA 13.3 上取相同分段、再将偏置移至 BF16 输出舍入后，354 行共 11328 项的差异从 2779 降为 0。保持库默认算法时差 3791 项。其余行数使用不分段的算法 21 和偏置尾处理。bf16ref 在上述 768 组和另测的 16 组（最多 3000 行）均与 Python 和自身图重放逐位相同。此结果限于该权重、输入和设备。
 

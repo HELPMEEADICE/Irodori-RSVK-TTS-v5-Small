@@ -960,21 +960,31 @@ impl Cuda {
                 // Only the final RF velocity projection has been validated
                 // with BF16 bias added *after* the GEMM epilogue rounds.
                 let rf_bias = bias != 0 && n == 32 && k == 1280;
+                let projector = bias != 0
+                    && matches!((n, k), (512, 768 | 1024) | (1024, 768))
+                    && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
                 let direct = self.bf16_output
                     && bf16
                     && self.mixed
                     && !self.fp16
-                    && (bias == 0 || (rf_bias && (self.bf16_rf_bias || self.velocity.is_some())));
+                    && (bias == 0
+                        || projector
+                        || (rf_bias && (self.bf16_rf_bias || self.velocity.is_some())));
                 let dit =
                     direct && bias == 0 && self.velocity.as_ref().is_some_and(|v| v.dit(m, n, k));
-                let use_lt = direct && rf_bias && self.velocity.is_some() || dit;
+                let use_lt = direct && (rf_bias || projector) && self.velocity.is_some() || dit;
                 let capacity = if dit {
                     lt::DIT_WORKSPACE
                 } else {
                     lt::WORKSPACE
                 };
-                let fused_bias =
-                    use_lt && rf_bias && !self.velocity.as_ref().unwrap().deferred_bias(m);
+                let fused_bias = use_lt
+                    && (projector || rf_bias && !self.velocity.as_ref().unwrap().deferred_bias(m));
+                let bias_bytes = if dit {
+                    0
+                } else {
+                    (2 * n).next_multiple_of(256)
+                };
                 let mut lt_bias = 0;
                 let mut dst = y;
                 let dt = if bf16 {
@@ -984,7 +994,7 @@ impl Cuda {
                         let offset = (xlen * 2).next_multiple_of(256);
                         let used = offset + len * 2;
                         let tmp = self.workspace(if use_lt {
-                            used.next_multiple_of(256) + 256 + capacity
+                            used.next_multiple_of(256) + bias_bytes + capacity
                         } else {
                             used
                         })?;
@@ -1018,7 +1028,13 @@ impl Cuda {
                     if fused_bias {
                         launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
                     }
-                    let name = if dit { "lt_dit" } else { "lt_velocity" };
+                    let name = if dit {
+                        "lt_dit"
+                    } else if projector {
+                        "lt_projector"
+                    } else {
+                        "lt_velocity"
+                    };
                     measure!(self, name, Call::Blas, unsafe {
                         self.velocity.as_mut().unwrap().run(
                             &self.stream,
@@ -1027,7 +1043,7 @@ impl Cuda {
                             x,
                             dst,
                             if dit { 0 } else { lt_bias },
-                            lt_bias + 256,
+                            lt_bias + bias_bytes as u64,
                             capacity,
                         )?;
                     });

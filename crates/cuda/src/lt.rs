@@ -247,7 +247,7 @@ impl Velocity {
         let budget = workspace as u64;
         // Attribute values are copied into the descriptors. The packed bias
         // pointer is checked every time the cached plan is used.
-        let split = self.deferred_bias(rows);
+        let split = n == 32 && self.deferred_bias(rows);
         let algo = unsafe {
             lt::set_matmul_desc_attribute(
                 desc.0,
@@ -279,7 +279,7 @@ impl Velocity {
         };
         let algo = if self.reference {
             use cublasLtMatmulStages_t::*;
-            let config = if bias == 0 {
+            let config = if n != 32 {
                 projection(rows, n, k).unwrap()
             } else {
                 Config {
@@ -308,7 +308,7 @@ impl Velocity {
         })
     }
 
-    /// Caller validates BF16 X[m,k], W[n,k], Y[m,n], an optional 32-element
+    /// Caller validates BF16 X[m,k], W[n,k], Y[m,n], an optional n-element
     /// bias and the specified scratch capacity, live on this stream.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run(
