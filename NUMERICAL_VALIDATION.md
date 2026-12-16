@@ -22,3 +22,13 @@
 同一三句在 Vulkan 1e0245f 实验组合也恢复时长 177.433422，前 20 步一致，生产 WAV 40.712 dB、峰差 0.02829，与追踪 WAV 逐位相同。该组合设置 IRO_VULKAN_SDPA=efficient8，IRO_VULKAN_WELFORD、IRO_VULKAN_TIME、IRO_VULKAN_TEXT_SPLIT、IRO_VULKAN_RF_SPLIT、IRO_VULKAN_MMA_TAIL、IRO_VULKAN_RMS1280、IRO_VULKAN_ROPE、IRO_BF16_DT、IRO_BATCH_CFG、IRO_CFG_TABLE 均为 1。
 
 新增 long.py 采用相同 110 词元、固定 1500 帧，记录 17 项实数张量和 2880000 个 PCM 样本。数值对照关闭 PyTorch 两种 TF32。CUDA bf16ref 与 Python 对照中，IDs、初始噪声逐位相同，文本相对 L2 0.00749，最终 latent 0.27942，波形 SNR 6.013 dB，生产和追踪 WAV 逐位一致但二者均超限。注入同一文本编码后首步速度仍偏差 30116 项，继续定位。
+
+## 60 秒误差链的后续修复
+
+见 [阶段矩阵](benchmarks/phase2-numeric.csv)。CUDA 文本塔的 110 行首层 QKV 有 57/253440 项差异。audit_mma.py 的离线诊断显示，两次交错的 K16 累加能复现先前 Rust 全部结果，单累加器能复现全部 Python 结果。11b3bb1 选择相应 cuBLASLt 配置。随后第 10–12 层发现 6 个 GeGLU 中间值不同，CUDA 12.8 与 13.3 的 erf 近似差异可传播至残差。f326ce7 的 GPU 实验检查 65280 个有限 BF16 编码，非有限输入在测试构造时替换为零。a5b2e5e 校准带偏置的投影后，25 层与文本输出均逐位相同，但条件 KV 仍差 33 和 26 项。6e27245 调整 512 维条件投影后，长句 17 项中的全部非波形检查点、最终 latent 和采集的两层注意力均一致。
+
+Vulkan 的一处文本末端 RMSNorm 差异会扩大为首个条件 K 有 130 项不同。602dfc9 校准后恢复文本一致，699c425 按对应 GEMV 形状选择归约顺序。三句 40 步全部一致。60 秒的七个采样状态、四个速度、最终 latent 与 Python 逐位一致。CUDA 和 Vulkan 的 FP32 波形 SNR 分别 117.237 与 117.671 dB。生产 PCM16 与 Python 的 SNR 分别 98.387 和 98.508 dB，峰差均为一个 PCM 单位，图和逐层 WAV 在各端逐位相同，无削波和接缝异常。60 秒的速度只采集第 0、19、20、39 步，未逐步保存全序列。
+
+在 7.08 秒三句的 Python、CUDA 和 Vulkan 样本中，听到的停顿与语调一致，未察觉爆音或断裂。仅为本次三条样本的主观检查，未进行多人盲听。
+
+Intel 集显设备 1 通过 compute 单测，通用路径 BF16、tile 2048、2 秒同噪声 こんにちは 生成 96000 样本，setup 1299.82 ms，冷请求 18728.10 ms。AMD 未实测。
