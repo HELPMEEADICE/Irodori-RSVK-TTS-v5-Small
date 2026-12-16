@@ -184,7 +184,9 @@ KERNEL layer768(float *y,const float *x,const float *w,int rounding) {
     if(tid<2) {
         float2 a=partial[tid], b=partial[tid+2];
         float d=a.x-b.x;
-        partial[tid]=make_float2(__fmaf_rn(2.f/3.f,a.x,b.x*(1.f/3.f)),
+        // Round the local warp's 2/3 term first. The other warp's 1/3
+        // multiplication is the one fused with that sum.
+        partial[tid]=make_float2(__fmaf_rn(1.f/3.f,b.x,a.x*(2.f/3.f)),
             __fmaf_rn(d*d,256.f/3.f,a.y+b.y));
     }
     __syncthreads();
