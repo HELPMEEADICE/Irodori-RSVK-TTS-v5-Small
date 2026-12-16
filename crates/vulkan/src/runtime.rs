@@ -717,7 +717,7 @@ impl Backend for Vulkan {
                 && rf_output
                 && short_mma
                 && self.adapter.mma
-                && (65..=512).contains(&m);
+                && (52..=532).contains(&m);
             grid.constants[6] = ((self.rf_bias && rf_output) || rf_split) as u32;
             if !self.fp16
                 && self.adapter.mma
