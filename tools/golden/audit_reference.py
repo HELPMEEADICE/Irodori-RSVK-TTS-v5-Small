@@ -37,7 +37,54 @@ def weight_norm(v, g):
     return (g * v) * np.reciprocal(norm), norm
 
 
-def audit_weights(models, samples, output, export):
+def fma(x, y, z):
+    # FP64 approximates FP32 FMA. Double rounding is possible. The independent
+    # reference is the observed device output, never the simulation alone.
+    return (x.astype("d") * y + z).astype("f")
+
+
+def cuda_sin(angle):
+    """CPU simulation of the finite, short reduction path of sinf.
+
+    Coefficients and arithmetic come from sinf(x[i]) compiled with NVRTC
+    12.8.93 for compute_120 without fast math. Reject the slow reduction
+    range. This does not model arbitrary drivers or GLSL implementations.
+    """
+    def bits(word):
+        return np.uint32(word).view(np.float32)
+
+    if not np.all(np.abs(angle) < bits(0x47CE4780)):
+        raise ValueError("outside the simulated CUDA sinf reduction range")
+    q = np.rint(angle * bits(0x3F22F983))
+    z = angle
+    for term in (0xBFC90FDA, 0xB3A22168, 0xA7C234C5):
+        z = fma(q, bits(term), z)
+    square = z * z
+    quadrant = q.astype("i") % 4
+    odd = quadrant % 2 != 0
+    a = np.where(odd, fma(square, bits(0x37CBAC00), bits(0xBAB607ED)), bits(0xB94D4153))
+    b = np.where(odd, bits(0x3D2AAABB), bits(0x3C0885E4))
+    c = np.where(odd, bits(0xBEFFFFFF), bits(0xBE2AAAA8))
+    d = np.where(odd, np.float32(1), z)
+    y = fma(fma(fma(a, square, b), square, c), square * d, d)
+    return np.where(quadrant > 1, -y, y)
+
+
+def audit_snake(x, y, alpha, export=None):
+    """Replay encoder_4 -> encoder_5 using the recorded input of each backend."""
+    x, y = (t.reshape(-1, alpha.size) for t in (x, y))
+    r = np.reciprocal(alpha + np.float32(1e-9))
+    angle = x * alpha
+    sine = cuda_sin(angle)
+    z = fma(r, sine * sine, x)
+    if export:
+        for name, value in (("x", x), ("y", y), ("alpha", alpha), ("cuda_sin", sine), ("rcp", r)):
+            value.tofile(export / f"snake_{name}.f32")
+    return dict(count=y.size, angle_max=float(np.abs(angle).max()), fused=differences(z, y),
+                separate=differences(x + r * (sine * sine), y), max_abs=float(np.abs(z - y).max()))
+
+
+def audit_weights(models, ref, rust, export):
     import torch
 
     root = Path(__file__).resolve().parents[2]
@@ -55,8 +102,9 @@ def audit_weights(models, samples, output, export):
     v, g = params("0")
     baseline, norm = weight_norm(v, g)
     bias = state["encoder.block.0.bias"].numpy()
+    samples = ref["reference"]
     windows = np.lib.stride_tricks.sliding_window_view(np.pad(samples, 3), 7)
-    y = output.reshape(len(samples), 64)
+    y = ref["encoder_0"].reshape(len(samples), 64)
     results = {}
     # Vary only the scale order. Hold convolution input, FMA and bias fixed.
     for name, weights in (("pytorch_order", baseline), ("divide_g_first", v * (g / norm)),
@@ -80,7 +128,12 @@ def audit_weights(models, samples, output, export):
             rows, cols = v.shape
             for key, x in zip("vgy", (v, g, weight_norm(v, g)[0]), strict=True):
                 x.tofile(export / f"weight_{key}_{rows}_{cols}.f32")
-    return results
+    alpha = state["encoder.block.5.alpha"].numpy().reshape(-1)
+    snake = dict(python=audit_snake(ref["encoder_4"], ref["encoder_5"], alpha, export))
+    paths = [rust / f"encoder_{i}.f32" for i in (4, 5)]
+    if all(path.exists() for path in paths):
+        snake["rust"] = audit_snake(*(np.fromfile(path, "<f4") for path in paths), alpha)
+    return dict(encoder_0=results, snake=snake)
 
 
 def audit_loudness(samples, target_db):
@@ -127,7 +180,7 @@ def main():
     p.add_argument("--base", type=Path, required=True, help="full capture.py reference or continuation case")
     p.add_argument("--rust", type=Path, required=True)
     p.add_argument("--out", type=Path)
-    p.add_argument("--models", type=Path, help="also isolate weight normalization against encoder_0")
+    p.add_argument("--models", type=Path, help="also isolate encoder_0 weight normalization and encoder_5 Snake")
     p.add_argument("--export-weights", type=Path, help="new local golden directory for CPU-simulated weights")
     args = p.parse_args()
     m = json.loads((args.base / "manifest.json").read_text("utf8"))
@@ -150,7 +203,8 @@ def main():
             p.error("use a multiple of 200 ms, at least 0.5 seconds")
         samples = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype("f") / 32768.
     ref = {}
-    for name in ("input_audio", "reference", "reference_latent") + (("encoder_0",) if args.models else ()):
+    extra = ("encoder_0", "encoder_4", "encoder_5") if args.models else ()
+    for name in ("input_audio", "reference", "reference_latent") + extra:
         src = args.base / (name + ".f32")
         if digest(src) != m["tensors"][name]["sha256"]:
             p.error(f"corrupt Python capture {name}")
@@ -160,7 +214,7 @@ def main():
     predicted, result = audit_loudness(samples, -16.)
     result["candidate_pcm_differences"] = differences(ref["reference"], predicted)
     if args.models:
-        result["encoder_0"] = audit_weights(args.models, ref["reference"], ref["encoder_0"], args.export_weights)
+        result.update(audit_weights(args.models, ref, args.rust, args.export_weights))
     for name in ("reference", "reference_latent"):
         trace = args.rust / (name + ".f32")
         if name == "reference" and not trace.exists():
