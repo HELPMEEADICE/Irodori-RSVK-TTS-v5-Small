@@ -37,19 +37,19 @@ fn split(n: usize) -> [usize; 2] {
 }
 
 // Measured cuBLASLt OUTPUT_TYPE reductions for the three DiT projection
-// shapes (SM120). The 3680-wide three-way reduction uses 1232+1232+1216
-// despite the logged stage width of 32. Check other sizes independently.
+// shapes (SM120). The 3680-wide reduction aligns to 8 elements even
+// though the logged stage width is 32. Check other sizes independently.
 pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
     let splits = match (m, n, k) {
         (65..=96, 3680, 1280) => 2,
         (97..=128, 1280, 3680) => 6,
         (129..=160, 1280, 3680) => 4,
-        (161..=256, 1280, 3680) => return 1232,
-        (161..=256, 1280, 1280) => 3,
+        (161..=256, 1280, 1280 | 3680) => 3,
         (257..=288, 1280, 1280 | 3680) => 2,
         _ => return 0,
     };
-    k.div_ceil(splits).next_multiple_of(32)
+    k.div_ceil(splits)
+        .next_multiple_of(if k == 3680 { 8 } else { 32 })
 }
 
 pub fn text_interval(m: usize, n: usize, k: usize) -> usize {
@@ -368,10 +368,10 @@ fn dit_interval_boundaries() {
     }
     for (start, end, expected) in [
         (65, 96, [0, 640, 0]),
-        (97, 128, [0, 0, 640]),
-        (129, 160, [0, 0, 928]),
+        (97, 128, [0, 0, 616]),
+        (129, 160, [0, 0, 920]),
         (161, 256, [448, 0, 1232]),
-        (257, 288, [640, 0, 1856]),
+        (257, 288, [640, 0, 1840]),
     ] {
         assert_eq!(intervals(start), expected);
         assert_eq!(intervals(end), expected);

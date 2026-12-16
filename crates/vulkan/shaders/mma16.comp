@@ -24,12 +24,19 @@ void main(){
     coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
     coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> total=accum;
     uint boundary=p[7];
-    for(uint t=0;t<k;t+=16) {
-        coopMatLoad(w,b,(col*k+t)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
+    for(uint t=0;t<k;) {
+        // A 616-element interval ends with eight elements. Suppress
+        // the unused A half and keep the whole B load inside each row.
+        // At the very end, mask the low half instead of reading past K.
+        uint stop=p[7]!=0?min(boundary,k):k;
+        uint start=min(t,k-16);
+        uint next=min(t+16,stop);
+        coopMatLoad(w,b,(col*k+start)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for(uint i=0;i<2;i++){
             uint r=row+i*8+lane/4;
             uint addr=i*64+lane*2;
-            vec4 inputVal=r<m?a[(r*k+t)/4+lane%4]:vec4(0.);
+            uint colA=start+4*(lane%4);
+            vec4 inputVal=r<m && colA>=t && colA<next?a[(r*k+colA)/4]:vec4(0.);
             uvec4 bits=floatBitsToUint(inputVal);
             uvec4 rounded=bits+0x7fffu+((bits>>16)&1u);
             rounded=mix(rounded,uvec4(0x7fc00000u),isnan(inputVal));
@@ -41,7 +48,7 @@ void main(){
         accum=coopMatMulAdd(x,w,accum);
         // Simulate split-K with on-chip partial sums. The last interval
         // may be shorter than the others (1280 = 6*192 + 128).
-        if(p[7]!=0 && (t+16==boundary || t+16==k)) {
+        if(p[7]!=0 && next==stop) {
             boundary+=p[7];
             for(int i=0;i<accum.length();i++) {
                 float value=accum[i];
@@ -52,6 +59,7 @@ void main(){
             }
         }
         subgroupBarrier();
+        t=next;
     }
     if(p[7]!=0) accum=total;
     coopMatStore(accum,T,0,16,gl_CooperativeMatrixLayoutRowMajor);
