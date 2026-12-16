@@ -9,12 +9,14 @@ import re
 
 def capture(args):
     manifest = json.loads((args.trace / "manifest.json").read_text("utf8"))
-    if not (args.kv or args.input) and (manifest["precision"] != "bf16" or manifest.get("rf_mlp") != 0):
+    if not (args.kv or args.input or args.prefix) and (manifest["precision"] != "bf16" or manifest.get("rf_mlp") != 0):
         raise ValueError("expected capture_rf.py --rf-mlp 0, BF16")
     if args.kv and manifest["args"]["precision"] != "bf16":
         raise ValueError("expected BF16 text capture")
     if args.input and manifest.get("precision", manifest.get("args", {}).get("precision")) != "bf16":
         raise ValueError("expected BF16 step capture")
+    if args.prefix and (manifest["precision"] != "bf16" or "prefix_w2_0" not in manifest["tensors"]):
+        raise ValueError("expected a BF16 continuation capture")
     if args.log.exists() or min(args.rows) < 1:
         raise ValueError("choose a new log and positive row counts")
     args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -27,6 +29,24 @@ def capture(args):
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
     with torch.inference_mode(), safe_open(args.models / "Irodori-TTS-v5-Small/model.safetensors",
                                            framework="pt", device="cpu") as model:
+        if args.prefix:
+            for name in ("prefix_encoder.blocks.0.mlp.w2", "prefix_encoder.blocks.0.mlp.w1",
+                         "prefix_encoder.blocks.0.attention.wv", "blocks.0.attention.wv_latent",
+                         "pretrained_text_backbone.backbone.layers.0.attn.Wqkv", "prefix_encoder.in_proj"):
+                w = model.get_tensor(name + ".weight").cuda().bfloat16()
+                bias = model.get_tensor(name + ".bias").cuda().bfloat16() if name.endswith(".in_proj") else None
+                x = torch.ones((max(args.rows), w.shape[1]), device="cuda", dtype=torch.bfloat16)
+                if name.endswith("mlp.w2"):
+                    data = np.fromfile(args.trace / "prefix_swiglu_0.f32", "<f4").reshape(-1, w.shape[1])
+                    x = torch.from_numpy(data).cuda().bfloat16().repeat((max(args.rows) + len(data) - 1) // len(data), 1)
+                for m in args.rows:
+                    y = torch.nn.functional.linear(x[:m], w, bias)
+                    if name.endswith("mlp.w2") and m in (13, 17, 33, 65, 129):
+                        with args.log.with_suffix(f".m{m}.f32").open("xb") as out:
+                            y[:len(data)].float().cpu().numpy().tofile(out)
+                torch.cuda.synchronize()
+                print(name, tuple(w.shape), len(args.rows), flush=True)
+            return
         layers = ("attention.wv_text",) if args.kv else ("attention.wv", "mlp.w1", "mlp.w2")
         for layer in (("in_proj",) if args.input else layers):
             prefix = layer if args.input else "blocks.0." + layer
@@ -75,6 +95,7 @@ if __name__ == "__main__":
     projection = p.add_mutually_exclusive_group()
     projection.add_argument("--kv", action="store_true", help="sweep the text-to-KV projection using a BF16 capture")
     projection.add_argument("--input", metavar="STEP", help="sweep in_proj using a captured state such as step_11")
+    projection.add_argument("--prefix", action="store_true", help="sweep six continuation and text projection shapes")
     p.add_argument("--rows", nargs="+", type=int, default=[*range(1, 769), 1000, 1125, 1500, 2250, 3000])
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--trace", type=Path, help="capture_rf.py --rf-mlp 0 directory for GPU sweep")

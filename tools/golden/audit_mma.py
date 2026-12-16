@@ -37,11 +37,56 @@ def simulate(x, w, row, col, group, lanes, bias=None):
     return bf16(z if bias is None else z + bias[col])
 
 
+def audit_prefix(args, model):
+    m = json.loads((args.golden / "manifest.json").read_text("utf8"))
+    if m["precision"] != "bf16":
+        raise ValueError("expected BF16 continuation trace")
+
+    def read(name, width):
+        key = "prefix_" + name + "_0"
+        values = np.fromfile(args.golden / (key + ".f32"), "<f4")
+        if hashlib.sha256(values).hexdigest() != m["tensors"][key]["sha256"]:
+            raise ValueError(f"corrupt {key}")
+        return values.reshape(-1, width)
+
+    for layer in (("w2",) if args.w2 else ("w1", "w3", "w2")):
+        key = f"prefix_encoder.blocks.0.mlp.{layer}.weight"
+        w = model.get_tensor(key).bfloat16().float().numpy()
+        n, k = w.shape
+        x = read("swiglu" if layer == "w2" else "mlp_norm", k)
+        if args.w2:
+            expected = np.fromfile(args.w2, "<f4").reshape(-1, n)
+            x = x[:len(expected)]
+        else:
+            expected = read(layer, n)
+        if (not len(x) or len(x) != len(expected) or not np.isfinite(expected).all()
+                or np.any(expected.view(np.uint32) & 0xffff)):
+            raise ValueError("expected one BF16 output row per input row")
+        row, col = np.divmod(np.arange(expected.size), n)
+        errors = {}
+        for width in (args.widths if layer == "w2" else [0]):
+            partial = np.zeros(len(row), dtype="f")
+            step = width or k
+            for start in range(0, k, step):
+                part = slice(start, start + step)
+                partial += simulate(x[:, part], w[:, part], row, col, 16, 1)
+            errors[width] = int(np.count_nonzero(bf16(partial).view(np.uint32) != expected.ravel().view(np.uint32)))
+        print(layer, expected.size, "items, differences by K interval", errors)
+        if args.export_weights:
+            with (args.golden / f"prefix_{layer}_weight_0.f32").open("xb") as out:
+                w.tofile(out)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models", type=Path, default=Path("models"))
     p.add_argument("--golden", type=Path, required=True)
-    p.add_argument("--rust", type=Path, required=True)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--rust", type=Path)
+    mode.add_argument("--prefix", action="store_true", help="audit prefix MLP instead of comparing a Rust trace")
+    p.add_argument("--widths", type=int, nargs="+", default=(0, 256), help="W2 split intervals, 0 for unsplit")
+    p.add_argument("--w2", type=Path, help="audit alternative W2 output from probe_dit.py --prefix")
+    p.add_argument("--export-weights", action="store_true", help="write W1/W2/W3 fixtures for GPU tests")
     p.add_argument("--input", default="text_attn_norm_0")
     p.add_argument("--input-root", type=Path, help="separate directory containing the Python input")
     p.add_argument("--output", default="text_qkv_0")
@@ -49,8 +94,14 @@ def main():
     p.add_argument("--bias", help="optional BF16 bias added in FP32 after the projection")
     p.add_argument("--all", action="store_true", help="include equal outputs as a separate cross-check")
     args = p.parse_args()
+    if any(x < 0 or x % 16 for x in args.widths) or ((args.w2 or args.export_weights) and not args.prefix):
+        p.error("use nonnegative multiples of 16 for widths and --prefix for W2 or export")
+    if args.export_weights and args.golden.resolve().is_relative_to(args.models.resolve()):
+        p.error("export only outside the model tree")
     from safetensors import safe_open
     with safe_open(args.models / "Irodori-TTS-v5-Small/model.safetensors", framework="pt", device="cpu") as model:
+        if args.prefix:
+            return audit_prefix(args, model)
         w = model.get_tensor(args.weight).bfloat16().float().numpy()
         b = model.get_tensor(args.bias).bfloat16().float().numpy() if args.bias else None
     n, k = w.shape

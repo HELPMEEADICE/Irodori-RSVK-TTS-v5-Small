@@ -360,3 +360,14 @@ $env:IRO_TRACE_FILTER = $names -join ","
 ~~~
 
 `audit_masks.py` 只在 CPU 上检查。启用 `--injected` 会核对 37 份注入文件哈希与日志。磁盘上的 Q/K/V 是注入前快照。只注入前缀时省去 `--injected`，仅输入完全一致的层可用于算子归因。旧 Vulkan 使用 `--expect compact`，验证保留真实掩码位置的候选用 `--expect dense`。与 Python 复算相比，原始位置的 12 层共 737,280 项全部相同，去掉第 54 至 63 列后差 14,390 项，其中首层差 1,192 项。逐层回灌后旧 Vulkan 与紧排结果全部一致。只回灌前缀时首层 Q/K/V 全等，第 1 至 11 层已受前序漂移影响。该实验只覆盖本次续写第 0 步主分支，不能代替无注入的完整音频验收。
+
+### 前缀编码器的 1996 维投影
+
+~~~powershell
+& $py -B -X utf8 tools/golden/audit_mma.py --golden $rf --models "$ref/models" --prefix
+& $py -B -X utf8 tools/golden/probe_dit.py --trace $rf --models "$ref/models" --prefix --rows @(1..160) --log golden/phase2/prefix-rows.log
+& $py -B -X utf8 tools/golden/probe_dit.py --log golden/phase2/prefix-rows.log --csv golden/phase2/prefix-rows.csv
+& $py -B -X utf8 tools/golden/audit_mma.py --golden $rf --models "$ref/models" --prefix --w2 golden/phase2/prefix-rows.m17.f32 --widths 0 400 416 448 512
+~~~
+
+仅第二条命令使用 GPU。第一条命令可选 `--export-weights`，将三个 BF16 权重展开为 FP32 小端测试文件，仅存于本地 Golden 下。首层实测 M=13，W1 和 W3 均以 K16、单一累加器复现 25,948 个元素。W2 的 9,984 个元素中，沿 K 不分段时差 3,045 项，每 256 项把部分和舍入 BF16、FP32 合计后再舍入时全等。独立的 960 次调度日志中，K=1996、N=768 的 M=2–16、17–128、129–160 行分别由算法 23 分为 8、5、3 路；反向形状为算法 23 不分段。分段数本身不能证明切点，其他行数需用对应输出复算。行数扫描的 W2 重复使用首层输入，其余五种形状使用常量输入。该扫描不测推理性能。
