@@ -176,9 +176,11 @@ fn drain(ws: &mut Socket, input: &mut Input) -> Result<()> {
     loop {
         match ws.read()? {
             Message::Text(data) => {
-                input.accept(serde_json::from_str(&data)?)?;
-                if input.cancelled {
-                    return Ok(());
+                // Even after cancellation, consume the pong to our ping.
+                // Dropping the socket with unread bytes can reset TCP on
+                // Windows before response.done reaches the client.
+                if !input.cancelled {
+                    input.accept(serde_json::from_str(&data)?)?;
                 }
             }
             Message::Pong(bytes) if bytes.as_ref() == token => return Ok(()),

@@ -1,0 +1,53 @@
+"""Test one private native server, with no inherited Python/CUDA toolkit PATH."""
+import argparse
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+import requests
+
+p = argparse.ArgumentParser()
+p.add_argument("--exe", type=Path, default=Path("dist/irodori-both/irodori.exe"))
+p.add_argument("--backend", choices=["cuda", "vulkan"], required=True)
+p.add_argument("--matrix", action="store_true")
+p.add_argument("--source", default="golden/fp32/audio.wav")
+args = p.parse_args()
+env = os.environ.copy()
+env["PATH"] = os.pathsep.join([os.path.join(env["WINDIR"], "System32"), env["WINDIR"]])
+for key in list(env):
+    if key.startswith(("IRO", "CUDA", "VK_", "VULKAN")):
+        del env[key]
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    address = "127.0.0.1:%d" % s.getsockname()[1]
+url = "http://" + address
+exe = args.exe.resolve()
+client = requests.Session()
+client.trust_env = False
+proc = subprocess.Popen([exe, "serve", "--backend", args.backend, "--bind", address],
+                        env=env, cwd=exe.parent)
+try:
+    for _ in range(240):
+        if proc.poll() is not None:
+            raise RuntimeError("Server terminated unexpectedly")
+        try:
+            health = client.get(url + "/healthz", timeout=2).json()
+            assert health["backend"] == args.backend
+            break
+        except requests.ConnectionError:
+            time.sleep(0.25)
+    else:
+        raise TimeoutError("Startup timeout")
+    def run(script, *options):
+        subprocess.run([sys.executable, "-B", Path(__file__).with_name(script),
+                        "--url", url, *options], check=True)
+    run("check.py", "--repeat", "3")
+    if args.matrix:
+        run("cases.py", "--source", args.source, "--out", "golden/api-" + args.backend)
+finally:
+    if proc.poll() is None:
+        client.post(url + "/control", json={"command": "exit"}, timeout=10).raise_for_status()
+        assert proc.wait(timeout=30) == 0
+print("Server shutdown OK")

@@ -17,7 +17,15 @@ try {
     if ($LASTEXITCODE -ne 0) {throw "cargo build failed with $LASTEXITCODE"}
     $dest="dist/irodori-$Backend"
     New-Item -ItemType Directory -Force $dest,"$dest/licenses","$dest/voices" | Out-Null
-    Copy-Item -LiteralPath target/release/irodori.exe,config.yaml,README.md,models-lock.json -Destination $dest
+    $files=@("README.md","PROGRESS.md","ARCHITECTURE.md","PERFORMANCE.md","models-lock.json",
+             "crates/cuda/README.md","crates/vulkan/README.md","tools/verify-models.ps1",
+             "tools/golden/README.md","benchmarks/results.csv","benchmarks/accuracy.csv","benchmarks/replay.csv")
+    foreach($item in $files) {
+        New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
+        Copy-Item -LiteralPath $item -Destination "$dest/$item"
+    }
+    Copy-Item -LiteralPath target/release/irodori.exe -Destination $dest
+    if(!(Test-Path "$dest/config.yaml")){ Copy-Item -LiteralPath config.yaml -Destination $dest }
     Copy-Item -Path licenses/*.txt -Destination "$dest/licenses/"
     if ($Backend -ne 'vulkan') {
         $bin=Join-Path $env:CUDA_PATH "bin/x64"
@@ -34,8 +42,22 @@ try {
     }
     if($Zip) {
         # Package only program files and notices, never voices or model data.
-        $entries=Get-ChildItem -LiteralPath $dest|Where-Object { $_.Name -in @('irodori.exe','config.yaml','README.md','licenses','models-lock.json','cublas64_13.dll','cublasLt64_13.dll') -or $_.Name -match '^start-(auto|cuda|vulkan)\.cmd$' }
-        Compress-Archive -LiteralPath $entries.FullName -DestinationPath "$dest-win64.zip" -CompressionLevel Optimal -Force
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $entries=$files+@("irodori.exe","config.yaml","licenses/Irodori-MIT.txt","licenses/dacvae.txt")
+        if ($Backend -ne 'vulkan') {
+            $entries+=@("cublas64_13.dll","cublasLt64_13.dll","licenses/CUDA-LICENSE.txt","licenses/CUDA-EULA.txt")
+        }
+        foreach($mode in $options){ $entries+="start-$mode.cmd" }
+        $stream=[IO.File]::Create((Join-Path (Get-Location).Path "$dest-win64.zip"))
+        try {
+            $archive=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach($item in $entries) {
+                    $source=if($item -eq "config.yaml"){"config.yaml"}else{"$dest/$item"}
+                    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Resolve-Path $source).Path,$item) | Out-Null
+                }
+            } finally { $archive.Dispose() }
+        } finally { $stream.Dispose() }
     }
     if ($ModelSource) {
         $src=(Resolve-Path -LiteralPath $ModelSource).Path

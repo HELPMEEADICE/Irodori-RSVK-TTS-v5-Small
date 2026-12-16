@@ -35,7 +35,7 @@ def check_pcm(data):
 
 def check_wav(data, rate=48000):
     with wave.open(io.BytesIO(data), "rb") as f:
-        assert (f.getframerate(), f.getnchannels(), f.getsamplewidth()) == (rate, 1, 2)
+        assert (f.getframerate(), f.getnchannels(), f.getsampwidth()) == (rate, 1, 2)
         return check_pcm(f.readframes(f.getnframes()))
 
 
@@ -120,7 +120,7 @@ def run():
         check_wav(buf[4:4 + size])
         buf = buf[4 + size:]
     assert not buf
-    for case in ("finish", "idle", "cancel", "oversize"):
+    for case in ("finish", "idle", "cancel", "cancel", "cancel", "oversize"):
         websocket_case(case)
         print("WebSocket", case, "passed")
     end = call("/healthz").json()
