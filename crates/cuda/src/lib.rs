@@ -134,6 +134,19 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         },
     )
     .context("NVRTC compile ops.cu")?;
+    #[cfg(embedded_sm120)]
+    let module =
+        if (major, minor) == (12, 0) && std::env::var("IRO_CUDA_CUBIN").as_deref() != Ok("0") {
+            let image = include_bytes!(concat!(env!("OUT_DIR"), "/sm_120.cubin"));
+            ctx.load_module(nvrtc::Ptx::from_binary(image.to_vec()))
+                .or_else(|err| {
+                    eprintln!("CUDA sm_120 image unavailable ({err}), using PTX");
+                    ctx.load_module(ptx)
+                })?
+        } else {
+            ctx.load_module(ptx)?
+        };
+    #[cfg(not(embedded_sm120))]
     let module = ctx.load_module(ptx)?;
     let mut f = HashMap::new();
     for name in [

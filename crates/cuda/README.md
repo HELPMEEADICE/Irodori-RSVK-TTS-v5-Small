@@ -12,6 +12,10 @@ cargo build --release --no-default-features --features cuda
 cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 ~~~
 
+发行版默认只嵌入 PTX。若构建时同时设置 `IRO_CUDA_EMBED_SM120=1` 和 `IRO_CUDA_EMBED_PTX=1`，构建脚本会额外调用 Toolkit 的 ptxas，将同一份 compute_80 PTX 编译为 SM120 原生镜像。仅计算能力 12.0 的设备优先尝试该镜像。编译或加载失败时使用原有 PTX，运行时设置 `IRO_CUDA_CUBIN=0` 可强制走 PTX。其他计算能力不受影响。
+
+原型基于 9109bdc，RTX 5080 Laptop，CUDA 13.3。以同一可执行文件顺序测试 PTX、原生、原生、PTX，每组为两个新进程，组间使用独立的空 `CUDA_CACHE_PATH`。组内首进程的模块加载及内核符号查找依次为 1279.424、3.027、2.664、1309.596 ms，再启动为 5.980、2.841、2.458、5.311 ms。8 次 1 秒 BF16、40 步输出的 FP32 与 PCM16 文件哈希分别一致。该项只说明本项目 CUDA 模块的初始化成本。独立缓存同时影响驱动及库，不能用这组进程总耗时代表日常推理。
+
 测试需要显卡，nvrtc_build 单测总需要 NVRTC。显卡测试建议 SM80 或更新。可设置 IRO_CUDA_TEST_NOISE 指向参考程序使用 seed 42、50 帧、FP32 生成的 noise.f32，进行全量逐位比较。若设置 IRO_CUDA_PROFILE=1，conv 和 projections 测试会额外用长句形状测量一组重复调用的同步平均时间。
 
 ## 算子分析
