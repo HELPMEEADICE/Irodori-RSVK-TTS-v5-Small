@@ -7,6 +7,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import statistics
 import time
 import wave
@@ -19,7 +20,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--url", default="http://127.0.0.1:9880")
 parser.add_argument("--timeout", type=int, default=120)
 parser.add_argument("--repeat", type=int, default=3)
+parser.add_argument("--warmup", type=int, default=1)
 args = parser.parse_args()
+if args.warmup < 0 or args.repeat < 1:
+    parser.error("expected nonnegative warmup and positive repeat")
 base = args.url.rstrip("/")
 http = requests.Session()
 http.trust_env = False
@@ -87,19 +91,26 @@ def run():
     call("/", expected=400, json=dict(text=""))
 
     times = []
-    for i in range(args.repeat + 1):
+    for i in range(args.repeat + args.warmup):
         t = time.perf_counter()
         r = call("/v1/irodori/synthesize", json=dict(
             text=phrase, seconds=2, seed=42, num_steps=40, trim_tail=False))
         elapsed = 1000 * (time.perf_counter() - t)
         assert check_wav(r.content) == 96000
         assert json.loads(r.headers["X-TTS-Stats"])["steps"] == 40
-        if i:
+        if i >= args.warmup:
             times.append(elapsed)
-        else:
+        if i == 0:
             print(f"first HTTP request {elapsed:.2f} ms")
     if times:
         print(f"warm HTTP median of {len(times)} = {statistics.median(times):.2f} ms")
+        ordered = sorted(times)
+        print(json.dumps(dict(endpoint="/v1/irodori/synthesize", units="ms",
+                              warmup=args.warmup, requests=len(times), seconds=2,
+                              p50=statistics.median(times), mean=statistics.mean(times),
+                              p95=ordered[math.ceil(.95 * len(times)) - 1],
+                              p99=ordered[math.ceil(.99 * len(times)) - 1],
+                              minimum=min(times), maximum=max(times), std=statistics.pstdev(times))))
 
     legacy = call(speech, json=dict(text=phrase, seed=42)).json()
     pcm_wav = call("/v1/audio/" + legacy["output"]["audio"]["id"])

@@ -12,6 +12,8 @@ p = argparse.ArgumentParser()
 p.add_argument("--exe", type=Path, default=Path("dist/irodori-both/irodori.exe"))
 p.add_argument("--backend", choices=["cuda", "vulkan"], required=True)
 p.add_argument("--matrix", action="store_true")
+p.add_argument("--repeat", type=int, default=3)
+p.add_argument("--warmup", type=int, default=1)
 p.add_argument("--source", default="golden/fp32/audio.wav")
 args = p.parse_args()
 env = os.environ.copy()
@@ -43,7 +45,7 @@ try:
     def run(script, *options):
         subprocess.run([sys.executable, "-B", Path(__file__).with_name(script),
                         "--url", url, *options], check=True)
-    run("check.py", "--repeat", "3")
+    run("check.py", "--repeat", str(args.repeat), "--warmup", str(args.warmup))
     if args.matrix:
         run("cases.py", "--source", args.source, "--out", "golden/api-" + args.backend)
 finally:
