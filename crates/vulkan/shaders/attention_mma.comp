@@ -144,7 +144,13 @@ void main() {
     subgroupBarrier();
     [[unroll]] for(uint r=0;r<2;r++) {
         uint row=base+g+8*r;
-        float inv=den[r]>0.?1./den[r]:0.;
+        // A Vulkan FP32 reciprocal can be approximate. Correct its residual
+        // with explicit FMAs before multiplying by the PV accumulator.
+        precise float inv=den[r]>0.?1./den[r]:0.;
+        if(splitK){
+            precise float error=fma(-den[r],inv,1.);
+            inv=fma(error,inv,inv);
+        }
         [[unroll]] for(uint j=0;j<8;j++) {
             uint z=8*j+2*c;
             vec2 outVal=vec2(S[row*64+z],S[row*64+z+1])*inv;
