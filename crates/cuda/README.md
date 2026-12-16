@@ -24,7 +24,8 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 ## 精度与优化
 
-- `IRO_CUDA_RF=1` 仅在 SM120 的 BF16 主模型选择参考采样路径，默认关闭。等价于联合启用 `IRO_CUDA_GEMM=bf16text`、`IRO_CUDA_FLASH=k8`、`IRO_CUDA_WELFORD=1`、`IRO_CUDA_GELU=legacy` 和共享层的 `IRO_BF16_DT=1`、`IRO_BATCH_CFG=1`、`IRO_CFG_TABLE=1`。明确指定任一单项参数时以该项为准，包括设为 0。
+- SM120 的 BF16 主模型默认启用参考采样路径，等价于联合启用 `IRO_CUDA_GEMM=bf16text`、`IRO_CUDA_FLASH=k8`、`IRO_CUDA_WELFORD=1`、`IRO_CUDA_GELU=legacy`、`IRO_CUDA_MLP=1` 和共享层的 `IRO_BF16_DT=1`、`IRO_BATCH_CFG=1`、`IRO_CFG_TABLE=1`。设置 `IRO_CUDA_RF=0` 恢复旧的默认采样选择。明确指定任一单项参数时以该项为准，包括设为 0。未指定 GEMM 且无法初始化 cuBLASLt 时回退到原 CUDA 采样路径。
+- 打包 MLP 在 1024 至 3000 行时复用 BF16 输入、门控分支和上投影三块工作区。3000 行需要 51840000 字节，计入既有工作区。先将 SiLU 舍入到 BF16，再将逐元素乘积舍入为 BF16，直接交给下投影。GPU 回放中复用相同地址。RTX 5080 Laptop 上 1500 和 3000 行独立测试分别由 1.0272、1.9982 ms 降至 0.8650、1.5436 ms，预热 5 次，50 次重放后同步取均值，常规执行和重放输出均逐位相同。
 
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
 - `IRO_CUDA_GEMM=bf16out` 仅在 BF16 主模型无偏置投影尝试直接由 cuBLAS 输出 BF16，再由 GPU 展开为 FP32。输入保留在同一个工作区前部以便复用，输出单独占用按 256 字节对齐的后部。cuBLAS 计算类型仍为 CUBLAS_COMPUTE_32F，但算法选择与中间归约可能受输出类型影响。有偏置层保留先加偏置再舍入的顺序。该开关不改变 FP32 DACVAE。

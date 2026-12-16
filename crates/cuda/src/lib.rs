@@ -176,12 +176,30 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             f.insert(name, module.load_function(name)?);
         }
     }
-    let reference = (major, minor) == (12, 0) && std::env::var("IRO_CUDA_RF").as_deref() == Ok("1");
-    let gemm = std::env::var("IRO_CUDA_GEMM");
-    let gemm = gemm
+    let sm120 = (major, minor) == (12, 0);
+    let mut reference = sm120 && std::env::var("IRO_CUDA_RF").as_deref() != Ok("0");
+    let configured = std::env::var("IRO_CUDA_GEMM");
+    let mut gemm = configured
         .as_deref()
         .ok()
         .or_else(|| reference.then_some("bf16text"));
+    let velocity = match gemm {
+        Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => {
+            match lt::Velocity::new(sm120 && mode != "bf16lt", mode) {
+                Ok(lt) => Some(lt),
+                Err(err) if configured.is_err() => {
+                    // Installing the optional dispatch as the default must
+                    // not make an existing cuBLAS-only setup unusable.
+                    eprintln!("cuBLASLt unavailable ({err:#}), using standard CUDA sampling");
+                    reference = false;
+                    gemm = None;
+                    None
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        _ => None,
+    };
     let flash = std::env::var("IRO_CUDA_FLASH");
     Ok(Box::new(Cuda {
         profile: Profile::open(&stream),
@@ -197,20 +215,14 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             gemm,
             Some("bf16out" | "bf16bias" | "bf16lt" | "bf16ref" | "bf16dit" | "bf16text")
         ),
-        velocity: match gemm {
-            Some(mode @ ("bf16lt" | "bf16ref" | "bf16dit" | "bf16text")) => Some(
-                lt::Velocity::new((major, minor) == (12, 0) && mode != "bf16lt", mode)?,
-            ),
-            _ => None,
-        },
+        velocity,
         bf16_rf_bias: gemm == Some("bf16bias"),
         reference,
         welford: std::env::var("IRO_CUDA_WELFORD").ok().map(|v| v == "1"),
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
-        sm120: (major, minor) == (12, 0),
-        fast_decode: (major, minor) == (12, 0)
-            && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        sm120,
+        fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
@@ -811,6 +823,9 @@ impl Backend for Cuda {
     }
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
+    }
+    fn prefer_packed_mlp(&self) -> bool {
+        self.reference_schedule() && self.bf16_output
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
         if !(self.sm120

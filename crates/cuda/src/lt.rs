@@ -278,7 +278,13 @@ impl Velocity {
                 from_ref(&budget).cast(),
                 size_of_val(&budget),
             )?;
-            lt::get_matmul_algo_heuristic(self.handle.0, desc.0, w.0, x.0, y.0, y.0, pref.0)?.algo
+            let heuristic =
+                lt::get_matmul_algo_heuristic(self.handle.0, desc.0, w.0, x.0, y.0, y.0, pref.0)?;
+            ensure!(
+                heuristic.workspaceSize <= workspace,
+                "cuBLASLt heuristic exceeded workspace budget"
+            );
+            heuristic.algo
         };
         let algo = if self.reference {
             use cublasLtMatmulStages_t::*;
