@@ -184,13 +184,27 @@ impl Device {
         }
         let a = self.linear(x, &format!("{p}.mlp.w1"))?;
         let b = self.linear(x, &format!("{p}.mlp.w3"))?;
+        let detail = self.trace.is_some()
+            && p == "prefix_encoder.blocks.0"
+            && std::env::var_os("IRO_TRACE_PREFIX").is_some();
+        if detail {
+            self.dump("prefix_w1_0", &a)?;
+            self.dump("prefix_w3_0", &b)?;
+        }
         let h = self.measured("swiglu", || {
             self.round(self.map(&a, 3, Some(&b), None, 1.)?)
         })?;
         if self.early_release {
             drop((a, b));
         }
-        self.linear(&h, &format!("{p}.mlp.w2"))
+        if detail {
+            self.dump("prefix_swiglu_0", &h)?;
+        }
+        let y = self.linear(&h, &format!("{p}.mlp.w2"))?;
+        if detail {
+            self.dump("prefix_w2_0", &y)?;
+        }
+        Ok(y)
     }
     pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {
         let p = format!("{name}_encoder");
@@ -200,13 +214,25 @@ impl Device {
             self.cat(&[z, &self.put(&vec![0f32; (4 - z.rows % 4) * 32], 32)?])?
         };
         let mut x = self.linear(&z.shape(z.rows / 4, 128), &format!("{p}.in_proj"))?;
+        let detail = self.trace.is_some()
+            && name == "prefix"
+            && std::env::var_os("IRO_TRACE_PREFIX").is_some();
+        if detail {
+            self.dump("prefix_in_proj", &x)?;
+        }
         x = self.round(self.map(&x, 10, None, None, 1. / 6.)?)?;
         for i in 0..8 {
             let k = format!("{p}.blocks.{i}");
             let h = self.norm(&x, &format!("{k}.attention_norm"), false)?;
             let a = self.joint(&h, &format!("{k}.attention"), &[], &[], 0, None)?;
+            if detail && i == 0 {
+                self.dump("prefix_attention_0", &a)?;
+            }
             x = self.add(&x, &a)?;
             let h = self.norm(&x, &format!("{k}.mlp_norm"), false)?;
+            if detail && i == 0 {
+                self.dump("prefix_mlp_norm_0", &h)?;
+            }
             x = self.add(&x, &self.mlp(&h, &k)?)?;
             self.dump(&format!("{name}_{i}"), &x)?;
         }
