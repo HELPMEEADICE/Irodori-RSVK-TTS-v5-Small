@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, CONV96, EFFICIENT, FMA_MLP, MONO, NORM64, SHADERS, SHUFFLE},
+    dispatch::{Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -271,6 +271,9 @@ impl Vulkan {
                 || (i == EFFICIENT && !self.efficient)
                 || (i == MONO && std::env::var("IRO_MONO7").as_deref() != Ok("1"))
                 || (i == CONV96 && std::env::var("IRO_VULKAN_CONV96").as_deref() != Ok("1"))
+                || (i == LAYER768
+                    && (!self.adapter.shuffle
+                        || std::env::var("IRO_VULKAN_WELFORD").as_deref() != Ok("1")))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
@@ -280,8 +283,10 @@ impl Vulkan {
             match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
-                    if matches!(i, SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO | CONV96)
-                        || i == SHADERS.len() =>
+                    if matches!(
+                        i,
+                        SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO | CONV96 | LAYER768
+                    ) || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
                     match i {
@@ -289,7 +294,7 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 => {}
+                        MONO | CONV96 | LAYER768 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -636,6 +641,22 @@ impl Backend for Vulkan {
         }
         let mut grid = Grid::for_op(op, bytes)?;
         grid.constants[9] = self.fp16 as u32;
+        if self.pipelines[LAYER768] != vk::Pipeline::null()
+            && self.round_linear
+            && !self.fp16
+            && b != 0
+            && matches!(
+                op,
+                Op::Norm {
+                    d: 768,
+                    layer: true,
+                    groups: 1,
+                    ..
+                }
+            )
+        {
+            grid.shader = LAYER768;
+        }
         if self.norm64
             && b != 0
             && matches!(

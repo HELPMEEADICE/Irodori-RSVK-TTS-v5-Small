@@ -7,7 +7,8 @@ pub const FMA_MLP: usize = 8;
 pub const EFFICIENT: usize = 9;
 pub const MONO: usize = 10;
 pub const CONV96: usize = 11;
-pub const SHADERS: [&[u8]; 12] = [
+pub const LAYER768: usize = 12;
+pub const SHADERS: [&[u8]; 13] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -20,6 +21,7 @@ pub const SHADERS: [&[u8]; 12] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/mono.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv96.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/layer768.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

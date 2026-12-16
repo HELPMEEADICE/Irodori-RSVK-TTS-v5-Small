@@ -60,6 +60,10 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `IRO_MONO7=1` 对 DACVAE 最后的 96→1 声道七点 FP32 卷积启用直接计算。四个相邻输出共享十行输入，累加顺序和 32 线程归约树均与 im2col 加 GEMV 一致，原始时间维边缘补零，不分配展开张量。运行 `cargo test --offline --release -p iro-vulkan --test conv7 mono -- --ignored --nocapture` 进行逐位核验和交替计时。
 
+## 文本 LayerNorm 实验
+
+`IRO_VULKAN_WELFORD=1` 在 NVIDIA 的 32 线程子组上为 BF16 文本塔的 768 维 LayerNorm 使用 Welford 方差计算。每个工作组的四个子组分别处理 256、256、128、128 个通道，按 0+2、1+3 后再合并的顺序计算整行的统计量。改变浮点运算顺序，需单独验证文本和时长。
+
 ## BF16 分块注意力实验
 
 `IRO_VULKAN_SDPA=efficient` 为 BF16 主模型启用 64×64 在线 softmax，要求 NVIDIA、32 线程子组 shuffle、16×16×16 BF16 协作矩阵和至少 41216 字节共享内存。QK 与 PV 采用 FP32 累积，按 log₂ 单位缩放分数，按两组 32 列归约分母，未归一化的概率舍入至 BF16。局部窗口和末块使用相同掩码逻辑。FP16、FP32 或不支持的设备沿用先前路径。

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// ModernBERT LayerNorm, four subgroups per row. Lanes in subgroups
+// 0 and 1 reduce eight channels, the others reduce four.
+layout(local_size_x=128) in;
+shared vec2 stats[4];
+const float recip[8]=float[8](1.,.5,1./3.,.25,.2,1./6.,1./7.,.125);
+void main() {
+    uint row=groupId();
+    if(row>=p[0]) return;
+    uint warp=gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint tid=warp*32+lane,base=row*768+4*tid;
+    precise float mean=0.,m2=0.;
+    [[unroll]] for(uint i=0;i<8;i++) {
+        if(i>=4 && warp>=2) break;
+        float x=a[base+512*(i/4)+i%4];
+        precise float delta=x-mean;
+        mean=fma(delta,recip[i],mean);
+        m2=fma(delta,x-mean,m2);
+    }
+    [[unroll]] for(uint dist=16;dist>0;dist>>=1){
+        vec2 other=subgroupShuffle(vec2(mean,m2),min(lane+dist,31u));
+        precise float delta=mean-other.x;
+        m2=fma(delta*delta,(warp<2?64.:32.)/float(dist),m2+other.y);
+        mean=(mean+other.x)*.5;
+    }
+    if(lane==0)stats[warp]=vec2(mean,m2);
+    barrier();
+    if(tid<2){
+        vec2 u=stats[tid],v=stats[tid+2];
+        precise float delta=u.x-v.x;
+        precise float mu=fma(2./3.,u.x,v.x*(1./3.));
+        precise float sum=fma(delta*delta,256./3.,u.y+v.y);
+        stats[tid]=vec2(mu,sum);
+    }
+    barrier();
+    vec2 u=stats[0],v=stats[1];
+    precise float mu=(u.x+v.x)*.5;
+    precise float delta=u.x-v.x;
+    precise float sum=fma(delta*delta,192.,u.y+v.y);
+    // Match a full-precision FP32 division by a non-power-of-two width.
+    precise float estimate=sum*(1./768.);
+    precise float variance=fma(fma(-estimate,768.,sum),1./768.,estimate);
+    precise float inv=inversesqrt(variance+1e-5);
+    [[unroll]] for(uint j=0;j<8;j++) {
+        if(j>=4 && warp>=2) break;
+        uint i=512*(j/4)+j%4;
+        precise float normalized=((a[base+i]-mu)*inv)*b[4*tid+i];
+        emitValue(base+i,normalized);
+    }
+}
