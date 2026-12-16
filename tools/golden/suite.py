@@ -90,17 +90,17 @@ def required(case):
     return keys
 
 
-def compare(case, ref, dst, replay=False, backend=None):
-    limits = LIMITS["bf16" if case == "bf16" else "fp32"]
+def compare(case, ref, dst, replay=False, backend=None, *, dtype=None, keys=None):
+    dtype = dtype or ("bf16" if case == "bf16" else "fp32")
+    limits = LIMITS[dtype]
     pairs, errors = {}, []
-    files = [(ref / (k + ".f32"), dst / (k + ".f32")) for k in sorted(required(case))]
+    files = [(ref / (k + ".f32"), dst / (k + ".f32")) for k in sorted(required(case) if keys is None else keys)]
     files.append((ref / "audio.wav", dst / "audio.wav"))
     if replay:
         files.append((ref / "audio.wav", dst / "replay.wav"))
     if backend:
         for name in (["stats.json", "replay-stats.json"] if replay else ["stats.json"]):
             stats = json.loads((dst / name).read_text("utf8"))
-            dtype = "bf16" if case == "bf16" else "fp32"
             if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
                 stats["last"]["steps"], stats["last"]["seed"]) != (backend, dtype, "fp32", 48000, STEPS, SEED):
                 errors.append(name + ": backend, dtype, codec, sample rate, steps or seed mismatch")
@@ -162,9 +162,9 @@ def verify(ref, case):
         raise RuntimeError(f"corrupt golden {case}/audio.wav")
 
 
-def prepare(args, case, spec):
+def prepare(args, case, spec, *, dtype=None, reference_audio=None):
     ref = args.out / "python" / case
-    dtype = "bf16" if case == "bf16" else "fp32"
+    dtype = dtype or ("bf16" if case == "bf16" else "fp32")
     common = ["--text", spec.pop("text", TEXT), "--steps", str(STEPS), "--seed", str(SEED)]
     predict = spec.pop("predict", False)
     if not predict:
@@ -174,7 +174,7 @@ def prepare(args, case, spec):
         py.append("--predict")
     for key in ("ref_wav", "continuation_wav"):
         if key in spec:
-            spec[key] = str(args.out / "python" / "fp32" / "audio.wav")
+            spec[key] = str(reference_audio or args.out / "python" / "fp32" / "audio.wav")
     for key, value in spec.items():
         py += ["--" + key.replace("_", "-"), str(value)]
     rust = [args.exe, "synthesize", "--models", args.reference / "models", "--dtype", dtype,
