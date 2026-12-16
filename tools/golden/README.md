@@ -519,3 +519,11 @@ foreach ($seconds in 2,60) {
 ~~~
 
 `--plan` 和不带 `--inject` 的 `--compare` 仅用 CPU。其余命令需要独占 GPU。注入仅支持固定长度纯文本 BF16 输入。程序仍使用同一噪声执行 40 步，并在解码前仅替换最终 latent。报告分别记录注入前的 Rust 摘要和实际解码输入摘要。已有同一 latent 的未注入追踪可直接使用 `--rust DIR`，要求包含 stats.json、latent.f32、所选解码层、audio.f32 和 audio.wav。报告中的三组结果分别比较严格 Python 与允许 TF32 的 Python、严格 Python 与 Rust、允许 TF32 的 Python 与 Rust。追踪包含同步回读，禁止据此报告性能。端到端精度还需用无注入的生产和追踪双路径验证。
+
+离线汇总上面生成的四组注入报告，可在任意已安装 Python 3.11 或更新版本的机器执行。
+
+~~~powershell
+& $py -B -X utf8 tools/golden/summarize_decoder.py --run "s2fp32=$root/rust-2-fp32" --run "s2tf32=$root/rust-2-tf32" --run "s60fp32=$root/rust-60-fp32" --run "s60tf32=$root/rust-60-tf32" --out "$root/summary.csv" --layers "$root/layers.csv" --verify-raw
+~~~
+
+保留完整追踪时可用 `--verify-raw` 重验 Rust 运行参数及张量、WAV 摘要。仅保留 report.json 时去掉此参数。默认采集方案输出 12 行汇总和 156 行层级明细。每个输入目录的 `strict_vs_allowed` 是 Python 自对照，相同输入的两种 Rust 模式会重复列出这一行。60 秒组的层数为零，层级指标留空。层级明细的 `run` 和 `test` 可关联汇总表中的版本、模式及 SHA256。
