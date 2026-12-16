@@ -61,10 +61,15 @@ KERNEL modulate(float *y, const float *x, const float *table, const float *branc
     y[i] = rounding ? round_mixed(rounding-1,v) : v;
 }
 
+__device__ __forceinline__ float snake(float v, float w) {
+    float s = sinf(v*w);
+    return __fmaf_rn(1.f/(w+1e-9f), s*s, v);
+}
+
 KERNEL point(float *y, const float *x, const float *b, const float *c,
              int length, int d, int op, float scale,int fp16,int rounding) {
     INDEX;
-    float v=x[i], w;
+    float v=x[i];
     switch(op) {
         case 0: v += b[i%d]*scale; break;
         case 1: v *= b[i%d]; break;
@@ -73,10 +78,7 @@ KERNEL point(float *y, const float *x, const float *b, const float *c,
         case 4: v = ((0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
         case 5: v *= 1.0f/(1.0f+expf(-b[i%d])); break;
         case 6: v = tanhf(v); break;
-        case 7:
-            w = b[i%d];
-            { float s = sinf(v*w); v = __fmaf_rn(1.f/(w+1e-9f), s*s, v); }
-            break;
+        case 7: v = snake(v,b[i%d]); break;
         case 8: v = v*b[i%d]+c[i%d]; break;
         case 9: v += scale; break;
         case 10: v *= scale; break;
@@ -328,6 +330,30 @@ KERNEL conv7_out(float4 *y,const float4 *x,const float4 *bias,int length,
     int row=(t%dilation)*pitch+t/dilation;
     float4 a=x[row*channels+i%channels], b=bias[i%channels];
     y[i]=make_float4(a.x+b.x,a.y+b.y,a.z+b.z,a.w+b.w);
+}
+
+// Same phase mapping and padding as conv7_input. Apply the nonlinearity
+// only to real input positions, before the implicit im2col windows.
+KERNEL conv7_snake_input(float *y,const float *x,const float *alpha,int length,
+                        int rows,int channels,int start,int pitch,int dilation) {
+    INDEX;
+    int pos=i/channels, col=i%channels;
+    int src=start+pos/pitch+(pos%pitch-3)*dilation;
+    y[i]=(unsigned)src<(unsigned)rows ? snake(x[src*channels+col],alpha[col]) : 0.f;
+}
+
+KERNEL conv7_snake_out(float *y,const float *x,const float *bias,const float *alpha,
+                      int length,int channels,int pitch,int dilation) {
+    INDEX;
+    int t=i/channels, col=i%channels;
+    int row=(t%dilation)*pitch+t/dilation;
+    y[i]=snake(x[row*channels+col]+bias[col],alpha[col]);
+}
+
+KERNEL conv7_skip(float4 *y,const float4 *x,const float4 *bias,int length,int channels) {
+    INDEX;
+    float4 a=y[i], b=bias[i%channels], s=x[i];
+    y[i]=make_float4(a.x+b.x+s.x,a.y+b.y+s.y,a.z+b.z+s.z,a.w+b.w+s.w);
 }
 
 // Philox4x32-10 + Box-Muller. PyTorch maps each CUDA thread to its own

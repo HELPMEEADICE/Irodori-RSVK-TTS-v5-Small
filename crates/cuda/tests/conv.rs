@@ -23,6 +23,91 @@ fn download(g: &mut dyn Backend, y: Id, n: usize) -> Result<Vec<u8>> {
 
 #[test]
 #[ignore = "requires CUDA"]
+fn fused_residual() -> Result<()> {
+    std::env::set_var("IRO_CUDA_CONV7", "1");
+    let mut backend = iro_cuda::open(0)?;
+    let g = &mut *backend;
+    let mut seed = 0x525306;
+    let profile = std::env::var("IRO_CUDA_PROFILE").as_deref() == Ok("1");
+    let shapes = if profile {
+        [(66048, 96), (33024, 192), (14520, 384)]
+    } else {
+        [(22001, 96), (11001, 192), (5501, 384)]
+    };
+    for (rows, c) in shapes {
+        let len = rows * c;
+        let x = random(g, len, &mut seed)?;
+        let mut weights = [0; 6];
+        for (id, count) in weights.iter_mut().zip([c, c * c * 7, c, c, c * c, c]) {
+            *id = random(g, count, &mut seed)?;
+        }
+        let [a0, w1, b1, a2, w3, b3] = weights;
+        let y = g.alloc(len * 4)?;
+        let h = g.alloc(len * 4)?;
+        let t = g.alloc(len * 4)?;
+        let snake = Op::Map {
+            kind: 7,
+            len,
+            d: c,
+            scale: 1.,
+        };
+        let skip = Op::Map {
+            kind: 0,
+            len,
+            d: len,
+            scale: 1.,
+        };
+        let projection = Op::Linear {
+            m: rows,
+            n: c,
+            k: c,
+            bf16: false,
+        };
+        for d in [1, 3, 9] {
+            let run = |g: &mut dyn Backend, fused: bool| -> Result<()> {
+                if fused {
+                    assert!(g.residual7(y, h, x, weights, rows, c, d)?);
+                } else {
+                    g.run(snake, h, x, a0, 0)?;
+                    assert!(g.conv7(t, h, w1, b1, rows, c, d)?);
+                    g.run(snake, h, t, a2, 0)?;
+                    g.run(projection, t, h, w3, b3)?;
+                    g.run(skip, y, t, x, 0)?;
+                }
+                Ok(())
+            };
+            run(g, false)?;
+            let expected = download(g, y, len)?;
+            run(g, true)?;
+            assert!(expected == download(g, y, len)?, "T={rows} C={c} d={d}");
+            if profile {
+                for _ in 0..5 {
+                    run(g, false)?;
+                    run(g, true)?;
+                }
+                for fused in [false, true, true, false] {
+                    g.sync()?;
+                    let start = Instant::now();
+                    for _ in 0..10 {
+                        run(g, fused)?;
+                    }
+                    g.sync()?;
+                    eprintln!(
+                        "residual T={rows} C={c} d={d} fused={fused} ms={:.5}",
+                        start.elapsed().as_secs_f64() * 100.
+                    );
+                }
+            }
+        }
+        for id in weights.into_iter().chain([x, y, h, t]) {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires CUDA"]
 fn mono_conv() -> Result<()> {
     std::env::set_var("IRO_MONO7", "1");
     let mut gpu = iro_cuda::open(0)?;

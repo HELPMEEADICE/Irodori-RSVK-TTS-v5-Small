@@ -154,6 +154,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "conv7_input",
         "conv7_weights",
         "conv7_out",
+        "conv7_snake_input",
+        "conv7_snake_out",
+        "conv7_skip",
         "conv7_mono",
         "gaussian",
         "time_embedding",
@@ -296,6 +299,7 @@ impl Cuda {
         rows: usize,
         channels: usize,
         dilation: usize,
+        snake: Option<[u64; 2]>,
     ) -> Result<bool> {
         // For small tensors launch and filter reordering costs outweigh
         // the savings. Keep the ordinary path for C=768 and small blocks.
@@ -341,19 +345,36 @@ impl Cuda {
         launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
         for start in (0..rows).step_by(chunk) {
             let n = (rows - start).min(chunk) * channels;
-            launch!(
-                self,
-                "conv7_input",
-                input / 4,
-                packed,
-                x,
-                (input / 4) as u32,
-                rows as u32,
-                c / 4,
-                start as u32,
-                pitch as u32,
-                dilation as u32
-            );
+            if let Some([alpha, _]) = snake {
+                launch!(
+                    self,
+                    "conv7_snake_input",
+                    input,
+                    packed,
+                    x,
+                    alpha,
+                    input as u32,
+                    rows as u32,
+                    c,
+                    start as u32,
+                    pitch as u32,
+                    dilation as u32
+                );
+            } else {
+                launch!(
+                    self,
+                    "conv7_input",
+                    input / 4,
+                    packed,
+                    x,
+                    (input / 4) as u32,
+                    rows as u32,
+                    c / 4,
+                    start as u32,
+                    pitch as u32,
+                    dilation as u32
+                );
+            }
             // Seven interleaved output columns share W. A reads [out,K,C],
             // B_k starts k rows later and advances seven at a time. C writes
             // every seventh row. Use the standard SGEMM implementation to
@@ -380,18 +401,34 @@ impl Cuda {
                 });
             }
             let dest = y + (start * channels * 4) as u64;
-            launch!(
-                self,
-                "conv7_out",
-                n / 4,
-                dest,
-                temp,
-                bias,
-                (n / 4) as u32,
-                c / 4,
-                pitch as u32,
-                dilation as u32
-            );
+            if let Some([_, alpha]) = snake {
+                launch!(
+                    self,
+                    "conv7_snake_out",
+                    n,
+                    dest,
+                    temp,
+                    bias,
+                    alpha,
+                    n as u32,
+                    c,
+                    pitch as u32,
+                    dilation as u32
+                );
+            } else {
+                launch!(
+                    self,
+                    "conv7_out",
+                    n / 4,
+                    dest,
+                    temp,
+                    bias,
+                    (n / 4) as u32,
+                    c / 4,
+                    pitch as u32,
+                    dilation as u32
+                );
+            }
         }
         Ok(true)
     }
@@ -576,7 +613,81 @@ impl Backend for Cuda {
         channels: usize,
         dilation: usize,
     ) -> Result<bool> {
-        self.residual_conv7(out, x, w, b, rows, channels, dilation)
+        self.residual_conv7(out, x, w, b, rows, channels, dilation, None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn residual7(
+        &mut self,
+        out: Id,
+        temp: Id,
+        x: Id,
+        weights: [Id; 6],
+        rows: usize,
+        channels: usize,
+        dilation: usize,
+    ) -> Result<bool> {
+        if !matches!(channels, 96 | 192 | 384) || rows.saturating_mul(channels) < 2 * 1024 * 1024 {
+            return Ok(false);
+        }
+        ensure!(
+            temp != out
+                && temp != x
+                && out != x
+                && !weights.contains(&temp)
+                && !weights.contains(&out),
+            "CUDA residual requires separate output and temporary storage"
+        );
+        self.stream.context().bind_to_thread()?;
+        let [a0, w1, b1, a2, w3, b3] = weights;
+        let alpha = [self.fp(a0, channels)?, self.fp(a2, channels)?];
+        if !self.residual_conv7(temp, x, w1, b1, rows, channels, dilation, Some(alpha))? {
+            return Ok(false);
+        }
+        if let Some(p) = &mut self.profile {
+            p.tag("Residual1x1", [rows, channels, dilation]);
+        }
+        let len = size(&[rows, channels])?;
+        let w = self.fp(w3, channels * channels)?;
+        let h = self.fp(temp, len)?;
+        let y = self.fp(out, len)?;
+        let skip = self.fp(x, len)?;
+        let bias = self.fp(b3, channels)?;
+        let c = channels as i32;
+        // Keep the original FP32 GEMM call and order of the two additions.
+        measure!(self, "gemm_ex", Call::Blas, unsafe {
+            cublas::result::gemm_ex(
+                *self.blas.handle(),
+                T,
+                N,
+                c,
+                rows as i32,
+                c,
+                (&1f32 as *const f32).cast(),
+                w as _,
+                CUDA_R_32F,
+                c,
+                h as _,
+                CUDA_R_32F,
+                c,
+                (&0f32 as *const f32).cast(),
+                y as _,
+                CUDA_R_32F,
+                c,
+                CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )?;
+        });
+        launch!(
+            self,
+            "conv7_skip",
+            len / 4,
+            y,
+            skip,
+            bias,
+            (len / 4) as u32,
+            c / 4
+        );
+        Ok(true)
     }
     fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
         if std::env::var("IRO_MONO7").as_deref() != Ok("1") {
