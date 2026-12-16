@@ -1,6 +1,9 @@
 #version 450
 #extension GL_EXT_control_flow_attributes : require
 // CxC pointwise projection with bias and skip, 64x96 output tile.
+// The upsampling projection instead has K input channels and neither
+// bias nor skip. Each output column corresponds to one channel/tap.
+layout(constant_id=0) const bool upsample=false;
 layout(local_size_x=16,local_size_y=8) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
@@ -11,20 +14,21 @@ shared float X[16][65];
 shared float W[16][97];
 void main(){
     uint m=p[0],n=p[1];
+    uint width=upsample?p[2]:n;
     uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
     uint col=gl_WorkGroupID.x*96;
     if(row>=m) return;
     uint tx=gl_LocalInvocationID.x,ty=gl_LocalInvocationID.y,lane=gl_LocalInvocationIndex;
     vec4 a[8]; vec2 b[8];
     [[unroll]] for(uint i=0;i<8;i++) { a[i]=vec4(0.); b[i]=vec2(0.); }
-    for(uint q=0;q<n;q+=16){
+    for(uint q=0;q<width;q+=16){
         [[unroll]] for(uint i=0;i<3;i++){
             uint z=lane/4+i*32, j=lane%4*4;
             if(i<2){
-                vec4 v=row+z<m?x[((row+z)*n+q+j)/4]:vec4(0.);
+                vec4 v=row+z<m?x[((row+z)*width+q+j)/4]:vec4(0.);
                 [[unroll]] for(uint u=0;u<4;u++) X[j+u][z]=v[u];
             }
-            vec4 v=w[(p[3]+(col+z)*n+q+j)/4];
+            vec4 v=w[(p[3]+(col+z)*width+q+j)/4];
             [[unroll]] for(uint u=0;u<4;u++) W[j+u][z]=v[u];
         }
         barrier();
@@ -41,13 +45,13 @@ void main(){
     }
     [[unroll]] for(uint j=0;j<6;j++){
         uint channel=col+tx+16*j;
-        float bias=w[(p[4]+channel)/4][channel%4];
+        float bias=upsample?0.:w[(p[4]+channel)/4][channel%4];
         [[unroll]] for(uint r=0;r<8;r++){
             uint t=row+ty+8*r;
             if(t<m){
                 uint k=t*n+channel;
                 precise float z=(j<4?a[r][j]:b[r][j-4])+bias;
-                y[k]=z+skip[k];
+                y[k]=upsample?z:z+skip[k];
             }
         }
     }

@@ -94,6 +94,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::PROJECTION => "projection",
         crate::dispatch::JOINT => "sdpa_branch",
         crate::dispatch::ADALN => "adaln",
+        crate::dispatch::UP96 => "up96",
         i if i == crate::dispatch::SHADERS.len() => "mma",
         i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",

@@ -2,7 +2,7 @@ use super::{
     device::{Adapter, Instance},
     dispatch::{
         Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64,
-        PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE,
+        PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -359,6 +359,7 @@ impl Vulkan {
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
+                || (i == UP96 && (!self.reference_rf || !option("IRO_VULKAN_UP96", false)))
                 || (i == ADALN
                     && (!self.reference_rf
                         || self.pipelines[RMS1280] == vk::Pipeline::null()
@@ -382,7 +383,7 @@ impl Vulkan {
                 || (i == MLP_GATE && self.pack_gate)
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
-                || matches!(i, RES7 | PROJECTION);
+                || matches!(i, RES7 | PROJECTION | UP96);
             let mode = if i == JOINT { 2 } else { u32::from(specialize) };
             match self.create_pipeline(bytes, mode) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
@@ -395,6 +396,7 @@ impl Vulkan {
                             | EFFICIENT
                             | JOINT
                             | ADALN
+                            | UP96
                             | MONO
                             | CONV96
                             | LAYER768
@@ -414,7 +416,7 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -974,6 +976,9 @@ impl Backend for Vulkan {
         }
         let mut grid = Grid::for_op(op, bytes)?;
         grid.constants[9] = self.fp16 as u32;
+        if self.reference_schedule() && self.pipelines[UP96] != vk::Pipeline::null() {
+            grid.specialize_upsample();
+        }
         if self.pipelines[LAYER768] != vk::Pipeline::null()
             && self.round_linear
             && !self.fp16

@@ -168,3 +168,73 @@ fn span_checks() {
     assert!(combine([a, v(2, 16, 80)], 512).is_none());
     assert!(combine([a, v(1, 4, 80)], 512).is_none());
 }
+
+#[test]
+#[ignore = "scheduled Vulkan GPU required"]
+fn upsample_tiles() -> Result<()> {
+    use iro_gpu::Op;
+    let mut g = super::open_device(0, true)?;
+    g.set_bf16(true);
+    if !g.reference_schedule() || g.pipelines[super::UP96] == vk::Pipeline::null() {
+        eprintln!("skip upsample_tiles: requires IRO_VULKAN_UP96=1 on compatible RF hardware");
+        return Ok(());
+    }
+    for (m, n, k) in [
+        (118, 18432, 1536),
+        (1416, 7680, 768),
+        (4128, 3072, 384),
+        (33024, 384, 192),
+    ] {
+        let op = Op::Linear {
+            m,
+            n,
+            k,
+            bf16: false,
+        };
+        let x = g.alloc(m * k * 4)?;
+        let w = g.alloc(n * k * 4)?;
+        let y = g.alloc(m * n * 4)?;
+        g.normal(x, m * k, 42, 0)?;
+        g.normal(w, n * k, 42, 1)?;
+        let mut expected = vec![0u32; m * n];
+        let mut actual = expected.clone();
+        g.reference_rf = false;
+        g.run(op, y, x, w, 0)?;
+        g.download(y, bytemuck::cast_slice_mut(&mut expected))?;
+        g.reference_rf = true;
+        g.graph_begin();
+        g.run(op, y, x, w, 0)?;
+        g.graph_end()?;
+        for replay in [false, true] {
+            if replay {
+                g.upload(y, &vec![0; m * n * 4])?;
+                assert!(g.graph_replay()?);
+            }
+            g.download(y, bytemuck::cast_slice_mut(&mut actual))?;
+            let diff = actual.iter().zip(&expected).filter(|(x, y)| x != y).count();
+            println!(
+                "M={m} N={n} K={k} replay={replay} diff={diff}/{}",
+                actual.len()
+            );
+            assert_eq!(diff, 0);
+            assert!(actual.iter().all(|&x| f32::from_bits(x).is_finite()));
+        }
+        for fast in [false, true, true, false] {
+            g.reference_rf = fast;
+            g.sync()?;
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                g.run(op, y, x, w, 0)?;
+            }
+            g.sync()?;
+            println!(
+                "M={m} N={n} K={k} up96={fast} {:.3} us",
+                t.elapsed().as_secs_f64() * 1e5
+            );
+        }
+        for id in [x, w, y] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}

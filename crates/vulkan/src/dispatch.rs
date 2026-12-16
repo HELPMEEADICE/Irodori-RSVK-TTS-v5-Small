@@ -17,7 +17,8 @@ pub const PACK_ROWS: usize = 18;
 pub const PROJECTION: usize = 19;
 pub const JOINT: usize = 20;
 pub const ADALN: usize = 21;
-pub const SHADERS: [&[u8]; 22] = [
+pub const UP96: usize = 22;
+pub const SHADERS: [&[u8]; 23] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -40,6 +41,7 @@ pub const SHADERS: [&[u8]; 22] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/mlp_down.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/adaln.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/residual1.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -94,6 +96,21 @@ fn elements(dims: &[usize]) -> Result<usize> {
 }
 
 impl Grid {
+    pub fn specialize_upsample(&mut self) {
+        let [m, n, k, mixed, bias, ..] = self.constants;
+        if self.shader == 2
+            && mixed == 0
+            && bias == 0
+            && matches!(
+                (n, k),
+                (18432, 1536) | (7680, 768) | (3072, 384) | (384, 192)
+            )
+        {
+            self.shader = UP96;
+            let [y, z] = split((m as usize).div_ceil(64));
+            self.groups = [n / 96, y as u32, z as u32];
+        }
+    }
     // Apply only to a validated packed BF16 matrix product. The shader
     // specializes both dimensions and uses a two-dimensional dispatch.
     pub fn specialize_mlp(&mut self, wide: bool) {
@@ -391,6 +408,42 @@ fn dit_interval_boundaries() {
     assert_eq!(dit_interval(177, 32, 1280), 0);
 }
 
+#[test]
+fn upsample_shape_guards() {
+    for (m, n, k, mixed, bias, expected) in [
+        (1, 384, 192, false, false, 4),
+        (63, 384, 192, false, false, UP96),
+        (65, 384, 192, false, true, 2),
+        (65, 384, 192, true, false, 2),
+        (65, 384, 191, false, false, 2),
+        (65, 383, 192, false, false, 2),
+        (118, 18432, 1536, false, false, UP96),
+        (1416, 7680, 768, false, false, UP96),
+        (4128, 3072, 384, false, false, UP96),
+    ] {
+        let op = Op::Linear {
+            m,
+            n,
+            k,
+            bf16: mixed,
+        };
+        let mut grid = Grid::for_op(
+            op,
+            [
+                m * n * 4,
+                m * k * 4,
+                n * k * 4,
+                if bias { n * 4 } else { 0 },
+            ],
+        )
+        .unwrap();
+        grid.specialize_upsample();
+        assert_eq!(grid.shader, expected);
+        if expected == UP96 {
+            assert_eq!(grid.groups, [n as u32 / 96, m.div_ceil(64) as u32, 1]);
+        }
+    }
+}
 #[test]
 fn mlp_shape_guards() {
     let grid = |m, n, k, bf16| {

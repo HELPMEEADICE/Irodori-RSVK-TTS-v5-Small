@@ -74,6 +74,10 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 设置 `IRO_VULKAN_MLP_PACK=1` 可试验在门控投影前将输入按 BF16 打包到输出缓冲的前半段，最后一次投影覆盖整个输出，不新增工作区。沿用上述测试验证读写顺序。
 
+## 转置卷积前的 FP32 投影
+
+`IRO_VULKAN_UP96=1` 试验在本机 BF16 参考调度的 FP32 解码中复用 64×96 残差投影分块，仅用于四种无偏置投影。使用 `cargo test --release --offline -p iro-vulkan --lib upsample_tiles -- --ignored --nocapture` 校验原始 FP32 GEMM、特化管线和命令重放是否逐位相同。
+
 ## CFG 分支注意力
 
 `IRO_VULKAN_JOINT=1` 在 BF16 参考调度、DiT 旋转与 efficient8 均可用时，将同一分支的旋转和 QKV 打包合并，按顺序附加各段条件 KV，结果直接写回指定行。所有调度复用 22,138,880 字节的固定 MLP 工作区。超出容量的分支继续使用原注意力路径。用 `cargo test --offline --release -p iro-vulkan --test joint -- --ignored --nocapture` 比较零至两段条件、非零位置与输出偏移、无图及图重放。
