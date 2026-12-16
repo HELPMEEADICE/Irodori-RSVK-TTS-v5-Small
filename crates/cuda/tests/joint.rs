@@ -17,6 +17,126 @@ fn tensor(g: &mut dyn Backend, rows: usize, seed: &mut u32) -> Result<Id> {
 
 #[test]
 #[ignore = "requires SM120"]
+fn packed_qkv() -> Result<()> {
+    std::env::set_var("IRO_CUDA_QKV", "1");
+    std::env::set_var("IRO_CUDA_FLASH", "k8");
+    let mut backend = iro_cuda::open(0)?;
+    let g = &mut *backend;
+    g.set_bf16(true);
+    if !g.prefer_packed_attention() {
+        eprintln!("packed attention unavailable on this architecture");
+        return Ok(());
+    }
+    let mut seed = 0x7563;
+    let mut weights = [0; 6];
+    for w in &mut weights[..4] {
+        let raw = tensor(g, D, &mut seed)?;
+        *w = g.alloc(2 * D * D)?;
+        g.run(Pack { len: D * D }, *w, raw, 0, 0)?;
+        g.free(raw)?;
+    }
+    weights[4] = tensor(g, 1, &mut seed)?;
+    weights[5] = tensor(g, 1, &mut seed)?;
+    for (m, branches, start) in [(1026, 3, 31), (1500, 1, 0), (3000, 2, 0)] {
+        let rows = m / branches;
+        let len = m * D;
+        let x = tensor(g, m, &mut seed)?;
+        let mut ctx = vec![Vec::new(); branches];
+        for n in [110, 3] {
+            ctx[0].push((tensor(g, n, &mut seed)?, tensor(g, n, &mut seed)?, n));
+        }
+        let mut alloc = || g.alloc(len * 4);
+        let [y, v, gate, q, k, buf, tmp] = [
+            alloc()?,
+            alloc()?,
+            alloc()?,
+            alloc()?,
+            alloc()?,
+            alloc()?,
+            alloc()?,
+        ];
+        let linear = Linear {
+            m,
+            n: D,
+            k: D,
+            bf16: true,
+        };
+        let norm = Norm {
+            rows: m * 20,
+            d: 64,
+            groups: 20,
+            layer: false,
+        };
+        let round = Map {
+            kind: 11,
+            len,
+            d: len,
+            scale: 1.,
+        };
+        let reference = |g: &mut dyn Backend| -> Result<()> {
+            for (dst, w, n) in [(q, weights[0], weights[4]), (k, weights[1], weights[5])] {
+                g.run(linear, buf, x, w, 0)?;
+                g.run(norm, tmp, buf, n, 0)?;
+                g.run(round, dst, tmp, 0, 0)?;
+            }
+            g.run(linear, v, x, weights[2], 0)?;
+            g.run(linear, gate, x, weights[3], 0)?;
+            for (i, parts) in ctx.iter().enumerate() {
+                assert!(g.joint_attention(buf, q, k, v, parts, rows, i * rows, start)?);
+            }
+            g.run(
+                Map {
+                    kind: 5,
+                    len,
+                    d: len,
+                    scale: 1.,
+                },
+                tmp,
+                buf,
+                gate,
+                0,
+            )?;
+            g.run(round, y, tmp, 0, 0)
+        };
+        let mut expected = vec![0; len * 4];
+        let mut got = expected.clone();
+        reference(g)?;
+        g.download(y, &mut expected)?;
+        g.upload(y, &got)?;
+        g.graph_begin();
+        assert!(g.packed_attention(y, x, weights, &ctx, m, start)?);
+        g.graph_end()?;
+        g.download(y, &mut got)?;
+        let different = got
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(different, 0, "packed QKV eager M={m}");
+        got.fill(0);
+        g.upload(y, &got)?;
+        assert!(g.graph_replay()?);
+        g.download(y, &mut got)?;
+        assert!(got == expected, "packed QKV graph M={m}");
+        g.graph_abort();
+        assert!(g.packed_attention(x, x, weights, &ctx, m, start).is_err());
+        assert!(g.packed_attention(y, x, weights, &[], m, start).is_err());
+        assert!(!g.packed_attention(y, x, weights, &[vec![(v, k, 40_000)]], m, start)?);
+        for id in [x, y, v, gate, q, k, buf, tmp] {
+            g.free(id)?;
+        }
+        for (a, b, _) in ctx.into_iter().flatten() {
+            g.free(a)?;
+            g.free(b)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires SM120"]
 fn joint_k8() -> Result<()> {
     std::env::set_var("IRO_CUDA_FLASH", "k8");
     let mut backend = iro_cuda::open(0)?;

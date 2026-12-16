@@ -46,6 +46,32 @@ extern "C" __global__ void joint_context(unsigned *k,unsigned *v,
     k[i]=pair_bits<false>(b.x,b.y);
     v[i]=pair_bits<false>(z.x,z.y);
 }
+
+// row_norm reduces channels in the order 32,16,8,4,2,1. With adjacent
+// pairs in each lane the final addition is between the even and odd sums.
+__device__ __forceinline__ float2 qkv_norm(ushort2 a,float2 w) {
+    float x=unpack_value(a.x,0), y=unpack_value(a.y,0);
+    float sum=warp_sum(x*x)+warp_sum(y*y);
+    float inv=rsqrtf(sum*(1.f/64)+1e-5f);
+    return make_float2(round_mixed(0,x*inv*w.x),round_mixed(0,y*inv*w.y));
+}
+extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
+        const ushort2 *src_q,const ushort2 *src_k,const unsigned *src_v,
+        const float2 *qw,const float2 *kw,int length,float theta,float start) {
+    // length is a whole number of heads (one full warp per 64 channels).
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=length) return;
+    float2 a=qkv_norm(src_q[i],qw[i%640]), b=qkv_norm(src_k[i],kw[i%640]);
+    if(i/32%20<10) {
+        float angle=(start+i/640)*powf(theta,-(i%32)/32.f);
+        float c=cosf(angle), s=sinf(angle);
+        a=make_float2(a.x*c-a.y*s,a.x*s+a.y*c);
+        b=make_float2(b.x*c-b.y*s,b.x*s+b.y*c);
+    }
+    q[i]=pair_bits<false>(a.x,a.y);
+    k[i]=pair_bits<false>(b.x,b.y);
+    v[i]=src_v[i];
+}
 template<bool Half>
 __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsigned b1) {
     if(Half) asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -72,7 +98,7 @@ __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsi
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,typename Input>
 __device__ __forceinline__ void flash(
     float *y,const Input *q,const Input *k,const Input *v,
-    int rows,int keys,int heads,int window) {
+    int rows,int keys,int heads,int window,const unsigned short *gate=nullptr) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
     int first=blockIdx.x*64+(threadIdx.x/32)*16;
@@ -194,6 +220,11 @@ __device__ __forceinline__ void flash(
                 if(sizeof(Input)==2) {
                     value.x=round_mixed(0,value.x);
                     value.y=round_mixed(0,value.y);
+                    if(gate) {
+                        ushort2 z=*(const ushort2*)(gate+row*stride+head*64+8*j+2*c);
+                        value.x=round_mixed(0,value.x*(1.f/(1.f+expf(-unpack_value(z.x,0)))));
+                        value.y=round_mixed(0,value.y*(1.f/(1.f+expf(-unpack_value(z.y,0)))));
+                    }
                 }
                 *(float2*)(y+row*stride+8*j+2*c)=value;
             }
@@ -215,6 +246,11 @@ extern "C" __global__ void __launch_bounds__(128) joint_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys) {
     flash<false,false,true,true>(y,q,k,v,rows,keys,20,0);
+}
+extern "C" __global__ void __launch_bounds__(128) gated_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 #endif
 

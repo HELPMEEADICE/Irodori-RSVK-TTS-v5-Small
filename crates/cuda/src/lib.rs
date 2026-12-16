@@ -176,6 +176,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "joint_pack",
             "joint_context",
             "joint_k8",
+            "qkv_pack",
+            "gated_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -283,7 +285,18 @@ struct Joint {
     keys: usize,
 }
 
+struct PackedAttention {
+    out: Id,
+    x: Id,
+    weights: [Id; 6],
+    branches: Vec<Vec<(Id, Id, usize)>>,
+    rows: usize,
+    start: usize,
+    max_keys: usize,
+}
+
 enum Fused {
+    Qkv(PackedAttention),
     AdaLn(PackedAdaLn),
     Mlp(PackedMlp),
     Attention(Joint),
@@ -435,8 +448,20 @@ impl Cuda {
             10000f32,
             op.start as f32
         );
-        let mut dst = (op.rows * D * 2) as u64;
-        for &(key, value, n) in &op.ctx {
+        self.branch_attention(y, [pq, pk, pv], op.rows, op.keys, &op.ctx, None)
+    }
+    fn branch_attention(
+        &mut self,
+        y: u64,
+        [pq, pk, pv]: [u64; 3],
+        rows: usize,
+        keys: usize,
+        ctx: &[(Id, Id, usize)],
+        gate: Option<u64>,
+    ) -> Result<()> {
+        const D: usize = 1280;
+        let mut dst = (rows * D * 2) as u64;
+        for &(key, value, n) in ctx {
             let len = n * D;
             let src_k = self.fp(key, len)?;
             let src_v = self.fp(value, len)?;
@@ -453,21 +478,92 @@ impl Cuda {
             dst += (len * 2) as u64;
         }
         let cfg = LaunchConfig {
-            grid_dim: (op.rows.div_ceil(64) as u32, 20, 1),
+            grid_dim: (rows.div_ceil(64) as u32, 20, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        measure!(self, "joint_k8", Call::Kernel, unsafe {
-            self.stream
-                .launch_builder(&self.f["joint_k8"])
-                .arg(&y)
+        let name = if gate.is_some() {
+            "gated_k8"
+        } else {
+            "joint_k8"
+        };
+        measure!(self, name, Call::Kernel, unsafe {
+            let mut call = self.stream.launch_builder(&self.f[name]);
+            let (rows, keys) = (rows as u32, keys as u32);
+            call.arg(&y)
                 .arg(&pq)
                 .arg(&pk)
                 .arg(&pv)
-                .arg(&(op.rows as u32))
-                .arg(&(op.keys as u32))
-                .launch(cfg)?;
+                .arg(&rows)
+                .arg(&keys);
+            if let Some(g) = &gate {
+                call.arg(g);
+            }
+            call.launch(cfg)?;
         });
+        Ok(())
+    }
+    fn run_qkv(&mut self, op: &PackedAttention) -> Result<()> {
+        const D: usize = 1280;
+        self.stream.context().bind_to_thread()?;
+        let m = op.rows;
+        let rows = m / op.branches.len();
+        let len = size(&[m, D])?;
+        let y = self.fp(op.out, len)?;
+        let x = self.fp(op.x, len)?;
+        let [q, k, v, g, qw, kw] = op.weights;
+        let qw = self.fp(qw, D)?;
+        let kw = self.fp(kw, D)?;
+        let slot = (len * 2) as u64;
+        let row_bytes = (D * 2) as u64;
+        // One shared X for four GEMMs, followed by a single compact
+        // SDPA branch in the same slot. All addresses are 256B aligned.
+        self.packed = None;
+        let scratch = (4 * m + m.max(rows + 2 * op.max_keys)) * D * 2;
+        let base = self.workspace(scratch)?;
+        let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
+        if let Some(p) = &mut self.profile {
+            p.tag("PackedQkv", [m, D, D]);
+        }
+        launch!(self, "pack16", len, pq, x, len as u32, 0u32);
+        for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
+            let w = self.ptr(id, 2 * D * D)?;
+            self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst)?;
+        }
+        let pk = pq + rows as u64 * row_bytes;
+        let pv = pk + op.max_keys as u64 * row_bytes;
+        for (j, ctx) in op.branches.iter().enumerate() {
+            let shift = (j * rows) as u64 * row_bytes;
+            let pairs = rows * D / 2;
+            let keys = rows + ctx.iter().map(|t| t.2).sum::<usize>();
+            if let Some(p) = &mut self.profile {
+                p.tag("PackedAttention", [rows, keys, 20]);
+            }
+            launch!(
+                self,
+                "qkv_pack",
+                pairs,
+                pq,
+                pk,
+                pv,
+                q0 + shift,
+                k0 + shift,
+                v0 + shift,
+                qw,
+                kw,
+                pairs as u32,
+                10000f32,
+                op.start as f32
+            );
+            self.branch_attention(
+                y + 2 * shift,
+                [pq, pk, pv],
+                rows,
+                keys,
+                ctx,
+                Some(g0 + shift),
+            )?;
+        }
         Ok(())
     }
     fn run_mlp(&mut self, op: PackedMlp) -> Result<()> {
@@ -518,36 +614,48 @@ impl Cuda {
                     (hidden / 4) as u32
                 );
             }
-            measure!(
-                self,
+            self.packed_projection(
                 if n == D { "gemm_down" } else { "gemm_up" },
-                Call::Blas,
-                unsafe {
-                    cublas::result::gemm_ex(
-                        *self.blas.handle(),
-                        T,
-                        N,
-                        n as i32,
-                        rows as i32,
-                        k as i32,
-                        (&1f32 as *const f32).cast(),
-                        w as _,
-                        CUDA_R_16BF,
-                        k as i32,
-                        src as _,
-                        CUDA_R_16BF,
-                        k as i32,
-                        (&0f32 as *const f32).cast(),
-                        dst as _,
-                        CUDA_R_16BF,
-                        n as i32,
-                        CUBLAS_COMPUTE_32F,
-                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                    )?;
-                }
-            );
+                [rows, n, k],
+                w,
+                src,
+                dst,
+            )?;
         }
         launch!(self, "expand_bf16", len, y, xy, 0u64, len as u32, D as u32);
+        Ok(())
+    }
+    fn packed_projection(
+        &mut self,
+        name: &'static str,
+        [rows, n, k]: [usize; 3],
+        w: u64,
+        src: u64,
+        dst: u64,
+    ) -> Result<()> {
+        measure!(self, name, Call::Blas, unsafe {
+            cublas::result::gemm_ex(
+                *self.blas.handle(),
+                T,
+                N,
+                n as i32,
+                rows as i32,
+                k as i32,
+                (&1f32 as *const f32).cast(),
+                w as _,
+                CUDA_R_16BF,
+                k as i32,
+                src as _,
+                CUDA_R_16BF,
+                k as i32,
+                (&0f32 as *const f32).cast(),
+                dst as _,
+                CUDA_R_16BF,
+                n as i32,
+                CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )?;
+        });
         Ok(())
     }
 
@@ -1059,6 +1167,63 @@ impl Backend for Cuda {
         }
         Ok(true)
     }
+    fn prefer_packed_attention(&self) -> bool {
+        self.reference_schedule()
+            && self.prefer_joint_attention()
+            && self.bf16_output
+            && std::env::var("IRO_CUDA_QKV").as_deref() == Ok("1")
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn packed_attention(
+        &mut self,
+        out: Id,
+        x: Id,
+        weights: [Id; 6],
+        branches: &[Vec<(Id, Id, usize)>],
+        rows: usize,
+        start: usize,
+    ) -> Result<bool> {
+        if !self.prefer_packed_attention() || !(1024..=3000).contains(&rows) {
+            return Ok(false);
+        }
+        ensure!(
+            !branches.is_empty() && rows.is_multiple_of(branches.len()),
+            "invalid CFG branch count"
+        );
+        ensure!(
+            out != x && !weights.contains(&out),
+            "overlapping QKV output"
+        );
+        let branch = rows / branches.len();
+        let mut max_keys = branch;
+        for ctx in branches {
+            let mut keys = branch;
+            for &(k, v, n) in ctx {
+                ensure!(n > 0 && k != out && v != out, "invalid QKV context");
+                keys = keys.checked_add(n).context("QKV key count overflow")?;
+            }
+            max_keys = max_keys.max(keys);
+        }
+        const LIMIT: usize = (64 << 20) / (2 * 1280);
+        if max_keys > LIMIT || 4 * rows + rows.max(branch + 2 * max_keys) > LIMIT {
+            return Ok(false);
+        }
+        let op = PackedAttention {
+            out,
+            x,
+            weights,
+            branches: branches.to_vec(),
+            rows,
+            start,
+            max_keys,
+        };
+        self.run_qkv(&op)?;
+        if let Some(r) = &mut self.recording {
+            r.groups
+                .push((std::mem::take(&mut r.commands), Fused::Qkv(op)));
+        }
+        Ok(true)
+    }
     fn prefer_joint_attention(&self) -> bool {
         self.supports_joint_k8()
             && std::env::var("IRO_CUDA_JOINT").map_or(self.reference, |v| v == "1")
@@ -1184,6 +1349,7 @@ impl Backend for Cuda {
             for (span, op) in &cmds.groups {
                 self.capture(span)?;
                 match op {
+                    Fused::Qkv(qkv) => self.run_qkv(qkv)?,
                     Fused::AdaLn(ada) => self.run_adaln(*ada)?,
                     Fused::Mlp(mlp) => self.run_mlp(*mlp)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
