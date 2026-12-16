@@ -1,4 +1,4 @@
-"""CPU-only check of 48 kHz mono PCM16 preprocessing and BF16 input rounding."""
+"""CPU-only check of mono PCM16 preprocessing, DACVAE weights and BF16 rounding."""
 import argparse
 import json
 import math
@@ -22,6 +22,65 @@ def differences(a, b):
 def bf16(x):
     bits = x.view(np.uint32)
     return ((bits + 32767 + ((bits >> 16) & 1)) & np.uint32(0xffff0000)).view(np.float32)
+
+
+def weight_norm(v, g):
+    # PyTorch 2.10 aten/src/ATen/native/cuda/WeightNorm.cu, first dimension.
+    # FP64 intermediates approximate FMA. This is a CPU reconstruction.
+    sums = np.zeros((len(v), 256), dtype="f")
+    for start in range(0, v.shape[1], 256):
+        x = v[:, start:start + 256].astype("d")
+        sums[:, :x.shape[1]] = x * x + sums[:, :x.shape[1]]
+    for span in (128, 64, 32, 16, 8, 4, 2, 1):
+        sums = sums[:, :span] + sums[:, span:]
+    norm = np.sqrt(sums)
+    return (g * v) * np.reciprocal(norm), norm
+
+
+def audit_weights(models, samples, output, export):
+    import torch
+
+    root = Path(__file__).resolve().parents[2]
+    lock = json.loads((root / "models-lock.json").read_text("utf8"))
+    meta, = (item for item in lock if item["path"] == "weights.pth")
+    path = models / meta["repo"].split("/")[-1] / meta["path"]
+    if digest(path) != meta["sha256"]:
+        raise ValueError("unexpected DACVAE checkpoint")
+    state = torch.load(path, weights_only=True, map_location="cpu", mmap=True)["state_dict"]
+
+    def params(layer):
+        v, g = (state[f"encoder.block.{layer}.weight_{name}"].numpy() for name in "vg")
+        return v.reshape(len(v), -1), g.reshape(len(v), 1)
+
+    v, g = params("0")
+    baseline, norm = weight_norm(v, g)
+    bias = state["encoder.block.0.bias"].numpy()
+    windows = np.lib.stride_tricks.sliding_window_view(np.pad(samples, 3), 7)
+    y = output.reshape(len(samples), 64)
+    results = {}
+    # Vary only the scale order. Hold convolution input, FMA and bias fixed.
+    for name, weights in (("pytorch_order", baseline), ("divide_g_first", v * (g / norm)),
+                          ("multiply_g_by_reciprocal_first", v * (g * np.reciprocal(norm)))):
+        count, peak = 0, 0.
+        for start in range(0, len(y), 8192):
+            truth = y[start:start + 8192]
+            chunk = windows[start:start + 8192].astype("d")
+            z = np.zeros(truth.shape, dtype="f")
+            for tap in range(7):
+                z[:] = chunk[:, tap:tap + 1] * weights[:, tap] + z
+            z += bias
+            count += differences(z, truth)
+            peak = max(peak, float(np.abs(z - truth).max()))
+        results[name] = dict(weights_different=differences(weights, baseline), count=y.size,
+                             differences=count, max_abs=peak)
+    if export:
+        export.mkdir(parents=True)
+        for layer in ("0", "1.block.0.block.1", "2.block.4", "4.block.4"):
+            v, g = params(layer)
+            rows, cols = v.shape
+            for key, x in zip("vgy", (v, g, weight_norm(v, g)[0]), strict=True):
+                x.tofile(export / f"weight_{key}_{rows}_{cols}.f32")
+    return results
 
 
 def audit_loudness(samples, target_db):
@@ -68,6 +127,8 @@ def main():
     p.add_argument("--base", type=Path, required=True, help="full capture.py reference or continuation case")
     p.add_argument("--rust", type=Path, required=True)
     p.add_argument("--out", type=Path)
+    p.add_argument("--models", type=Path, help="also isolate weight normalization against encoder_0")
+    p.add_argument("--export-weights", type=Path, help="new local golden directory for CPU-simulated weights")
     args = p.parse_args()
     m = json.loads((args.base / "manifest.json").read_text("utf8"))
     opts = m["args"]
@@ -76,6 +137,12 @@ def main():
         p.error("expected one reference normalized to -16 LUFS, with TF32 disabled")
     if args.out and (args.out.exists() or args.out.resolve().is_relative_to(Path(opts["reference"]).resolve())):
         p.error("use a new file outside the reference project")
+    if args.export_weights:
+        golden = Path(__file__).resolve().parents[2] / "golden"
+        dest = args.export_weights.resolve()
+        if (not args.models or dest.exists() or golden.resolve() not in dest.parents
+                or dest.is_relative_to(Path(opts["reference"]).resolve())):
+            p.error("--export-weights requires --models and a new directory under golden/")
     with wave.open(src, "rb") as f:
         if (f.getframerate(), f.getnchannels(), f.getsampwidth()) != (48000, 1, 2):
             p.error("expected mono 48 kHz PCM16")
@@ -83,15 +150,17 @@ def main():
             p.error("use a multiple of 200 ms, at least 0.5 seconds")
         samples = np.frombuffer(f.readframes(f.getnframes()), "<i2").astype("f") / 32768.
     ref = {}
-    for name in ("input_audio", "reference", "reference_latent"):
+    for name in ("input_audio", "reference", "reference_latent") + (("encoder_0",) if args.models else ()):
         src = args.base / (name + ".f32")
         if digest(src) != m["tensors"][name]["sha256"]:
             p.error(f"corrupt Python capture {name}")
-        ref[name] = np.fromfile(src, "<f4")
+        ref[name] = np.memmap(src, dtype="<f4", mode="r") if name == "encoder_0" else np.fromfile(src, "<f4")
     if differences(samples, ref["input_audio"]):
         p.error("reference audio changed")
     predicted, result = audit_loudness(samples, -16.)
     result["candidate_pcm_differences"] = differences(ref["reference"], predicted)
+    if args.models:
+        result["encoder_0"] = audit_weights(args.models, ref["reference"], ref["encoder_0"], args.export_weights)
     for name in ("reference", "reference_latent"):
         trace = args.rust / (name + ".f32")
         if name == "reference" and not trace.exists():
