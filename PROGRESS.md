@@ -2,6 +2,8 @@
 
 ## 第二阶段恢复入口（2026-12-17）
 
+Windows x64 三种包冻结在 `9109bdc`。双端 [60 秒复测](benchmarks/phase2-release.csv) 分别为 1766.333 和 2992.453 ms。新增长度递增时的空闲显存回收，变长预留峰值约 2373 / 2371 MiB。已复核 [HTTP](benchmarks/phase2-release-http.csv) 和[长句同噪声回放](benchmarks/phase2-release-numerics.csv)。后续开发提交包括可选 SM120 原生镜像、权重归一化和前缀逐层取证，均不计入上述发行包成绩。继续工作时，优先核对参考语音编码器的前几层舍入、前缀注意力与严格 FP32 解码耗时，保留失败记录。
+
 从标签 phase2-base-71b3ee8 继续。15f7524 是第二阶段完整性能矩阵的冻结版本。CUDA 3362.029 → 1768.822 ms，Vulkan 8574.555 → 2864.629 ms。三句不再跨时长边界，双端 177 帧同噪声的最终潜变量均已对齐。额外 BF16 的标签和续写问题已定位，按设备保留经过验证的舍入路径。详细版本、实验开关和已知误差见[实验表](OPTIMIZATION.md)、[误差链](NUMERICAL_VALIDATION.md)和[瓶颈分析](PROFILING.md)。
 
 尚需缩短 CUDA 的 FP32 解码时间，扩大长矩阵和不同条件的同噪声覆盖，并在其他硬件上验证。Vulkan 实测过本机 NVIDIA 和 Intel，AMD 暂无实卡。6 GiB 为软件预算，机器物理显存为 16 GiB。以下保留第一阶段开发记录。

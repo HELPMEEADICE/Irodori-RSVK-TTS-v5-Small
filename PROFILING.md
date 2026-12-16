@@ -129,3 +129,35 @@ nvidia-smi 每秒采样，含启动和预热。CUDA 26 样本中 57.66–80.22 �
 ## Python 对照边界
 
 benchmark.py 和 probe_sdpa.py 设 IRODORI_SDPA_CUDNN=0，文本基准中观测到的 Efficient Attention 调用不外推至语音、带掩码条件或续写的 API 路径。原配置指该对照脚本保留 cuDNN 的 TF32 许可，与双 TF32 关闭的 Golden 捕获区分。Golden 使用无图推理；性能测试使用生产图。
+
+## 发行版 9109bdc 复测
+
+使用双端便携包，硬件与上文相同。benchmarks/long.txt 的 110 个词元生成 1500 帧，3 次预热、10 次正式测量，种子从 42 递增，包含完整波形回读。详见 [耗时与内存](benchmarks/phase2-release.csv)、[传感器](benchmarks/phase2-release-sensors.csv)和 [HTTP](benchmarks/phase2-release-http.csv)。冷请求、跟踪及同噪声哈希验证均独立进行。
+
+|后端|首请求 ms|中位 / P95 ms|首要耗时 RF ms|解码 ms|驱动查询峰值 MiB|工作集峰值 MiB|
+|---|---:|---:|---:|---:|---:|---:|
+|CUDA|3887.59|1766.33 / 1770.09|1113.63|650.31|3326.75|3297.38|
+|Vulkan|4097.08|2992.45 / 3016.34|2306.28|685.40|2331.92|2641.14|
+
+CUDA 默认池预留 2048 MiB。以上统计口径互有重叠，不相加。两轮传感器分别采样 27 和 40 次，温度 54.06–77.59 和 66.16–84.47 °C，最大功耗 175.59 和 173.59 W。Vulkan 中位数过 3 秒目标，P95 仍超出 16.34 ms。另测两秒 HTTP，首次 2107 / 1399 ms，预热后 P50 117.88 / 289.82 ms，P95 234.99 / 292.37 ms。每端 15 个场景的完整输出哈希、采样率和样本数与上一冻结版一致。
+
+### Nsight Systems 2026.1.3
+
+单次从进程启动至 60 秒 WAV 输出，固定 Python 噪声，9109bdc 的 CUDA 实验开关 IRO_CUDA_PREFETCH=2、IRO_CUDA_CONV7_PAD=1。使用 cuda,cublas 跟踪和 cuda-graph-trace=node，SQLite 按 CUPTI_ACTIVITY_KIND_KERNEL.shortName 分组，累加 end−start。共 45275 个内核，1781.07 ms。以下均是追踪期间的累计设备活动，含冷启动和图节点，不能当作热推理总耗时。
+
+|内核短名|次数|累计 ms|
+|---|---:|---:|
+|Kernel2|6874|723.66|
+|magma_sgemmEx_kernel|2353|397.38|
+|matrix_k8|720|265.94|
+|nvjet SM120 64×144|240|96.05|
+|nvjet SM120 64×176|240|58.53|
+|modulate|960|31.77|
+|pack16|7942|26.87|
+|conv7_snake_out|315|23.98|
+
+按 grid 拆 Kernel2，192×4 和 96×4 共 960 次、313.66 ms，96×2 和 48×2 共 2400 次、261.49 ms。另有 memcpy 4201 次、481.54 ms。H2D 762 次共 2518268232 字节，D2H 1 次 11520000 字节，D2D 3438 次 924936352 字节。memset 1114 次，CUPTI 同步记录 772 条，不能将同步时间叠加到 GPU 活动上。Nsight Compute 仍受 ERR_NVGPUCTRPERM 限制，未获得硬件占用率、Tensor Core、L2 命中率和实际 DRAM 带宽计数。
+
+### 空驱动缓存实验
+
+[e5a7adf 的启动对照](benchmarks/phase2-cubin.csv) 对 1 秒输入按 PTX、SM120、SM120、PTX 分组，每组从独立空 CUDA_CACHE_PATH 连启两个进程，同时验证哈希。首次自有模块加载由 1279–1308 ms 降到 1.17–1.45 ms，端到端从 19.11–19.66 秒降到 18.04–18.07 秒。仍包含库冷初始化及哈希读取。第二次进程耗时在 11.05–11.42 秒间，八次 FP32 和 PCM 哈希相同。构建开关 IRO_CUDA_EMBED_SM120=1 仍保留 PTX，未编入 9109bdc 便携版。

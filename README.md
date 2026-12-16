@@ -1,6 +1,6 @@
 # Irodori RSVK TTS v5 Small
 
-**第二阶段实测**　在 RTX 5080 Laptop 上，版本 15f7524 生成固定 60 秒长句的中位耗时为 CUDA 1.769 秒、Vulkan 2.865 秒。BF16 主模型、FP32 DACVAE、40 步、48 kHz，不剪尾。各预热 3 次测 10 次，计至完整波形回读。见 [性能与显存](PROFILING.md)、[优化记录](OPTIMIZATION.md) 和 [同噪声验证](NUMERICAL_VALIDATION.md)。其他设备按能力选择原生 GPU 路径，速度和误差可能不同。
+**第二阶段实测**　在 RTX 5080 Laptop 上，Windows x64 发行版 `9109bdc` 生成固定 60 秒长句的中位耗时为 CUDA 1.766 秒、Vulkan 2.992 秒。BF16 主模型、FP32 DACVAE、40 步、48 kHz，不剪尾。各预热 3 次测 10 次，计至完整波形回读。八档长度和百次混合测试使用前一冻结版 `15f7524`。见 [性能与显存](PROFILING.md)、[优化记录](OPTIMIZATION.md) 和 [同噪声验证](NUMERICAL_VALIDATION.md)。其他设备按能力选择原生 GPU 路径，速度和误差可能不同。
 
 Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 Vulkan 构建的同一条推理路径。运行时无需 Python、PyTorch、网络或权重转换程序。Windows x64 为本次验证平台。当前性能与误差见 [PERFORMANCE.md](PERFORMANCE.md)，实现范围见 [PROGRESS.md](PROGRESS.md)。
 

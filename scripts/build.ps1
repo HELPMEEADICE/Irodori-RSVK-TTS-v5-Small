@@ -29,7 +29,8 @@ try {
              "benchmarks/phase2-numeric.csv","benchmarks/phase2-python-ieee.csv",
              "benchmarks/phase2-telemetry.csv","benchmarks/phase2-long.csv",
              "benchmarks/phase2-validation.csv")
-    foreach($report in 'acceptance','sensors','memory','regression','http','age','reuse','release','release-http') {
+    foreach($report in 'acceptance','sensors','memory','regression','http','age','reuse','release','release-http',
+                        'release-sensors','release-numerics','release-regression','experiments','cubin') {
         $item="benchmarks/phase2-$report.csv"
         if(Test-Path -LiteralPath $item){$files+=$item}
     }
