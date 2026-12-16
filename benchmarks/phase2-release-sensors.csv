@@ -1,0 +1,3 @@
+"series","run","gpu","observations","temp_c","power_w","sm_mhz","vram_mhz","gpu_pct","memory_busy_pct"
+"r2-final","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","27","54.06..77.59","25.58..175.59","0..2625","10821..14001","0..100","0..20"
+"r2-final","vulkan-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","40","66.16..84.47","36.22..173.59","1522..2512","10821..14001","0..100","0..14"
