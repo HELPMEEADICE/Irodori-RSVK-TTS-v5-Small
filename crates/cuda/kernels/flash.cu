@@ -27,7 +27,18 @@ __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsig
         : "r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b0),"r"(b1));
 }
 
-template<bool HalfQK,bool HalfPV,bool Efficient=false>
+// PyTorch 2.10 Efficient SDPA uses m16n8k8 for both BF16 products. A
+// single k16 instruction need not round the accumulator at the same point.
+__device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsigned b1) {
+    #pragma unroll
+    for(int i=0;i<2;i++)
+        asm("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+            : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
+            : "r"(a[2*i]),"r"(a[2*i+1]),"r"(i ? b1 : b0));
+}
+
+template<bool HalfQK,bool HalfPV,bool Efficient,bool K8>
 __device__ __forceinline__ void flash(
     float *y,const float *q,const float *k,const float *v,
     int rows,int keys,int heads,int window) {
@@ -63,8 +74,11 @@ __device__ __forceinline__ void flash(
         #pragma unroll
         for(int i=0;i<4;i++){
             #pragma unroll
-            for(int j=0;j<8;j++)
-                mma<HalfQK>(logits[j],Q[i],K[j*8+g][i*8+c],K[j*8+g][i*8+c+4]);
+            for(int j=0;j<8;j++) {
+                unsigned b0=K[j*8+g][i*8+c], b1=K[j*8+g][i*8+c+4];
+                if(K8) mma8(logits[j],Q[i],b0,b1);
+                else mma<HalfQK>(logits[j],Q[i],b0,b1);
+            }
         }
         #pragma unroll
         for(int r=0;r<2;r++) {
@@ -128,7 +142,8 @@ __device__ __forceinline__ void flash(
                 unsigned perm=(g&1)?0x7632:0x5410;
                 unsigned b0=__byte_perm(V[row][col],V[row+1][col],perm);
                 unsigned b1=__byte_perm(V[row+8][col],V[row+9][col],perm);
-                mma<HalfPV>(acc[j],P,b0,b1);
+                if(K8) mma8(acc[j],P,b0,b1);
+                else mma<HalfPV>(acc[j],P,b0,b1);
             }
         }
     }
@@ -150,15 +165,16 @@ __device__ __forceinline__ void flash(
         }
     }
 }
-#define FLASH64(name,qk_half,pv_half,efficient) \
+#define FLASH64(name,qk_half,pv_half,efficient,k8) \
 extern "C" __global__ void __launch_bounds__(128) name( \
     float *y,const float *q,const float *k,const float *v, \
     int rows,int keys,int heads,int window) { \
-    flash<qk_half,pv_half,efficient>(y,q,k,v,rows,keys,heads,window); \
+    flash<qk_half,pv_half,efficient,k8>(y,q,k,v,rows,keys,heads,window); \
 }
-FLASH64(flash64,false,false,false)
-FLASH64(flash64_half,true,true,false)
-FLASH64(flash64_pv16,false,true,false)
-FLASH64(flash64_efficient,false,false,true)
+FLASH64(flash64,false,false,false,false)
+FLASH64(flash64_half,true,true,false,false)
+FLASH64(flash64_pv16,false,true,false,false)
+FLASH64(flash64_efficient,false,false,true,false)
+FLASH64(flash64_k8,false,false,true,true)
 #endif
 

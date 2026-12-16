@@ -29,6 +29,7 @@ fn fused_and_flash() -> Result<()> {
     verify("1", false)?;
     verify("pv16", false)?;
     verify("efficient", false)?;
+    verify("k8", false)?;
     verify("1", true)
 }
 

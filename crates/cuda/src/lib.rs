@@ -164,6 +164,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "flash64_half",
             "flash64_pv16",
             "flash64_efficient",
+            "flash64_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -186,6 +187,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             Ok("1") => Some("flash64"),
             Ok("pv16") => Some("flash64_pv16"),
             Ok("efficient") => Some("flash64_efficient"),
+            Ok("k8") => Some("flash64_k8"),
             _ => None,
         },
         conv7: match std::env::var("IRO_CUDA_CONV7").as_deref() {
