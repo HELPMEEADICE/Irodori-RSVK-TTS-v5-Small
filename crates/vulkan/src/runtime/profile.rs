@@ -1,0 +1,180 @@
+//! Diagnostic-only GPU timestamps. Read after the usual submit fence, never
+//! overwrite slots in the same batch. Secondary command buffers keep their
+//! original scheduling and are timed as complete executions.
+use super::{Grid, Vulkan, BATCH};
+use anyhow::{ensure, Result};
+use ash::{vk, Device};
+use std::{collections::BTreeMap, time::Duration};
+
+#[derive(Default)]
+pub(super) struct Profile {
+    pool: vk::QueryPool,
+    mask: u64,
+    period: f64,
+    shapes: bool,
+    labels: Vec<String>,
+    totals: BTreeMap<String, (u64, f64)>,
+    submits: usize,
+    pub dispatches: usize,
+    pub barriers: usize,
+    pub sets: usize,
+    pub h2d: u64,
+    pub d2h: u64,
+    pub copy: u64,
+    pub captures: usize,
+    pub replays: usize,
+    pub record_time: Duration,
+}
+pub(super) fn copy_bytes(g: &Grid) -> u64 {
+    if g.shader == 0 && g.constants[0] == 4 {
+        4 * g.constants[1] as u64
+    } else {
+        0
+    }
+}
+
+fn label(grid: &Grid, shapes: bool) -> String {
+    let p = grid.constants;
+    let name = match grid.shader {
+        0 if p[0] == 0 => [
+            "add",
+            "mul",
+            "silu",
+            "swiglu",
+            "geglu",
+            "sigmoid_gate",
+            "tanh",
+            "snake",
+            "affine",
+            "shift",
+            "scale",
+            "round",
+            "softplus",
+            "exp",
+        ][p[3] as usize],
+        0 => [
+            "map",
+            "pack",
+            "gather",
+            "slice",
+            "copy",
+            "rope",
+            "mean",
+            "im2col",
+            "col2im",
+            "transpose",
+            "normal",
+            "timestep",
+            "modulate",
+        ][p[0] as usize],
+        1 => ["rmsnorm", "layernorm", "weightnorm"][p[3] as usize],
+        2 if p[3] != 0 => "gemm_packed",
+        2 => "gemm_fp32",
+        3 => "attention",
+        4 => "gemv",
+        5 => "conv7",
+        6 => "attention_sg",
+        7 => "mma",
+        8 => "mma16",
+        _ => "other",
+    };
+    if !shapes {
+        return name.into();
+    }
+    match grid.shader {
+        0 if matches!(p[0], 0 | 3 | 5 | 7 | 8) => format!("{name}_{}x{}", p[1], p[2]),
+        0 => format!("{name}_{}", p[1]),
+        _ => format!("{name}_{}x{}x{}", p[0], p[1], p[2]),
+    }
+}
+
+impl Profile {
+    pub unsafe fn new(gpu: &Vulkan) -> Result<Option<Self>> {
+        let shapes = match std::env::var("IRO_VULKAN_TIMESTAMPS").as_deref() {
+            Ok("1") => false,
+            Ok("shape") => true,
+            _ => return Ok(None),
+        };
+        let bits = gpu.adapter.timestamp_bits;
+        let period = f64::from(gpu.adapter.props.limits.timestamp_period);
+        ensure!(
+            (1..=64).contains(&bits) && period > 0.0,
+            "Vulkan queue timestamps unavailable"
+        );
+        let pool = gpu.dev.create_query_pool(
+            &vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count((2 * BATCH) as u32),
+            None,
+        )?;
+        Ok(Some(Self {
+            pool,
+            shapes,
+            mask: u64::MAX >> (64 - bits),
+            period,
+            ..Default::default()
+        }))
+    }
+    pub unsafe fn begin(&mut self, d: &Device, cmd: vk::CommandBuffer) {
+        if self.labels.is_empty() {
+            d.cmd_reset_query_pool(cmd, self.pool, 0, (2 * BATCH) as u32);
+        }
+        d.cmd_write_timestamp(
+            cmd,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            self.pool,
+            (self.labels.len() * 2) as u32,
+        );
+        self.barriers += 1;
+    }
+    pub unsafe fn end(&mut self, d: &Device, cmd: vk::CommandBuffer, name: String) {
+        d.cmd_write_timestamp(
+            cmd,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            self.pool,
+            (self.labels.len() * 2 + 1) as u32,
+        );
+        self.labels.push(name);
+    }
+    pub unsafe fn dispatched(&mut self, d: &Device, cmd: vk::CommandBuffer, grid: &Grid) {
+        self.dispatches += 1;
+        self.sets += 1;
+        self.copy += copy_bytes(grid);
+        self.end(d, cmd, label(grid, self.shapes));
+    }
+    pub unsafe fn collect(&mut self, d: &Device, count: usize) -> Result<()> {
+        ensure!(
+            self.labels.len() == count,
+            "Vulkan timestamp accounting mismatch"
+        );
+        let mut ticks = vec![0u64; count * 2];
+        d.get_query_pool_results(
+            self.pool,
+            0,
+            &mut ticks,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        )?;
+        for (name, pair) in self.labels.drain(..).zip(ticks.as_chunks::<2>().0) {
+            let ns = (pair[1].wrapping_sub(pair[0]) & self.mask) as f64 * self.period;
+            let total = self.totals.entry(name).or_default();
+            total.0 += 1;
+            total.1 += ns;
+        }
+        self.submits += 1;
+        Ok(())
+    }
+    pub unsafe fn finish(self, gpu: &Vulkan) {
+        gpu.dev.destroy_query_pool(self.pool, None);
+        let a = &gpu.arena;
+        eprintln!("vk_profile submits={} fence_waits={} dispatches={} barriers={} descriptor_updates={} captures={} capture_cpu_ms={:.6} replays={} h2d_bytes={} d2h_bytes={} copy_bytes={} page_allocations={} page_peak_bytes={} staging_bytes={} pending={} failed={}", self.submits,self.submits,self.dispatches,self.barriers,self.sets,self.captures,self.record_time.as_secs_f64()*1e3,self.replays,self.h2d,self.d2h,self.copy,a.allocations,a.peak,gpu.staging.as_ref().map_or(0,|b| b.allocated),self.labels.len(),gpu.failed);
+        let mut rows: Vec<_> = self.totals.into_iter().collect();
+        rows.sort_by(|(_, (_, a)), (_, (_, b))| b.total_cmp(a));
+        for (name, (count, total)) in rows {
+            eprintln!(
+                "vk_op {name} count={count} total_ms={:.6} mean_us={:.3}",
+                total * 1e-6,
+                total * 1e-3 / count as f64
+            );
+        }
+    }
+}

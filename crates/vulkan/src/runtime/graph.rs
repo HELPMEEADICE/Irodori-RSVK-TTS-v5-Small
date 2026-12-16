@@ -12,6 +12,9 @@ pub(super) struct Node {
     pub buffers: [vk::DescriptorBufferInfo; 4],
 }
 pub(super) struct Replay {
+    pub dispatches: usize,
+    pub barriers: usize,
+    pub copy_bytes: u64,
     device: Device,
     commands: vk::CommandPool,
     descriptors: vk::DescriptorPool,
@@ -34,6 +37,16 @@ impl Replay {
         let count = nodes.len() as u32;
         unsafe {
             let mut result = Self {
+                dispatches: nodes.len(),
+                barriers: 0,
+                copy_bytes: if engine.profile.is_some() {
+                    nodes
+                        .iter()
+                        .map(|node| super::profile::copy_bytes(&node.grid))
+                        .sum()
+                } else {
+                    0
+                },
                 device: dev.clone(),
                 commands: dev.create_command_pool(
                     &vk::CommandPoolCreateInfo::default().queue_family_index(engine.adapter.family),
@@ -87,6 +100,7 @@ impl Replay {
                 eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers");
             }
             dev.end_command_buffer(result.cmd)?;
+            result.barriers = barriers;
             Ok(result)
         }
     }

@@ -46,7 +46,7 @@ impl Instance {
                     continue;
                 }
                 let families = instance.get_physical_device_queue_family_properties(gpu);
-                let Some((family, _)) = families
+                let Some((family, queue)) = families
                     .iter()
                     .enumerate()
                     .filter(|(_, f)| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
@@ -98,7 +98,70 @@ impl Instance {
                 let info = format!("{name} · Vulkan {}.{} · {} MiB · subgroup {} · FP16 {} · BF16 ext {} · cooperative matrix ext {} · BF16 MMA {mma}",
                     vk::api_version_major(props.api_version),vk::api_version_minor(props.api_version), bytes>>20,
                     subgroup.subgroup_size, float16.shader_float16!=0,supported("VK_KHR_shader_bfloat16"),supported("VK_KHR_cooperative_matrix"));
+                if std::env::var("IRO_VULKAN_CAPS").as_deref() == Ok("1") {
+                    eprintln!("vk_caps {info} family={family} timestamp_bits={} ns_per_tick={} shared_limit={} max_storage={} subgroup_ops={:?}", queue.timestamp_valid_bits, props.limits.timestamp_period, props.limits.max_compute_shared_memory_size, props.limits.max_storage_buffer_range, subgroup.supported_operations);
+                    for name in [
+                        "VK_KHR_cooperative_matrix",
+                        "VK_NV_cooperative_matrix2",
+                        "VK_KHR_shader_bfloat16",
+                        "VK_KHR_shader_float16_int8",
+                        "VK_KHR_subgroup_size_control",
+                        "VK_EXT_subgroup_size_control",
+                        "VK_KHR_buffer_device_address",
+                        "VK_KHR_synchronization2",
+                        "VK_KHR_performance_query",
+                        "VK_EXT_memory_budget",
+                    ] {
+                        eprintln!("vk_extension {name} advertised={}", supported(name));
+                    }
+                    let mut size = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+                    let mut address = vk::PhysicalDeviceBufferDeviceAddressFeatures::default();
+                    let mut sync = vk::PhysicalDeviceSynchronization2Features::default();
+                    let mut query = vk::PhysicalDevicePerformanceQueryFeaturesKHR::default();
+                    let mut features = vk::PhysicalDeviceFeatures2::default();
+                    if props.api_version >= vk::API_VERSION_1_3
+                        || supported("VK_EXT_subgroup_size_control")
+                    {
+                        features = features.push_next(&mut size);
+                    }
+                    if props.api_version >= vk::API_VERSION_1_2
+                        || supported("VK_KHR_buffer_device_address")
+                    {
+                        features = features.push_next(&mut address);
+                    }
+                    if props.api_version >= vk::API_VERSION_1_3
+                        || supported("VK_KHR_synchronization2")
+                    {
+                        features = features.push_next(&mut sync);
+                    }
+                    if supported("VK_KHR_performance_query") {
+                        features = features.push_next(&mut query);
+                    }
+                    instance.get_physical_device_features2(gpu, &mut features);
+                    eprintln!("vk_features subgroupSizeControl={} bufferDeviceAddress={} synchronization2={} performanceCounterQueryPools={} shaderFloat16={} shaderInt8={}",
+                        size.subgroup_size_control,address.buffer_device_address,sync.synchronization2,query.performance_counter_query_pools,float16.shader_float16,float16.shader_int8);
+                    if supported("VK_KHR_cooperative_matrix") {
+                        let ext =
+                            ash::khr::cooperative_matrix::Instance::new(&self.entry, instance);
+                        match ext.get_physical_device_cooperative_matrix_properties(gpu) {
+                            Ok(mats) => {
+                                for mat in mats {
+                                    let kind = |ty: vk::ComponentTypeKHR| {
+                                        if ty.as_raw() == 1000141000 {
+                                            "BF16".to_string()
+                                        } else {
+                                            format!("{ty:?}")
+                                        }
+                                    };
+                                    eprintln!("vk_matrix {:?} {}x{}x{} A={} B={} C={} result={} saturating={}",mat.scope, mat.m_size,mat.n_size,mat.k_size,kind(mat.a_type),kind(mat.b_type),kind(mat.c_type),kind(mat.result_type),mat.saturating_accumulation);
+                                }
+                            }
+                            Err(err) => eprintln!("vk_matrix unavailable {err}"),
+                        }
+                    }
+                }
                 list.push(Adapter {
+                    timestamp_bits: queue.timestamp_valid_bits,
                     // Intel RaptorLake-S advertises SHUFFLE but fails a
                     // numerical QK test on this kernel. Keep the portable
                     // path on devices outside the validated vendor family.
@@ -133,6 +196,7 @@ impl Instance {
 }
 
 pub(super) struct Adapter {
+    pub timestamp_bits: u32,
     pub shuffle: bool,
     has_budget: bool,
     pub mma: bool,

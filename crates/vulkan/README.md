@@ -42,6 +42,14 @@ cargo run --release -p iro-vulkan --example profile -- --short
 Remove-Item Env:IRO_VULKAN_SMALL_MMA
 ```
 
+## 时间戳诊断
+
+设置 `IRO_VULKAN_CAPS=1` 后运行 `irodori devices`，标准错误会输出设备扩展、队列时间戳位数和周期、子组功能、部分可用特性及 KHR 协作矩阵形状。扩展名未列出时，部分功能可能已进入 Vulkan 核心；以实际 feature 位为准。performanceCounterQueryPools 仅描述能力，不代表已采集硬件计数器。
+
+使用 `IRO_VULKAN_TIMESTAMPS=1` 在设备关闭时向标准错误打印整个进程内该设备的累计数据，设为 `shape` 按主要形状再拆分。每次主命令中的调度、传输和二级命令执行前后记录 BOTTOM_OF_PIPE 时间戳，使用原有提交 fence 后读取，按队列有效位宽处理回绕。图重放作为整体计时，内部调度、同步和复制按实际重放次数累计。搭配 `IRO_NO_GRAPH=1` 查看未融合时的完整算子分布。时间戳、驱动排队及并行命令可影响归因，正式端到端计时应关闭上述变量和追踪。
+
+`vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
+
 ## 计算路径
 
 - 通用路径要求 Vulkan 1.1、计算队列、四个 storage buffer 绑定、128 个工作组线程和至少 16 KiB 工作组共享内存。枚举时排除 CPU 设备，优先独显。每个张量须满足该设备的 `maxStorageBufferRange`，超限会返回错误。

@@ -8,12 +8,14 @@ use ash::{vk, Device};
 use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
 mod graph;
+mod profile;
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
 const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
 
 struct Vulkan {
+    profile: Option<profile::Profile>,
     _instance: Instance,
     adapter: Adapter,
     dev: Device,
@@ -45,8 +47,11 @@ struct Vulkan {
 impl Drop for Vulkan {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.dev.device_wait_idle();
+            if let Some(profile) = self.profile.take() {
+                profile.finish(self);
+            }
             let d = &self.dev;
-            let _ = d.device_wait_idle();
             d.destroy_command_pool(self.pool, None);
             self.graph = None;
             self.retired.clear();
@@ -104,6 +109,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
         };
         let queue = dev.get_device_queue(adapter.family, 0);
         let mut engine = Box::new(Vulkan {
+            profile: None,
             _instance: instance,
             adapter,
             dev,
@@ -132,6 +138,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             replays: 0,
         });
         engine.init()?;
+        engine.profile = profile::Profile::new(&engine)?;
         Ok(engine)
     }
 }
@@ -142,6 +149,9 @@ impl Vulkan {
         let node = Node { grid, buffers };
         unsafe {
             node.record(self, self.cmd, self.sets[self.pending - 1]);
+            if let Some(p) = &mut self.profile {
+                p.dispatched(&self.dev, self.cmd, &node.grid);
+            }
         }
         if let Some(capture) = &mut self.capture {
             if capture.len() < 8192 {
@@ -300,6 +310,9 @@ impl Vulkan {
                 )?;
             }
             self.barrier(self.cmd);
+            if let Some(p) = &mut self.profile {
+                p.begin(&self.dev, self.cmd);
+            }
         }
         self.pending += 1;
         Ok(())
@@ -396,8 +409,16 @@ impl Backend for Vulkan {
     }
     fn graph_end(&mut self) -> Result<()> {
         if let Some(nodes) = self.capture.take().filter(|x| !x.is_empty()) {
+            let start = self.profile.as_ref().map(|_| std::time::Instant::now());
             match Replay::build(self, nodes) {
-                Ok(graph) => self.graph = Some(graph),
+                Ok(graph) => {
+                    if let (Some(p), Some(start)) = (&mut self.profile, start) {
+                        p.sets += graph.dispatches;
+                        p.record_time += start.elapsed();
+                        p.captures += 1;
+                    }
+                    self.graph = Some(graph);
+                }
                 Err(e) => eprintln!("Vulkan replay disabled for this interval: {e}"),
             }
         }
@@ -415,6 +436,14 @@ impl Backend for Vulkan {
         self.record()?;
         unsafe {
             self.dev.cmd_execute_commands(self.cmd, &[cmd]);
+            if let Some(p) = &mut self.profile {
+                let graph = self.graph.as_ref().unwrap();
+                p.dispatches += graph.dispatches;
+                p.barriers += graph.barriers;
+                p.copy += graph.copy_bytes;
+                p.replays += 1;
+                p.end(&self.dev, self.cmd, "replay".into());
+            }
         }
         self.replays += 1;
         Ok(true)
@@ -469,6 +498,10 @@ impl Backend for Vulkan {
                     dst.buffer,
                     &[region],
                 );
+                if let Some(p) = &mut self.profile {
+                    p.h2d += size;
+                    p.end(&self.dev, self.cmd, "h2d".into());
+                }
             }
             self.cursor += size.next_multiple_of(4);
         }
@@ -490,6 +523,11 @@ impl Backend for Vulkan {
                     self.staging.as_ref().unwrap().raw,
                     &[region],
                 );
+                if let Some(p) = &mut self.profile {
+                    p.d2h += chunk.len() as u64;
+                    p.barriers += 1;
+                    p.end(&self.dev, self.cmd, "d2h".into());
+                }
                 self.dev.cmd_pipeline_barrier(
                     self.cmd,
                     vk::PipelineStageFlags::TRANSFER,
@@ -578,6 +616,9 @@ impl Backend for Vulkan {
                 self.done,
             )?;
             d.wait_for_fences(&[self.done], true, u64::MAX)?;
+            if let Some(p) = &mut self.profile {
+                p.collect(d, self.pending)?;
+            }
             d.reset_fences(&[self.done])?;
             d.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
         }

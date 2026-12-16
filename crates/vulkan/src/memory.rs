@@ -9,6 +9,7 @@ const PAGE: u64 = 64 << 20;
 pub const STAGE: u64 = 32 << 20;
 
 pub struct Buffer {
+    pub allocated: u64,
     pub raw: vk::Buffer,
     pub memory: vk::DeviceMemory,
     device: Device,
@@ -39,6 +40,7 @@ impl Buffer {
                 None,
             )?;
             let mut buffer = Self {
+                allocated: 0,
                 raw,
                 memory: vk::DeviceMemory::null(),
                 device: device.clone(),
@@ -72,6 +74,7 @@ impl Buffer {
                     None,
                 ) {
                     Ok(memory) => {
+                        buffer.allocated = req.size;
                         buffer.memory = memory;
                         device.bind_buffer_memory(raw, memory, 0)?;
                         return Ok(buffer);
@@ -121,6 +124,9 @@ struct Page {
 
 #[derive(Default)]
 pub struct Arena {
+    pub allocated: u64,
+    pub peak: u64,
+    pub allocations: u64,
     pages: Vec<Option<Page>>,
     slots: HashMap<Id, (usize, u64, u64, u64)>,
     next: Id,
@@ -157,6 +163,9 @@ impl Arena {
         } else {
             let n = if dedicated { aligned } else { PAGE };
             let buffer = Buffer::new(device, &adapter.mem, n, false)?;
+            self.allocated += buffer.allocated;
+            self.peak = self.peak.max(self.allocated);
+            self.allocations += 1;
             let mut gaps = Gaps::default();
             if n > aligned {
                 gaps.put(aligned, n - aligned)
@@ -197,6 +206,7 @@ impl Arena {
         let p = self.pages[idx].as_mut().unwrap();
         p.count -= 1;
         if p.count == 0 {
+            self.allocated -= p.buffer.allocated;
             self.pages[idx] = None;
         } else {
             p.gaps.put(offset, len);
