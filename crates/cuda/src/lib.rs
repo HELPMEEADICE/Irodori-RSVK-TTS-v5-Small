@@ -488,6 +488,24 @@ impl Cuda {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
+        // Only the all-valid speaker/prefix attention uses empty gaps.
+        // The recorded shape also selects K16 on graph replay.
+        if padded == keys {
+            measure!(self, "flash64_efficient", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["flash64_efficient"])
+                    .arg(&y)
+                    .arg(&q)
+                    .arg(&k)
+                    .arg(&v)
+                    .arg(&(rows as u32))
+                    .arg(&(keys as u32))
+                    .arg(&(heads as u32))
+                    .arg(&0u32)
+                    .launch(cfg)?;
+            });
+            return Ok(());
+        }
         measure!(self, "masked_k8", Call::Kernel, unsafe {
             self.stream
                 .launch_builder(&self.f["masked_k8"])
@@ -1263,6 +1281,9 @@ impl Backend for Cuda {
     fn prefer_masked_attention(&self) -> bool {
         self.supports_joint_k8() && std::env::var("IRO_CUDA_MASKED").as_deref() == Ok("1")
     }
+    fn prefer_encoder_attention(&self) -> bool {
+        self.supports_joint_k8() && std::env::var("IRO_CUDA_ENCODER_K16").as_deref() == Ok("1")
+    }
     fn prefer_encoder_linear(&self) -> bool {
         self.encoder.is_some()
     }
@@ -1317,7 +1338,10 @@ impl Backend for Cuda {
         keys: usize,
         spans: &[(usize, usize)],
     ) -> Result<bool> {
-        if !self.supports_joint_k8() || heads > 65535 || spans.len() > 4 || spans.is_empty() {
+        if !self.supports_joint_k8() || heads > 65535 || spans.len() > 4 {
+            return Ok(false);
+        }
+        if spans.is_empty() && !(heads == 12 && rows == keys && self.prefer_encoder_attention()) {
             return Ok(false);
         }
         ensure!(![q, k, v].contains(&out), "masked attention alias");

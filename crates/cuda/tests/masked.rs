@@ -13,6 +13,70 @@ fn data(g: &mut dyn Backend, bytes: &[u8]) -> Result<Id> {
     Ok(id)
 }
 
+/// Set IRO_CUDA_TEST_ENCODER to the prefix-sdp capture to compare the
+/// first real encoder head group against the cuDNN result as well.
+#[test]
+#[ignore = "requires CUDA SM120"]
+fn encoder_k16() -> Result<()> {
+    std::env::set_var("IRO_CUDA_ENCODER_K16", "1");
+    let mut g = iro_cuda::open(0)?;
+    g.set_bf16(true);
+    if !g.prefer_encoder_attention() {
+        return Ok(());
+    }
+    let root = std::env::var_os("IRO_CUDA_TEST_ENCODER");
+    for rows in [65, 13] {
+        let len = rows * 768;
+        let mut value = vec![0; len * 4];
+        value[..768 * 4].copy_from_slice(&1f32.to_le_bytes().repeat(768));
+        let bits = (1. / rows as f32).to_bits();
+        let rounded = (bits + 32767 + ((bits >> 16) & 1)) & 0xffff0000;
+        let [q, k, v, expected] = if let Some(dir) = root.as_ref().filter(|_| rows == 13) {
+            let read = |key| fs::read(Path::new(dir).join(format!("default_{key}.f32")));
+            [read("q")?, read("k")?, read("v")?, read("y")?]
+        } else {
+            [
+                vec![0; len * 4],
+                vec![0; len * 4],
+                value,
+                rounded.to_le_bytes().repeat(len),
+            ]
+        };
+        let [q, k, v] = [data(&mut *g, &q)?, data(&mut *g, &k)?, data(&mut *g, &v)?];
+        let tmp = g.alloc(len * 4)?;
+        let y = g.alloc(len * 4)?;
+        assert!(!g.masked_attention(tmp, q, k, v, rows, 20, rows, &[])?);
+        g.graph_begin();
+        ensure!(g.masked_attention(tmp, q, k, v, rows, 12, rows, &[])?);
+        g.run(
+            Op::Map {
+                kind: 11,
+                len,
+                d: 768,
+                scale: 1.,
+            },
+            y,
+            tmp,
+            0,
+            0,
+        )?;
+        g.graph_end()?;
+        let mut actual = vec![0; len * 4];
+        g.download(y, &mut actual)?;
+        ensure!(actual == expected, "encoder K16 eager {rows}");
+        actual.fill(0);
+        g.upload(y, &actual)?;
+        ensure!(g.graph_replay()?);
+        g.download(y, &mut actual)?;
+        ensure!(actual == expected, "encoder K16 graph {rows}");
+        g.graph_abort();
+        for id in [q, k, v, tmp, y] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}
+
 fn check(
     g: &mut dyn Backend,
     q: &[u8],
