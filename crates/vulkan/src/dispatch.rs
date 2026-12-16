@@ -5,7 +5,8 @@ pub const SHUFFLE: usize = 6;
 pub const NORM64: usize = 7;
 pub const FMA_MLP: usize = 8;
 pub const EFFICIENT: usize = 9;
-pub const SHADERS: [&[u8]; 10] = [
+pub const MONO: usize = 10;
+pub const SHADERS: [&[u8]; 11] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -16,6 +17,7 @@ pub const SHADERS: [&[u8]; 10] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/norm64.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/fma_mlp.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/mono.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -43,6 +45,10 @@ fn elements(dims: &[usize]) -> Result<usize> {
 }
 
 impl Grid {
+    pub fn mono(rows: usize) -> Result<Self> {
+        let [x, y] = split(rows.div_ceil(4));
+        Self::new(MONO, [x, y, 1], &[rows, 96, 7])
+    }
     pub fn conv7(rows: usize, c: usize, d: usize) -> Result<Self> {
         let [y, z] = split(rows.div_ceil(32));
         Self::new(5, [c.div_ceil(64), y, z], &[rows, c, d])

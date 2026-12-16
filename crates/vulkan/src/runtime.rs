@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, EFFICIENT, FMA_MLP, NORM64, SHADERS, SHUFFLE},
+    dispatch::{Grid, EFFICIENT, FMA_MLP, MONO, NORM64, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -269,6 +269,7 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
+                || (i == MONO && std::env::var("IRO_MONO7").as_deref() != Ok("1"))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
@@ -278,25 +279,19 @@ impl Vulkan {
             match self.create_pipeline(bytes, specialize) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
-                    if matches!(i, SHUFFLE | NORM64 | FMA_MLP | EFFICIENT)
+                    if matches!(i, SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO)
                         || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
-                    if i == EFFICIENT {
-                        self.efficient = false;
-                        self.pipelines.push(vk::Pipeline::null());
-                    } else if i == FMA_MLP {
-                        self.fma_mlp = false;
-                        self.pipelines.push(vk::Pipeline::null());
-                    } else if i == NORM64 {
-                        self.norm64 = false;
-                        self.pipelines.push(vk::Pipeline::null());
-                    } else if i == SHUFFLE {
-                        self.adapter.shuffle = false;
-                        self.pipelines.push(vk::Pipeline::null());
-                    } else {
-                        self.adapter.mma = false;
+                    match i {
+                        EFFICIENT => self.efficient = false,
+                        FMA_MLP => self.fma_mlp = false,
+                        NORM64 => self.norm64 = false,
+                        SHUFFLE => self.adapter.shuffle = false,
+                        MONO => {}
+                        _ => self.adapter.mma = false,
                     }
+                    self.pipelines.push(vk::Pipeline::null());
                 }
                 Err(error) => return Err(error).with_context(|| format!("Vulkan pipeline {i}")),
             }
@@ -445,6 +440,27 @@ impl Backend for Vulkan {
             "undersized conv7 buffer"
         );
         self.enqueue(Grid::conv7(rows, channels, dilation)?, views)?;
+        Ok(true)
+    }
+    fn conv7_mono(&mut self, out: Id, x: Id, w: Id, b: Id, rows: usize) -> Result<bool> {
+        if self.pipelines[MONO] == vk::Pipeline::null() {
+            return Ok(false);
+        }
+        let buffers = [
+            self.arena.view(out)?,
+            self.arena.view(x)?,
+            self.arena.view(w)?,
+            self.arena.view(b)?,
+        ];
+        let size = rows.checked_mul(96 * 4).context("mono7 size")? as u64;
+        ensure!(
+            buffers[0].range >= size / 96
+                && buffers[1].range >= size
+                && buffers[2].range >= 96 * 7 * 4
+                && buffers[3].range >= 4,
+            "undersized mono7 buffer"
+        );
+        self.enqueue(Grid::mono(rows)?, buffers)?;
         Ok(true)
     }
     fn driver_memory(&self) -> Option<(usize, usize)> {

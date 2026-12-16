@@ -111,3 +111,88 @@ fn residuals() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "scheduled Vulkan device required with IRO_MONO7=1"]
+fn mono() -> Result<()> {
+    let index = std::env::var("IRO_VULKAN_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut g = iro_vulkan::open(index)?;
+    for rows in [1usize, 3, 4, 5, 31, 257, 33024, 66048] {
+        if rows * 96 * 7 * 4 > g.max_buffer_bytes() {
+            continue;
+        }
+        let x = g.alloc(rows * 96 * 4)?;
+        let w = g.alloc(96 * 7 * 4)?;
+        let b = g.alloc(4)?;
+        let y = g.alloc(rows * 4)?;
+        let cols = g.alloc(rows * 96 * 7 * 4)?;
+        g.normal(x, rows * 96, 42, 0)?;
+        g.normal(w, 96 * 7, 42, 1)?;
+        g.normal(b, 1, 42, 2)?;
+        let run = |g: &mut dyn Backend, direct: bool| -> Result<()> {
+            if direct {
+                assert!(g.conv7_mono(y, x, w, b, rows)?);
+            } else {
+                g.run(
+                    Op::Im2col {
+                        rows,
+                        input: rows,
+                        channels: 96,
+                        k: 7,
+                        stride: 1,
+                        pad: 3,
+                        dilation: 1,
+                    },
+                    cols,
+                    x,
+                    0,
+                    0,
+                )?;
+                g.run(
+                    Op::Linear {
+                        m: rows,
+                        n: 1,
+                        k: 672,
+                        bf16: false,
+                    },
+                    y,
+                    cols,
+                    w,
+                    b,
+                )?;
+            }
+            Ok(())
+        };
+        let mut result = [vec![0u32; rows], vec![0u32; rows]];
+        let mut times = [Vec::new(), Vec::new()];
+        for repeat in 0..8 {
+            for index in [repeat % 2, 1 - repeat % 2] {
+                let start = Instant::now();
+                for _ in 0..4 {
+                    run(g.as_mut(), index == 1)?;
+                }
+                g.sync()?;
+                if repeat == 0 {
+                    g.download(y, bytemuck::cast_slice_mut(&mut result[index]))?;
+                } else {
+                    times[index].push(start.elapsed().as_secs_f64() * 1e6 / 4.);
+                }
+            }
+        }
+        for (i, (&a, &b)) in result[0].iter().zip(&result[1]).enumerate() {
+            assert!(f32::from_bits(a).is_finite());
+            assert_eq!(a, b, "mono7 rows={rows}, index={i}");
+        }
+        let [old, new] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[3]
+        });
+        println!("mono7 rows={rows} exact; median_us im2col_gemv={old:.3} direct={new:.3}");
+        for id in [x, w, b, y, cols] {
+            g.free(id)?;
+        }
+    }
+    Ok(())
+}

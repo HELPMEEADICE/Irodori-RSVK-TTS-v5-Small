@@ -52,6 +52,10 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## 末端单声道投影实验
+
+`IRO_MONO7=1` 对 DACVAE 最后的 96→1 声道七点 FP32 卷积启用直接计算。四个相邻输出共享十行输入，累加顺序和 32 线程归约树均与 im2col 加 GEMV 一致，原始时间维边缘补零，不分配展开张量。运行 `cargo test --offline --release -p iro-vulkan --test conv7 mono -- --ignored --nocapture` 进行逐位核验和交替计时。
+
 ## BF16 分块注意力实验
 
 `IRO_VULKAN_SDPA=efficient` 为 BF16 主模型启用 64×64 在线 softmax，要求 NVIDIA、32 线程子组 shuffle、16×16×16 BF16 协作矩阵和至少 41216 字节共享内存。QK 与 PV 采用 FP32 累积，按 log₂ 单位缩放分数，按两组 32 列归约分母，未归一化的概率舍入至 BF16。局部窗口和末块使用相同掩码逻辑。FP16、FP32 或不支持的设备沿用先前路径。
