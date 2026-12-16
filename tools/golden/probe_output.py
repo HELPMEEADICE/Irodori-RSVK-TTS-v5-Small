@@ -80,6 +80,9 @@ def main():
             report("mm_fp32_bias" + suffix, (high + bias.float()).bfloat16())
             report("mm_cast_bias" + suffix, high.bfloat16() + bias)
         if args.profile_rows:
+            # Local microbenchmark fixtures only. Never package or commit them.
+            for name, tensor in (("weight", weight), ("bias", bias)):
+                tensor.float().cpu().contiguous().numpy().tofile(args.out / f"out_proj_{name}.f32")
             # Reuse real activations. Only the original M is a model accuracy test.
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
             for m in dict.fromkeys(args.profile_rows):

@@ -170,6 +170,25 @@ $extra = "golden/phase2/rf-bf16"
 & $py -B -X utf8 tools/golden/probe_output.py --models "$ref/models" --base $base --extra golden/phase2/ffn-bf16 --rust $rustTrace --out golden/phase2/outproj
 ~~~
 
-最后一条命令要求 `$rustTrace` 指向首步 `block_all_11` 与 Python 逐位一致的追踪目录。若需隔离上游影响，先注入相同的前级输入并确认块输出一致。`capture_rf.py --step N` 支持选择第 0 至 39 步的 RF 注意力和整块追踪，仍执行全部 40 步。默认第 0 步。另存 `rf_out_norm` 和 `rf_out_proj` 供定位。可选 `--rf-mlp N` 导出指定块的三组线性权重、输入、输出和 SwiGLU 结果，按 FP32 展开原 BF16 值。该选项生成的权重仅作本机开发诊断，禁止提交或分发。
+最后一条命令要求 `$rustTrace` 指向所选步 `block_all_11` 与 Python 逐位一致的追踪目录。`capture_rf.py --step N` 支持选择第 0 至 39 步的 RF 注意力和整块追踪，仍执行全部 40 步。默认第 0 步。另存 `rf_out_norm` 和 `rf_out_proj` 供定位。可选 `--rf-mlp N` 导出指定块的三组线性权重、输入、输出和 SwiGLU 结果，按 FP32 展开原 BF16 值。该选项生成的权重仅作本机开发诊断，禁止提交或分发。
 
 相同 BF16 三句输入的实测结果显示，不同层的偏置处理无法共用一种规则。AdaLN 升维按原 CFG 行数、FP32 加偏置后再转 BF16，与参考 3686400 个值全部一致。若在偏置前先转 BF16，则差 265410 个。首步 RF 输出的矩阵则为 354 × 1280 乘 1280 × 32。在 PyTorch 开启 BF16 低精度归约许可时，`F.linear`、带向量偏置的 `addmm`、直接 BF16 输出的 `mm` 再加 BF16 偏置都与参考速度逐位一致。保留 FP32 输出再加偏置与当时的 Rust 结果逐位一致。将 FP32 输出先转 BF16 再加偏置仍差 2164 个值。投影脚本记录归约许可和实测结果，不能据此断定 cuBLAS 选择了哪种内部算法。
+
+在 `candidates.py` 的结果表查看 `first_velocity_diff` 和 `first_step_diff`，索引从零开始，空白表示该组逐位相同。以关闭 CFG 后的首步为例，以下命令通过 `--extra` 内的清单自动设置 `IRO_TRACE_STEP`。注入前先保存本端计算值，因此在 `out_norm` 行检查 `rf_out_norm`，在 `out_proj` 行检查 `rf_out_proj`。禁止把这些注入行当成生产数值或性能。
+
+~~~powershell
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $base --out golden/phase2/step20 --step 20
+& $py -B -X utf8 tools/golden/ablate.py --models "$ref/models" --backend cuda --base $base --extra golden/phase2/step20 --out golden/phase2/step20-cuda --modes baseline step_inputs out_norm out_proj
+& $py -B -X utf8 tools/golden/probe_output.py --models "$ref/models" --base $base --extra golden/phase2/ffn-bf16 --rust $rustTrace --out golden/phase2/outrows --profile-rows 25 50 100 125 160 177 200 250 354 500 750 1000 1125 1500 2250 3000
+~~~
+
+最后一条命令用首步归一化向量重复或截断至 M 行，保持权重和偏置不变。除原始 M 外，这些形状仅用于确定库调度。根据 [cuBLASLt 日志选项](https://docs.nvidia.com/cuda/archive/12.8.1/cublas/index.html#cublaslt-logging) 在导入 PyTorch 前启用日志。2026-12-17 同卡、cuBLAS 12.8.4、PyTorch 2.10.0+cu128、BF16、K=1280、N=32，`cublaslt.log` 的 `[Trace][cublasLtMatmul]` 记录如下。所有行采用算法 21、FP32 计算、BF16 输出、偏置尾处理、1 MiB 工作区上限。
+
+| 行数 M | tile | stages | numSplitsK |
+|---|---|---|---|
+| 25、50、1500、3000 | 32×32 | 128×2 | 未报告拆分 |
+| 750、1000、1125、2250 | 16×16 | 128×2 | 未报告拆分 |
+| 100、125、160、177、250、354 | 32×32 | 128×1 | 9 |
+| 200、500 | 32×32 | 128×1 | 8 |
+
+开启低精度归约的两组拆分配置使用 `REDUCTION_SCHEME_OUTPUT_TYPE`，重复输入的输出均与 354 行 Python 原始投影逐位一致。未报告拆分的两组配置则都与禁用低精度归约的矩阵偏置 `addmm` 结果逐位相同。仅对 354 行关闭低精度归约许可时，库仍报告同一 tile、stages 和 9 个拆分，归约变为 `REDUCTION_SCHEME_COMPUTE_TYPE`。上述数据不能外推成其他显卡、库版本或任意 M 的调度规则。
