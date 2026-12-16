@@ -30,6 +30,24 @@ $baseline = Join-Path 'golden/suite' $run.Name
 
 Rust 通过 `--noise` 读取每个案例的 Python 初始噪声，按实际主模型精度保存为小端 FP32。逐层追踪使用 `--tile 0`，关闭图重放，避免分块覆盖中间张量。加 `-Replay` 会在相同参数和噪声下再跑一次无追踪、默认分块路径并对比 WAV，适用时由后端启用图重放。脚本只检查精度，性能请另用无追踪基准。
 
+### 核对套件的版本与输入
+
+从 fce8c58 起，`suite.py` 在完成参考数据准备后、首次 Rust 合成前写入批次目录的 `run.json`。保留原 `summary.json` 和各案例的 `report.json` 格式。指定实际运行时的同一份程序和批次，以下检查仅用 CPU。
+
+~~~powershell
+$exe = '.\target\release\irodori.exe'
+$meta = Get-Content "$baseline/run.json" -Raw -Encoding utf8 | ConvertFrom-Json
+if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ne $meta.exe_sha256) {
+    throw '当前程序与该批次的 SHA256 不同'
+}
+$meta | Select-Object started_utc,backends,cases,steps,seed,replay,exe_sha256,suite_sha256
+$meta.host
+$meta.flags
+$meta.references.bf16
+~~~
+
+每次合成前后均重新核对 EXE，若在批次中被替换，对应案例记为失败。`flags` 只记录启动时已设置的相关开关，`IRO_INJECT_DIR` 只显示是否存在。`suite.py` 继承环境，正式验收宜使用无注入、无追踪筛选、无强制关图的独立会话。`references` 按样例记录参考清单、原始噪声和 WAV 的 SHA256，以及捕获时的 PyTorch 版本、精度和两项 TF32 设置。命中缓存时，当前环境变量不能证明当初捕获的实际调度。旧批次仍可汇总，缺少 `run.json` 时另查当次执行日志与保留的二进制。
+
 ## 回归阈值
 
 所有必需文件都必须存在，元素数量相同、非空且无 NaN 或 Inf。全部词元 ID 和初始噪声必须逐字节一致。脚本检查每个分支的编码层、首步每个注意力与 Transformer 块、40 步速度和 41 个状态、最终 latent、编解码各级以及 FP32 音频与 PCM16 WAV。
@@ -65,7 +83,7 @@ $check = Join-Path 'golden/suite' $latest.Name
 
 ## 附加多句诊断
 
-使用开发 Python 运行以下命令，在同一份 177 帧噪声下逐后端比较，不同精度各自生成 Python 参考。逐层套件以外的这个输入目前有波形超限，脚本返回 1 并保留 CSV。输出目录另选新路径可保留旧结果。可传 `--existing` 指向此前生成的六个对照文件所在目录，仅做 CPU 复核。
+使用开发 Python 运行以下命令，在同一份 177 帧噪声下逐后端比较，不同精度各自生成 Python 参考。第一阶段的 BF16 波形曾超限，15f7524 的双端三句对照见 [NUMERICAL_VALIDATION.md](../../NUMERICAL_VALIDATION.md)。脚本超限时返回 1 并保留 CSV。输出目录另选新路径可保留旧结果。可传 `--existing` 指向此前生成的六个对照文件所在目录，仅做 CPU 复核。
 
 ~~~powershell
 & "$ref/build_venv/python.exe" -B -X utf8 tools/golden/passage.py --reference $ref --out golden/passage
@@ -95,7 +113,7 @@ $extra = "golden/phase2/rf-bf16"
 & $py -B -X utf8 tools/golden/audit_euler.py $base golden/phase2/ablate-cuda/baseline
 ~~~
 
-`capture_rf.py` 只接受无参考、固定时长、默认 CFG 的 40 步文本样本。关闭 TF32，重新执行无图 Python 模型，与原始捕获的初始噪声、最终 latent、FP32 音频逐字节核对。三者任一不符时禁止拼接。输出含 40 行正余弦和时间嵌入、[72,40,1280] AdaLN 表、首步各块全部 CFG 行、条件 KV、文本与主分支注意力 Q/K/V/Y。RF K/V 只去掉完全掩蔽的键，布局为 [有效行,头数,64]。选择 `--text-mlp` 还会记录文本每层 MLP 的归一化、输入投影、门控乘积和输出投影。
+`capture_rf.py` 支持默认独立 CFG 的 40 步文本、标签与续写。关闭 TF32，重新执行无图 Python 模型，与原始捕获的初始噪声、最终 latent、FP32 音频逐字节核对。三者任一不符时禁止拼接。输出含 40 行正余弦和时间嵌入、[72,40,1280] AdaLN 表、首步各块全部 CFG 行、条件 KV、文本与主分支注意力 Q/K/V/Y。RF K/V 只去掉完全掩蔽的键，布局为 [有效行,头数,64]。选择 `--text-mlp` 还会记录文本每层 MLP 的归一化、输入投影、门控乘积和输出投影。续写需同时提供历史音频和原文，不支持 `--text-mlp`。
 
 `ablate.py` 每次新建进程，使用 `--tile 0` 和无图追踪，不用于性能数据。报告比较的是各注入点**覆盖之前**的 Rust 值。脚本核对 SHA256、实际注入名称和执行参数，输出每组的 `report.json`、`spectral.json`、音频和汇总 CSV。任一等长波形未满足原短句波形报警值时退出 1。注入组只用于诊断，不能作为生产路径的验收。可通过 `--modes` 选择下表中的一个或多个模式。
 
@@ -109,7 +127,9 @@ $extra = "golden/phase2/rf-bf16"
 | blocks、attention | 首步所有块输入及 KV 和调制表、首步注意力输入及 KV |
 | latent、decoder | 最终 latent、从 latent 到每级解码输出全部注入 |
 | duration、duration_text、duration_y | 自动时长、时长预测器输入对齐、文本 SDPA 输出对齐 |
-| reference | 向参考音频编码器之后注入相同 latent，仅配合短句套件的 FP32 ref 使用 |
+| out_norm、out_proj | 注入末块全部分支输出、输出投影前归一化结果 |
+| pcm、encoded、reference | 注入预处理后波形、encoder_6、参考 latent |
+| speaker、prefix | 注入说话人条件或前缀编码结果，分别适用于参考和续写 |
 
 时长模式要另传 `--base` 指向使用 `capture.py --predict` 的自动时长对照。仅比较词元、文本和时长，避免对不同长度的音频做逐点度量。若用 `duration_y`，请确保补充张量与自动时长对照来自相同的文本和精度。解码模式按层进行大文件复制，预留额外磁盘空间。参考模式不需要补充张量。
 
@@ -259,7 +279,19 @@ $extra = "golden/phase2/rf-bf16"
 & $py -B -X utf8 tools/golden/summarize.py --run short=$suiteDir --run passage=$candidateDir --run long=golden/phase2/long-matrix --out benchmarks/numerical-check.csv
 ~~~
 
-`summarize.py` 只用 CPU，按 `--run 标签=目录` 读取带 `summary.json` 的 suite 批次、带 `run.json` 的候选矩阵或单次 60 秒结果，也支持多组长句的 `results.csv` 目录。重新核对实际 WAV 的 SHA256。CSV 仅含便携标签、指标、状态和摘要值，不拷贝异常文本或本地路径。未测量项目留空，原报告超限标为 `fail`，缺少文件或 WAV 损坏标为 `incomplete`，任一情况均返回非零。长句的 `first_step_diff` 和 `first_velocity_diff` 仅指已保存步骤中的首处差异。`pcm_path` 与 `lsd_path` 分别注明 PCM 指标与频谱来源。新版 `long.py` 优先按 `last.compact_tail` 选取实际分块接缝。
+`summarize.py` 只用 CPU，按 `--run 标签=目录` 读取带 `summary.json` 的 suite 批次、带 `run.json` 的候选矩阵或单次 60 秒结果，也支持多组长句的 `results.csv` 目录。重新核对实际 WAV 的 SHA256。CSV 仅含便携标签、指标、状态和摘要值，不拷贝异常文本或本地路径。新版 `long.py` 优先按 `last.compact_tail` 选取实际分块接缝。
+
+### 失败分类与统计范围
+
+| 现象 | 复核方法 |
+|---|---|
+| 版本、输入或设备设置不符 | 查 `run.json` 和各端 `stats.json` 的后端、精度、种子、步数、采样率。先查必需张量与噪声 SHA，再比数值。进程提前退出时可能只有部分目录，需按预期案例与后端逐项核对。 |
+| `incomplete` | 汇总所需报告缺项、不可读或 WAV 哈希不符。保留日志，在新目录重跑缺失项。 |
+| `fail` | 已收集到错误。先查 `summary.json` 的进程错误与 `report.json` 的具体阈值项。长度不同要先核对原始预测值和舍入帧数，禁止平移、裁切或补零对齐波形。 |
+| `pass` 但 `trace_replay_exact=False` | 追踪和生产都可能在阈值内。检查 `audio.wav` 与 `replay.wav` 的实际 PCM、图和分块实现。要求逐位保持的变更仍需同端新旧程序复测。 |
+| 波形峰值、突变或边界告警 | `pcm_rail_count` 计数包含舍入到正负端点的样本。对照 `audio.f32` 判断是否真正越界。`spectral.json` 的 `flagged_blocks` 检查全段，`flagged_boundaries` 只检查指定接缝。按告警位置试听并核对参考波形。 |
+
+`fail` 或 `incomplete` 均使汇总返回非零。`first_step_diff` 和 `first_velocity_diff` 只在已比较的张量内取最早差异。完整套件覆盖全部 40 次评估，五组附加 BF16 和长句仅比较速度 0、19、20、39 与状态 0、1、19、20、21、39、40。空白可能表示缺少该指标或已查点全同。`samples` 为单声道样本数，每帧 1920 点。`*_l2` 为相对 L2，`pcm_max` 为归一化幅度差，`audio_snr`、`pcm_snr` 和 `lsd1024` 单位均为 dB。`pcm_path` 与 `lsd_path` 分别注明 PCM 和频谱的来源，末两列 SHA256 覆盖整个 WAV 文件。
 
 ### 五组独立 BF16 回归
 
@@ -308,13 +340,29 @@ RTX 5080 Laptop 上 PyTorch 2.10.0+cu128 对 BF16 32→1280 带偏置投影的 7
 ~~~powershell
 $full = "golden/suite/python/continuation"
 $cont = "golden/phase2/bf16-extra/python/continuation"
-& $py -B -X utf8 tools/golden/audit_reference.py --base $full --rust $rustContinuation
+$rustContinuation = Join-Path $baseline "cuda-continuation"
+& $py -B -X utf8 tools/golden/audit_reference.py --base $full --rust $rustContinuation --models "$ref/models"
 & $py -B -X utf8 tools/golden/ablate.py --models "$ref/models" --backend vulkan --exe $exe --base $cont --extra $full --modes baseline pcm encoded reference prefix latent --out golden/phase2/continuation-diagnostic
 ~~~
 
 `audit_reference.py` 仅用 CPU，支持 48 kHz 单声道 PCM16、目标 −16 LUFS、时长为 200 ms 的整数倍且不少于半秒。先核对原始采样，再分别比较两级滤波器前馈与反馈的计算次序，最后统计进入 BF16 编码器时不同的元素及四帧块。2 秒参考录音中，前馈使用融合乘加、反馈使用普通乘加与 Python 的两级输出逐位相同，归一化增益为 0.9619909525。
 
+加 `--models` 后校验 DACVAE 检查点哈希，再对照首卷积和 `encoder_4 → encoder_5` 的 Snake。原始 96,000 点样例采用 256 路平方和归约，再按 `(g*v)*(1/√s)` 归一化，首卷积 6,144,000 项全部对齐。Snake 仿真复现 NVRTC 12.8.93 编译的 `sinf` 短参数归约和最后一次融合乘加，分别使用各端自己的输入，不能据此判断上游已对齐。`--export-weights golden/phase2/wn-cpu` 在新目录导出四组原始 v、g，CPU 重建的 y 以及 Snake 的输入输出。权重只供本地核对，不入库。
+
 轻量续写可从同一参考音频的完整记录补入 `reference`，须先匹配 FP32 编码器末级和参考 latent 的哈希。各个模式独立运行，依次为不注入、输入波形、编码器末级、参考 latent、前缀状态、最终 latent。说话人条件用 `speaker` 代替 `prefix`。轻量记录缺少部分步时，不填首次偏离步数。CSV 中的 WAV 报警仅检查音频，正式验收仍查 `bf16_cases.py` 的全部检查项。
+
+### 单步回灌及完整 CFG 审计
+
+~~~powershell
+$short = "golden/suite/python/bf16"
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $short --out golden/phase2/short8 --step 8 --rf-mlp 0
+& $py -B -X utf8 tools/golden/replay_step.py --models "$ref/models" --backend vulkan --exe $exe --base $short --detail golden/phase2/short8 --out golden/phase2/short8-vk
+& $py -B -X utf8 tools/golden/audit_cfg.py --suite golden/suite/python --rust $baseline --schedule-proof
+~~~
+
+前两条依次占用 GPU。指定 `--step 8` 仅回灌第 8 次速度评估的输入，逐层检查时比较 `block_all_i` 才能覆盖无条件分支。实测旧 Vulkan 路径在块 0–9 对齐，块 10 第 97 行第 202 列首差，块 11 差 334 项。需要单独核对该块 MLP 时在新的输出目录使用 `--rf-mlp 10`。
+
+第三条只用 CPU，要求全量套件中每个 Python 案例都有相应 Rust 追踪。按各端记录的 40 组速度和 41 组状态检查分支组合与 Euler 更新。`--schedule-proof` 另对 FP32 sway 比较主机 `cosf` 和 NVRTC 12.8.93 的运算次序。原始时间表逐位不符时仍返回非零。例如本机两个 Rust sway 追踪相对 Python 有 6 个时间点不同，最大差 1.19e−7，按各自时间表复算则都能对齐。该检查与浮点容差验收分开记录。
 
 ### CFG 掩码与 12 层 SDPA 复核
 
@@ -360,6 +408,65 @@ $env:IRO_TRACE_FILTER = $names -join ","
 ~~~
 
 `audit_masks.py` 只在 CPU 上检查。启用 `--injected` 会核对 37 份注入文件哈希与日志。磁盘上的 Q/K/V 是注入前快照。只注入前缀时省去 `--injected`，仅输入完全一致的层可用于算子归因。旧 Vulkan 使用 `--expect compact`，验证保留真实掩码位置的候选用 `--expect dense`。与 Python 复算相比，原始位置的 12 层共 737,280 项全部相同，去掉第 54 至 63 列后差 14,390 项，其中首层差 1,192 项。逐层回灌后旧 Vulkan 与紧排结果全部一致。只回灌前缀时首层 Q/K/V 全等，第 1 至 11 层已受前序漂移影响。该实验只覆盖本次续写第 0 步主分支，不能代替无注入的完整音频验收。
+
+### 续写首块的真实 SDPA 后端
+
+`probe_prefix.py` 只重放前缀编码器的第一个块。输入取自上节 `$rf` 的 `prefix_in_proj.f32`，要求本模型、单条 BF16 续写、1–256 个前缀块、每个块有效且无批内补齐，形状为 [块数,768]。使用原始权重，不启用 TF32，走参考代码的 SDPA 路径，不测试可选 FA3。参考工程与模型目录只读。以下第一条命令需独占 GPU，第二条只读已有结果。
+
+~~~powershell
+$sdp = "golden/phase2/prefix-sdp"
+& $py -B -X utf8 tools/golden/probe_prefix.py --reference $ref --rf $rf --out $sdp
+& $py -B -X utf8 tools/golden/probe_prefix.py --rf $rf --out $sdp --check-existing
+~~~
+
+查看 `report.json` 的 `aten`、`shape`、`mask_shape` 和 `mask_count`。模式名称表示调度请求，实际后端以 ATen 记录为准。PyTorch 2.10.0+cu128、cuDNN 91002、RTX 5080 Laptop 上，首块 13 个有效位置的实测如下。
+
+| 模式 | 参考开关 | 实际 ATen 后端 | 输入长度 | 相对默认的块输出差异 |
+|---|---|---|---:|---:|
+| default | cuDNN 优先，允许分桶 | cuDNN | 64 | 0 / 9984 |
+| nobucket | cuDNN 优先，禁分桶 | cuDNN | 13 | 0 / 9984 |
+| efficient | 禁用 cuDNN 和分桶 | Efficient | 13 | 235 / 9984 |
+
+文件名由模式和张量名组成，例如 `default_pre_rotary_q.f32`、`efficient_y.f32`。Q/K/V/Y 均按 [有效行,12,64] 保存为小端 FP32。三组旋转前后 Q/K、V 和 gate 逐位相同。Efficient 的 Y 仅第 9 行、第 0 头、第 29 通道发生变化，0.2177734375 变为 0.21875。其后输出投影、MLP 归一化和末端残差分别差 47、8 和 235 项。该现象限于本次前缀自注意力，不能据此推断 RF 或文本分支的 SDPA 选择。
+
+### 只注入参考 latent，保留完整前缀计算
+
+下面使用上节 `$cont`、`$rf`、`$sdp` 和支持 `IRO_TRACE_PREFIX` 的 Rust 构建。另开干净的 PowerShell 7 会话，确保无遗留注入或强制关图开关。只向 `feed` 写入 `reference_latent.f32`，这样仍会实际执行前缀输入投影、注意力、MLP 和归一化。以 `prefix.f32` 替代会直接覆盖已编码的条件，适合隔离后续 RF。
+
+~~~powershell
+$dst = "golden/phase2/prefix-detail-vk"
+$manifest = Get-Content "$cont/manifest.json" -Raw -Encoding utf8 | ConvertFrom-Json
+$cfg = $manifest.args
+$feed = New-Item -ItemType Directory -Path "$dst/feed" -ErrorAction Stop
+Copy-Item -LiteralPath "$cont/reference_latent.f32" -Destination $feed -ErrorAction Stop
+if ((Get-FileHash "$feed/reference_latent.f32").Hash -ne $manifest.tensors.reference_latent.sha256) {
+    throw '参考 latent 哈希不符'
+}
+$names = 'prefix_in_proj','prefix_attention_0','prefix_mlp_norm_0','prefix_w1_0','prefix_w3_0','prefix_swiglu_0','prefix_w2_0','prefix_0'
+try {
+    $env:IRO_INJECT_DIR = $feed.FullName
+    $env:IRO_TRACE_PREFIX = '1'
+    $env:IRO_TRACE_FILTER = (@('reference_latent') + $names) -join ','
+    & $exe synthesize --models "$ref/models" --backend vulkan --dtype bf16 --seed 42 --steps 40 --no-trim --text $cfg.text --trace $dst --tile 0 --output "$dst/audio.wav" --noise "$cont/noise.f32" --continuation-wav $cfg.continuation_wav --original-text $cfg.original_text > "$dst/stats.json" 2> "$dst/trace.log"
+    if ($LASTEXITCODE -ne 0) { throw '续写追踪失败' }
+} finally {
+    $env:IRO_INJECT_DIR = $null
+    $env:IRO_TRACE_PREFIX = $null
+    $env:IRO_TRACE_FILTER = $null
+}
+$applied = @(Select-String -Path "$dst/trace.log" -Pattern '^injected ')
+if ($applied.Count -ne 1 -or $applied[0].Line -notmatch '^injected reference_latent ') {
+    throw '检查实际注入点'
+}
+foreach ($name in $names) {
+    & $py -B -X utf8 tools/golden/compare.py "$rf/$name.f32" "$dst/$name.f32"
+}
+& $py -B -X utf8 tools/golden/probe_prefix.py --rf $rf --out $sdp --check-existing --rust $dst
+~~~
+
+只有 `synthesize` 占用 GPU。`--rust` 只比对 `prefix_0.f32`，不验证注入日志。归因前先确认 `prefix_in_proj` 逐位一致。前缀的 1996 维投影若使用旧归约次序，块输出还能叠加额外误差。之前启用 `IRO_VULKAN_PREFIX=1` 的对照在同一注入下与 Efficient 全等。单算子或首块匹配后仍需无注入的双路径回归。
+
+`IRO_TRACE_FILTER` 按不带扩展名的完整名称筛选落盘张量，不能限制注入范围。每次用新的 `feed`，只放所需文件。注入点的落盘值是替换前的快照。`ids`、所有 `*_ids`、`duration` 和 `block_i` 只读，可用 `block_all_i` 替换对应块的所有分支。`IRO_TRACE_PREFIX` 按变量是否存在生效，关闭时应移除。
 
 ### 前缀编码器的 1996 维投影
 
