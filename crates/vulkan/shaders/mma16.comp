@@ -22,6 +22,7 @@ void main(){
     coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseA> x;
     coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
     coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> accum=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> total=accum;
     for(uint t=0;t<k;t+=16) {
         coopMatLoad(w,b,(col*k+t)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
         [[unroll]] for(uint i=0;i<2;i++){
@@ -37,8 +38,20 @@ void main(){
         subgroupBarrier();
         coopMatLoad(x,X,0,8,gl_CooperativeMatrixLayoutRowMajor);
         accum=coopMatMulAdd(x,w,accum);
+        // The short ModernBERT down projection may split K into eight
+        // BF16 partials before the FP32 reduction. Keep partials on chip.
+        if(p[7]!=0 && (t+16)%384==0) {
+            for(int i=0;i<accum.length();i++) {
+                float value=accum[i];
+                uint bits=floatBitsToUint(value);
+                if(!isnan(value)) value=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
+                total[i]+=value;
+                accum[i]=0.;
+            }
+        }
         subgroupBarrier();
     }
+    if(p[7]!=0) accum=total;
     coopMatStore(accum,T,0,16,gl_CooperativeMatrixLayoutRowMajor);
     subgroupBarrier();
     uint j=col+lane%16;

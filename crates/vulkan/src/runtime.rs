@@ -45,6 +45,7 @@ struct Vulkan {
     fma_mlp: bool,
     wide_mlp: bool,
     rf_bias: bool,
+    text_split: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -148,6 +149,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             fma_mlp,
             wide_mlp: std::env::var("IRO_VULKAN_FMA_WIDE").as_deref() == Ok("1"),
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
+            text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -721,6 +723,12 @@ impl Backend for Vulkan {
                     && self.pipelines.len() > SHADERS.len() + 1
                     && n / 16 <= 65535;
                 let (tm, tn) = if short { (16, 16) } else { (32, 64) };
+                grid.constants[7] = (short
+                    && self.text_split
+                    && self.round_linear
+                    && m <= 16
+                    && n == 768
+                    && k == 3072) as u32;
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
             } else if self.fma_mlp
