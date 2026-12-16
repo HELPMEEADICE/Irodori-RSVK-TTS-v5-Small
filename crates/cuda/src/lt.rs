@@ -25,7 +25,15 @@ fn projection(rows: usize, n: usize, k: usize) -> Option<Config> {
     let (tile, stages, splits) = match (n, k, rows) {
         // Latent input projection. Even for K=32, adding two separately
         // rounded K16 accumulators changes the subsequent bias addition.
-        (1280, 32, 2..=160) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        // Match the small-row sweep from probe_dit.py --input.
+        (1280, 32, 2..=16) => (CUBLASLT_MATMUL_TILE_16x16, CUBLASLT_MATMUL_STAGES_128x1, 0),
+        (1280, 32, 17..=51) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
+        (1280, 32, 52..=94 | 97..=123 | 129..=160) => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_64x1, 0)
+        }
+        (1280, 32, 95..=96 | 124..=128) => {
+            (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_32x1, 0)
+        }
         // Conditioning keys and values are separate linear projections.
         // Use a single K accumulator as for the text tower projections.
         (1280, 512, 2..=256) => (CUBLASLT_MATMUL_TILE_32x32, CUBLASLT_MATMUL_STAGES_128x2, 0),
