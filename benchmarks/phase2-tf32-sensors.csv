@@ -1,0 +1,4 @@
+"series","run","gpu","observations","temp_c","power_w","sm_mhz","vram_mhz","gpu_pct","memory_busy_pct"
+"tf-release-0","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","22","53.12..75.75","12.53..174.39","180..2632","405..14001","0..100","0..30"
+"tf-release-1","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","26","64.16..81.72","32.4..178.34","660..2565","9001..14001","0..100","0..16"
+"tf-release-2","cuda-long.jsonl.gpu.csv","NVIDIA GeForce RTX 5080 Laptop GPU","22","69.56..83.72","35.68..175.03","1162..2550","14001..14001","0..100","0..29"
