@@ -184,6 +184,25 @@ pub trait Backend {
     fn prefer_joint_attention(&self) -> bool {
         false
     }
+    fn prefer_packed_attention(&self) -> bool {
+        false
+    }
+    /// Packed BF16 wq/wk/wv/gate, followed by rounded FP32 q_norm/k_norm.
+    /// Each branch has rows / branches.len() queries and ordered (K,V,len)
+    /// pairs. Restart RoPE at start per branch. Return the rounded gated
+    /// attention before the output projection, or false if unsupported.
+    #[allow(clippy::too_many_arguments)]
+    fn packed_attention(
+        &mut self,
+        _out: Id,
+        _x: Id,
+        _weights: [Id; 6],
+        _branches: &[Vec<(Id, Id, usize)>],
+        _rows: usize,
+        _start: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn prefer_packed_adaln(&self) -> bool {
         false
     }

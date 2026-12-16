@@ -536,6 +536,63 @@ impl Device {
     pub(crate) fn prefer_packed_mlp(&self) -> bool {
         self.pool.borrow().backend.prefer_packed_mlp()
     }
+    pub(crate) fn packed_attention(
+        &self,
+        x: &T,
+        p: &str,
+        parts: &[Vec<&(T, T)>],
+        start: usize,
+    ) -> Result<Option<T>> {
+        if !self.bf || self.trace.is_some() || !self.pool.borrow().backend.prefer_packed_attention()
+        {
+            return Ok(None);
+        }
+        ensure!(
+            x.d == 1280 && !parts.is_empty() && x.rows.is_multiple_of(parts.len()),
+            "invalid packed CFG shape"
+        );
+        let load = |suffix: &str| -> Result<T> {
+            let key = format!("{p}.{suffix}.weight");
+            ensure!(
+                self.main.get(&format!("{p}.{suffix}.bias")).is_err(),
+                "unexpected attention bias"
+            );
+            let t = self.cached(&key, || self.raw(false, &key, true, true))?;
+            ensure!((t.rows, t.d) == (1280, 1280), "projection shape {key}");
+            Ok(t)
+        };
+        let weights = [
+            load("wq")?,
+            load("wk")?,
+            load("wv")?,
+            load("gate")?,
+            self.w(&format!("{p}.q_norm.weight"))?,
+            self.w(&format!("{p}.k_norm.weight"))?,
+        ];
+        ensure!(
+            weights[4..].iter().all(|w| (w.rows, w.d) == (20, 64)),
+            "packed head norm shape"
+        );
+        let mut branches = Vec::with_capacity(parts.len());
+        for ctx in parts {
+            ensure!(
+                ctx.iter()
+                    .all(|(k, v)| k.rows == v.rows && k.d == 1280 && v.d == 1280),
+                "packed context shape"
+            );
+            branches.push(ctx.iter().map(|(k, v)| (k.id(), v.id(), k.rows)).collect());
+        }
+        let y = self.empty(x.rows, 1280)?;
+        let used = self.pool.borrow_mut().backend.packed_attention(
+            y.id(),
+            x.id(),
+            weights.each_ref().map(T::id),
+            &branches,
+            x.rows,
+            start,
+        )?;
+        Ok(used.then_some(y))
+    }
     pub(crate) fn packed_adaln(&self, x: &T, table: &T, index: usize) -> Result<Option<T>> {
         if !self.pool.borrow().backend.prefer_packed_adaln() {
             return Ok(None);

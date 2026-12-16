@@ -253,6 +253,9 @@ impl Device {
         offset: usize,
         trace_layer: Option<usize>,
     ) -> Result<T> {
+        if let Some(h) = self.packed_attention(x, p, parts, offset)? {
+            return self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")));
+        }
         let rows = x.rows / parts.len();
         let project = |s: &str| self.measured("qkv_gate", || self.linear(x, &format!("{p}.{s}")));
         let q = self.norm(&project("wq")?, &format!("{p}.q_norm"), false)?;
