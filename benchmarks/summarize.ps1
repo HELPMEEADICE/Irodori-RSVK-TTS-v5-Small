@@ -16,14 +16,14 @@ function Get-PeakMiB($Values) {
     return [math]::Round(($Values | Measure-Object -Maximum).Maximum / 1MB,2)
 }
 foreach($backend in 'python','cuda','vulkan','flash'){
-  foreach($case in 'standard','reference','long','mixed'){
+  foreach($case in 'standard','reference','long','mixed','variable'){
     $file=Join-Path $Out "$backend-$case.jsonl"
     if($case -eq 'standard' -and !(Test-Path $file)){
         $file=Join-Path $Out $(if($backend -eq 'python'){'python.jsonl'}else{"$backend-main.jsonl"})
     }
     if(!(Test-Path $file)){continue}
     $rows=@(Get-Content $file |ForEach-Object {$_|ConvertFrom-Json} |Where-Object {$null -ne $_.warmup})
-    foreach($group in ($rows|Group-Object {if($case -eq 'mixed'){'mixed'} else{$_.seconds}})){
+    foreach($group in ($rows|Group-Object {if($case -in 'mixed','variable'){$case} else{$_.seconds}})){
         $warm=($group.Group|Where-Object warmup|Select-Object -First 1)
         $data=@($group.Group|Where-Object {!$_.warmup})
         if(!$data.Count){continue}
@@ -35,8 +35,15 @@ foreach($backend in 'python','cuda','vulkan','flash'){
             $n=if($py){$m.samples}else{$m.last.samples}
             if($n -ne [int]($m.seconds*48000)){throw "Unexpected length $n in $file"}
         }
+        $summary=$times | Measure-Object -Minimum -Maximum -Average
+        $squares=0.0
+        foreach($value in $times) { $squares+=([double]$value-$summary.Average)*([double]$value-$summary.Average) }
         [pscustomobject]@{
             engine=$backend;scenario=$case;sec=$group.Name;n=$data.Count
+            warmups=$group.Count-$data.Count
+            mean_ms=[math]::Round($summary.Average,3)
+            min_ms=$summary.Minimum;max_ms=$summary.Maximum
+            std_ms=[math]::Round([math]::Sqrt($squares/$data.Count),3)
             first_ms=if($py){$warm.wall_ms}else{$warm.last.total_ms}
             p50_ms=Get-Quantile $times .5;p95_ms=Get-Quantile $times .95;p99_ms=Get-Quantile $times .99
             rf_ms=Get-Quantile $sample .5; decode_ms=Get-Quantile $decode .5
@@ -46,6 +53,7 @@ foreach($backend in 'python','cuda','vulkan','flash'){
             driver_mib=if($py){Get-PeakMiB $data.driver_used}else{Get-PeakMiB @($data|Where-Object usage_budget|ForEach-Object {$_.usage_budget[0]})}
             cuda_reserved_mib=if($backend -in 'cuda','flash'){Get-PeakMiB $data.cuda.pool_reserved_peak}
             rss_mib=if($py){($data.rss_mib|Measure-Object -Maximum).Maximum}else{Get-PeakMiB $data.host.rss}
+            peak_working_set_mib=if(!$py){Get-PeakMiB $data.host.peak_rss}
             retries=if($py){($data.retries|Measure-Object -Maximum).Maximum}else{($data.memory.retries|Measure-Object -Maximum).Maximum}
         }
     }

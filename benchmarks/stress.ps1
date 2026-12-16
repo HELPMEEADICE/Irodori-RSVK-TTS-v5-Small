@@ -1,23 +1,29 @@
 param(
     [ValidateSet('cuda','vulkan','python')] [string]$Backend,
     [string]$Reference,
-    [ValidateSet('long','mixed','standard','reference')] [string]$Case='mixed',
+    [ValidateSet('long','mixed','standard','reference','variable')] [string]$Case='mixed',
     [string]$Exe='target/release/irodori.exe',
     [string]$Out='artifacts',
-    [string]$Voice
+    [string]$Voice,
+    [ValidateRange(0,1000)] [int]$Warmup=3,
+    [ValidateRange(1,10000)] [int]$Runs=10,
+    [switch]$Telemetry
 )
 $ErrorActionPreference='Stop'
-$seconds='1,5,10,20,30,45,60'
-$runs=3
+$seconds='1,2,5,10,20,30,45,60'
 $argumentsList=@()
 if ($Case -eq 'long') {
     $seconds='60'
-    $runs=10
     $argumentsList+=@('--text',(Get-Content "$PSScriptRoot/long.txt" -Encoding UTF8 -Raw).Trim())
 }
 if ($Case -eq 'mixed'){
     $seconds='1,20,5,45,10,30,60,3,17,7'
-    $runs=100
+    if (!$PSBoundParameters.ContainsKey('Runs')) { $Runs=100 }
+    $argumentsList+='--mixed'
+}
+if ($Case -eq 'variable') {
+    $seconds=31..60 -join ','
+    if (!$PSBoundParameters.ContainsKey('Runs')) { $Runs=30 }
     $argumentsList+='--mixed'
 }
 if ($Case -eq 'reference'){
@@ -28,11 +34,21 @@ if ($Case -eq 'reference'){
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
 $dest=Join-Path $Out "$Backend-$Case.jsonl"
-$argumentsList+=@('--seconds',$seconds,'--warmup',1,'--runs',$runs,'--budget-mib',6144)
+if(Test-Path -LiteralPath $dest){throw "Choose a fresh -Out directory to preserve $dest"}
+$argumentsList+=@('--seconds',$seconds,'--warmup',$Warmup,'--runs',$Runs,'--budget-mib',6144)
+$monitor=$null
+try {
+if($Telemetry){
+    $fields='timestamp,name,pstate,temperature.gpu,power.draw,clocks.sm,clocks.mem,utilization.gpu,utilization.memory,memory.used'
+    $monitor=Start-Process nvidia-smi -ArgumentList "--query-gpu=$fields --format=csv -l 1" -WindowStyle Hidden -RedirectStandardOutput "$dest.gpu.csv" -PassThru
+}
 if ($Backend -eq 'python'){
     & "$Reference/build_venv/python.exe" -B "$PSScriptRoot/../tools/golden/benchmark.py" --reference $Reference --out $dest @argumentsList
 } else {
     & $Exe benchmark --backend $Backend @argumentsList | Tee-Object -FilePath $dest
 }
 if($LASTEXITCODE -ne 0){throw "Benchmark failed with exit code $LASTEXITCODE"}
+} finally {
+    if ($monitor -and !$monitor.HasExited) { Stop-Process -Id $monitor.Id }
+}
 
