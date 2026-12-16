@@ -7,6 +7,75 @@ fn upload(g: &mut dyn Backend, v: &[f32]) -> Result<Id> {
     g.upload(id, &b)?;
     Ok(id)
 }
+
+#[test]
+#[ignore = "requires CUDA SM80+"]
+fn bf16_gelu() -> Result<()> {
+    const LEN: usize = 1 << 16;
+    let Some(file) = std::env::var_os("IRO_CUDA_TEST_GELU") else {
+        return Ok(());
+    };
+    let expected = std::fs::read(file)?;
+    assert_eq!(expected.len(), LEN * 4);
+    let inputs = (0..LEN)
+        .map(|i| {
+            let value = f32::from_bits((i as u32) << 16);
+            if value.is_finite() {
+                value
+            } else {
+                0.
+            }
+        })
+        .collect::<Vec<_>>();
+    // The table stores BF16 GELU before multiplication by the other branch.
+    let mut gpu = iro_cuda::open(0)?;
+    let g = &mut *gpu;
+    g.set_bf16(true);
+    let x = upload(g, &inputs)?;
+    let b = upload(g, &[1.])?;
+    let y = g.alloc(LEN * 4)?;
+    let op = Map {
+        kind: 4,
+        d: 1,
+        len: LEN,
+        scale: 1.,
+    };
+    for graph in [false, true] {
+        if graph {
+            g.graph_begin();
+        }
+        g.run(op, y, x, b, 0)?;
+        if graph {
+            g.graph_end()?;
+            g.upload(y, &vec![0; LEN * 4])?;
+            assert!(g.graph_replay()?);
+        }
+        let mut actual = vec![0; LEN * 4];
+        g.download(y, &mut actual)?;
+        let mut different = 0;
+        for (i, (a, b)) in actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a != b {
+                if different < 5 {
+                    eprintln!(
+                        "x={} actual={} expected={}",
+                        inputs[i],
+                        f32::from_le_bytes(*a),
+                        f32::from_le_bytes(*b)
+                    );
+                }
+                different += 1;
+            }
+        }
+        assert_eq!(different, 0);
+    }
+    Ok(())
+}
 fn check(g: &mut dyn Backend, id: Id, v: &[f32]) -> Result<()> {
     let mut buf = vec![0u8; 4 * v.len()];
     g.download(id, &mut buf)?;

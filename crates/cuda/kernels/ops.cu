@@ -66,6 +66,29 @@ __device__ __forceinline__ float snake(float v, float w) {
     return __fmaf_rn(1.f/(w+1e-9f), s*s, v);
 }
 
+// Match the two FP32 polynomial approximations observed when compiling
+// erff(x) with CUDA 12.8 for compute_80. CUDA 13.3 changed the coefficients.
+// A one-ulp difference can cross a BF16 midpoint after (1 + erf) cancellation.
+// For small |x| approximate erf(x)/x-1 in x*x. For larger |x| approximate
+// -log2(erfc(|x|))/|x|-1 in |x|. Preserve the single rounding of every FMA.
+__device__ __forceinline__ float erf_legacy(float x) {
+    float a=fabsf(x);
+    if(a>=4.f) return copysignf(1.f,x);
+    bool tail=a>=1.00295997f;
+    float t=tail?a:x*x;
+    float p=tail?0.000112198715f:8.48349446e-05f;
+    p=__fmaf_rn(t,p,tail?-0.00132752524f:-0.000821309164f);
+    p=__fmaf_rn(t,p,tail?0.00839653518f:0.00521348882f);
+    p=__fmaf_rn(t,p,tail?-0.0402465835f:-0.0268687736f);
+    p=__fmaf_rn(t,p,tail?0.159504309f:0.112840049f);
+    p=__fmaf_rn(t,p,tail?0.912917674f:-0.376126647f);
+    p=__fmaf_rn(t,p,tail?0.62906003f:0.128379151f);
+    if(!tail) return __fmaf_rn(p,x,x);
+    float u=__fmaf_rn(p,-a,-a), complement;
+    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(complement) : "f"(u));
+    return copysignf(1.f-complement,x);
+}
+
 KERNEL point(float *y, const float *x, const float *b, const float *c,
              int length, int d, int op, float scale,int fp16,int rounding) {
     INDEX;
@@ -88,6 +111,7 @@ KERNEL point(float *y, const float *x, const float *b, const float *c,
         // The reference rounds gated activations before multiplying.
         case 103: v = round_mixed(fp16,v/(1.f+expf(-v)))*b[i%d]; break;
         case 104: v = round_mixed(fp16,(0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
+        case 204: v = round_mixed(0,(0.5f*v)*(1.f+erf_legacy(0.7071067811865475f*v)))*b[i%d]; break;
         case 105: v *= round_mixed(fp16,1.f/(1.f+expf(-b[i%d]))); break;
     }
     y[i]=rounding ? round_mixed(rounding-1,v) : v;

@@ -199,6 +199,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         },
         bf16_rf_bias: gemm.as_deref() == Ok("bf16bias"),
         welford: std::env::var("IRO_CUDA_WELFORD").as_deref() == Ok("1"),
+        legacy_gelu: std::env::var("IRO_CUDA_GELU").as_deref() == Ok("legacy"),
         sm80: major >= 8,
         fast_decode: (major, minor) == (12, 0)
             && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
@@ -246,6 +247,7 @@ struct Cuda {
     bf16_output: bool,
     bf16_rf_bias: bool,
     welford: bool,
+    legacy_gelu: bool,
     sm80: bool,
     fast_decode: bool,
     mixed: bool,
@@ -1246,7 +1248,9 @@ impl Cuda {
                     0
                 };
                 let z = if kind == 8 { self.fp(c, d)? } else { 0 };
-                let code = if self.mixed && matches!(kind, 3..=5) {
+                let code = if self.legacy_gelu && self.mixed && !self.fp16 && kind == 4 {
+                    204
+                } else if self.mixed && matches!(kind, 3..=5) {
                     kind + 100
                 } else {
                     kind
