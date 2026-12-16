@@ -2,6 +2,18 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 layout(local_size_x=128) in;
+// Round 10000^(-i/32) once to binary32. Recomputing it through native
+// pow/log2/exp2 at every DiT head amplifies small relative errors by the
+// position before trigonometric argument reduction.
+const float ditFreq[32]=float[32](
+    1.000000000,0.7498942018,0.5623413324,0.4216965139,
+    0.3162277639,0.2371373773,0.1778279394,0.1333521456,
+    0.1000000015,0.07498942316,0.05623413250,0.04216964915,
+    0.03162277490,0.02371373773,0.01778279431,0.01333521400,
+    0.009999999776,0.007498942316,0.005623413250,0.004216964822,
+    0.003162277630,0.002371373819,0.001778279431,0.001333521446,
+    0.001000000047,0.0007498941850,0.0005623413017,0.0004216965172,
+    0.0003162277571,0.0002371373703,0.0001778279402,0.0001333521504);
 
 // Limit-dependent hardware trig on some Vulkan drivers can lose about
 // 1e-4 in Box-Muller and even flip a BF16 rotation bit. Reduce to +/-pi/4
@@ -127,6 +139,14 @@ void main(){
             float u=a[base],v=a[other];
             if (head<p[3]) {
                 float pos=uintBitsToFloat(p[6])+float(i/32/d)*uintBitsToFloat(p[7]);
+                if(p[11]!=0){
+                    vec2 trig=sincosReduced(pos*ditFreq[pair]);
+                    precise float re=u*trig.y-v*trig.x;
+                    precise float im=v*trig.y+u*trig.x;
+                    emitValue(base,re);
+                    emitValue(other,im);
+                    break;
+                }
                 // ModernBERT stores inv_freq in model dtype and casts factors
                 // back before multiplying float queries. DiT keeps FP32 factors.
                 float angle=pos*activation(pow(uintBitsToFloat(p[4]),-float(pair)/32.0));

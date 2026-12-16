@@ -49,6 +49,7 @@ struct Vulkan {
     rf_bias: bool,
     rf_split: bool,
     text_split: bool,
+    dit_rope: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -155,6 +156,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
             rf_split: std::env::var("IRO_VULKAN_RF_SPLIT").as_deref() == Ok("1"),
             text_split: std::env::var("IRO_VULKAN_TEXT_SPLIT").as_deref() == Ok("1"),
+            dit_rope: std::env::var("IRO_VULKAN_ROPE").as_deref() == Ok("1"),
             efficient: matches!(
                 std::env::var("IRO_VULKAN_SDPA").as_deref(),
                 Ok("efficient" | "efficient8")
@@ -719,6 +721,20 @@ impl Backend for Vulkan {
                 grid.shader = SHUFFLE;
                 grid.groups[0] = rows.div_ceil(32) as u32;
             }
+        }
+        if self.dit_rope
+            && self.round_linear
+            && !self.fp16
+            && matches!(
+                op,
+                Op::Rope {
+                    split: false,
+                    theta: 10000.,
+                    ..
+                }
+            )
+        {
+            grid.constants[11] = 1;
         }
         if matches!(
             op,
