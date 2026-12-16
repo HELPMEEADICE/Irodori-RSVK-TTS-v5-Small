@@ -9,7 +9,9 @@
 // queries and shares 64 K/V rows. Never materialise a full score matrix.
 // Mode 2 uses the same K=8 arithmetic on a prepacked CFG branch.
 layout(constant_id=0) const uint mode=0;
-const bool splitK=mode!=0;
+// Encoder mode 5 uses full K16 QK/PV fragments, preserving the
+// corrected FP32 reciprocal in the softmax epilogue.
+const bool splitK=mode!=0 && mode!=5;
 const bool joint=mode==2 || mode==3;
 const bool masked=mode==4;
 layout(local_size_x=128) in;
@@ -170,7 +172,7 @@ void main() {
         // A Vulkan FP32 reciprocal can be approximate. Correct its residual
         // with explicit FMAs before multiplying by the PV accumulator.
         precise float inv=den[r]>0.?1./den[r]:0.;
-        if(splitK){
+        if(splitK || mode==5){
             precise float error=fma(-den[r],inv,1.);
             inv=fma(error,inv,inv);
         }

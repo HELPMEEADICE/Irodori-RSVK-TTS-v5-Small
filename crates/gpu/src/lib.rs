@@ -193,6 +193,11 @@ pub trait Backend {
     fn prefer_masked_attention(&self) -> bool {
         false
     }
+    /// Request masked_attention with empty spans for the all-valid patch
+    /// mask used by the speaker and continuation encoders.
+    fn prefer_encoder_attention(&self) -> bool {
+        false
+    }
     /// SDPA over compact K/V with logical masked rows before each indicated
     /// compact key. Pairs are (offset, mask length), ordered and coalesced.
     #[allow(clippy::too_many_arguments)]

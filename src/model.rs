@@ -363,7 +363,10 @@ impl Device {
             }
         }
         let y = self.measured("attention", || {
-            if !gaps.is_empty() {
+            // Both 12-head latent encoders pass an all-valid mask in the
+            // reference. Its presence can change which SDPA kernel runs.
+            let encoder = q.d == 768 && ctx.is_empty() && self.prefer_encoder_attention();
+            if !gaps.is_empty() || encoder {
                 if let Some(y) = self.masked_attention(&q, &k, &v, gaps)? {
                     return self.round(y);
                 }

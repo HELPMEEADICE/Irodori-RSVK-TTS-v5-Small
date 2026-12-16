@@ -96,6 +96,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::ADALN => "adaln",
         crate::dispatch::UP96 => "up96",
         crate::dispatch::MASKED => "sdpa_masked",
+        crate::dispatch::ENCODER_K16 => "sdpa_encoder_k16",
         crate::dispatch::PREFIX => "prefix_mma",
         crate::dispatch::ATTN_INPUT => "attn_input",
         crate::dispatch::ATTN_PROJ => "attn_proj",

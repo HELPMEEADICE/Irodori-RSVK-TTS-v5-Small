@@ -17,6 +17,7 @@ mod profile;
 mod residual;
 #[cfg(test)]
 mod tail;
+use super::dispatch::ENCODER_K16;
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
@@ -370,6 +371,10 @@ impl Vulkan {
                         || !self.efficient
                         || !self.split_k
                         || !option("IRO_VULKAN_MASKED", false)))
+                || (i == ENCODER_K16
+                    && (!self.reference_rf
+                        || !self.efficient
+                        || !option("IRO_VULKAN_ENCODER_K16", false)))
                 || (i == JOINT
                     && (!self.reference_rf
                         || !self.efficient
@@ -412,6 +417,7 @@ impl Vulkan {
                 JOINT => 2,
                 ATTN_GATE => 3,
                 MASKED => 4,
+                ENCODER_K16 => 5,
                 _ => u32::from(specialize),
             };
             match self.create_pipeline(bytes, mode) {
@@ -427,6 +433,7 @@ impl Vulkan {
                             | ADALN
                             | UP96
                             | MASKED
+                            | ENCODER_K16
                             | PREFIX
                             | ATTN_INPUT
                             | ATTN_PROJ
@@ -452,7 +459,7 @@ impl Vulkan {
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
                         | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | PREFIX
-                        | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE => {}
+                        | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -559,6 +566,9 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn prefer_encoder_attention(&self) -> bool {
+        self.reference_schedule() && self.pipelines[ENCODER_K16] != vk::Pipeline::null()
+    }
     fn prefer_masked_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[MASKED] != vk::Pipeline::null()
     }
@@ -573,7 +583,13 @@ impl Backend for Vulkan {
         keys: usize,
         spans: &[(usize, usize)],
     ) -> Result<bool> {
-        if !self.reference_schedule() || self.pipelines[MASKED] == vk::Pipeline::null() {
+        // The latent encoders use a prefix key mask, with no holes for
+        // a single unpadded request. The text encoder and RF take their
+        // own paths even when a context has the same number of rows.
+        let encoder = spans.is_empty();
+        if (encoder && (heads != 12 || rows != keys || !self.prefer_encoder_attention()))
+            || (!encoder && !self.prefer_masked_attention())
+        {
             return Ok(false);
         }
         ensure!(![q, k, v].contains(&out), "masked attention alias");
@@ -592,7 +608,10 @@ impl Backend for Vulkan {
             },
             buffers.map(|b| b.range as usize),
         )?;
-        if !grid.masked(spans) {
+        if encoder {
+            grid.shader = ENCODER_K16;
+            grid.groups[0] = rows.div_ceil(64) as u32;
+        } else if !grid.masked(spans) {
             return Ok(false);
         }
         self.enqueue(grid, buffers)?;

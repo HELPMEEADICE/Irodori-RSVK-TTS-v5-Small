@@ -26,7 +26,8 @@ pub const ATTN_INPUT: usize = 25;
 pub const ATTN_PROJ: usize = 26;
 pub const ATTN_NORM: usize = 27;
 pub const ATTN_GATE: usize = 28;
-pub const SHADERS: [&[u8]; 29] = [
+pub const ENCODER_K16: usize = 29;
+pub const SHADERS: [&[u8]; 30] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -55,6 +56,7 @@ pub const SHADERS: [&[u8]; 29] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/pack_rows.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_proj.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_norm.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
 ];
 pub struct Grid {

@@ -578,6 +578,9 @@ impl Device {
     pub(crate) fn prefer_masked_attention(&self) -> bool {
         self.pool.borrow().backend.prefer_masked_attention()
     }
+    pub(crate) fn prefer_encoder_attention(&self) -> bool {
+        self.bf && self.pool.borrow().backend.prefer_encoder_attention()
+    }
     pub(crate) fn masked_attention(
         &self,
         q: &T,
