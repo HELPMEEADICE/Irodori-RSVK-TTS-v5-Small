@@ -137,6 +137,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack16",
+        "expand_bf16",
         "bias_round",
         "modulate",
         "point",
@@ -177,6 +178,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         scratch: None,
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
+        bf16_output: std::env::var("IRO_CUDA_GEMM").as_deref() == Ok("bf16out"),
         sm80: major >= 8,
         mixed: false,
         fp16: major < 8,
@@ -217,6 +219,7 @@ struct Cuda {
     // writing its source ID, reusing scratch, or changing graph execution.
     packed: Option<(Id, usize)>,
     reuse_input: bool,
+    bf16_output: bool,
     sm80: bool,
     mixed: bool,
     fp16: bool,
@@ -773,8 +776,21 @@ impl Cuda {
                 let mut x = self.fp(a, xlen)?;
                 let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
+                // Keep the existing bias-before-rounding contract. Only
+                // bias-free projections can directly use a BF16 C matrix.
+                let direct = self.bf16_output && bf16 && self.mixed && !self.fp16 && bias == 0;
+                let mut dst = y;
                 let dt = if bf16 {
-                    let tmp = self.workspace(xlen * 2)?;
+                    let tmp = if direct {
+                        // Use the same scratch allocation as packed X, but
+                        // disjoint storage so Q/K/V can still share that X.
+                        let offset = (xlen * 2).next_multiple_of(256);
+                        let tmp = self.workspace(offset + len * 2)?;
+                        dst = tmp + offset as u64;
+                        tmp
+                    } else {
+                        self.workspace(xlen * 2)?
+                    };
                     if self.packed != Some((a, xlen)) {
                         self.packed = None;
                         launch!(self, "pack16", xlen, tmp, x, xlen as u32, self.fp16 as u32);
@@ -792,7 +808,8 @@ impl Cuda {
                     CUDA_R_32F
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
-                measure!(self, "gemm_ex", Call::Blas, unsafe {
+                let kernel = if direct { "gemm_bf16out" } else { "gemm_ex" };
+                measure!(self, kernel, Call::Blas, unsafe {
                     cublas::result::gemm_ex(
                         *self.blas.handle(),
                         T,
@@ -808,14 +825,16 @@ impl Cuda {
                         dt,
                         k as i32,
                         (&0f32 as *const f32).cast(),
-                        y as _,
-                        CUDA_R_32F,
+                        dst as _,
+                        if direct { CUDA_R_16BF } else { CUDA_R_32F },
                         n as i32,
                         CUBLAS_COMPUTE_32F,
                         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                     )?;
                 });
-                if self.mixed && bf16 {
+                if direct {
+                    launch!(self, "expand_bf16", len, y, dst, len as u32);
+                } else if self.mixed && bf16 {
                     launch!(
                         self,
                         "bias_round",

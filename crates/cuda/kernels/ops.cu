@@ -30,6 +30,12 @@ KERNEL pack16(unsigned short *y, const float *x, int length,int fp16) {
     y[i] = pack_value(x[i],fp16);
 }
 
+// A BF16 cuBLAS result has already been rounded by the GEMM epilogue.
+KERNEL expand_bf16(float *y, const unsigned short *x, int length) {
+    INDEX;
+    y[i] = __uint_as_float((unsigned)x[i]<<16);
+}
+
 __device__ __forceinline__ float round_mixed(int fp16,float x) {
     return unpack_value(pack_value(x,fp16),fp16);
 }
