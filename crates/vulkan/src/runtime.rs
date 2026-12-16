@@ -754,13 +754,12 @@ impl Backend for Vulkan {
         } = op
         {
             grid.constants[5] = self.round_linear as u32;
-            if self.gemv_pair
-                && self.round_linear
-                && !self.fp16
-                && m == 1
-                && matches!((n, k), (3840, 1280) | (1280, 192))
-            {
-                grid.constants[7] = 1;
+            if self.gemv_pair && self.round_linear && !self.fp16 && m == 1 {
+                grid.constants[7] = match (n, k) {
+                    (3840, 1280) => 1,
+                    (1280, 192) => 2,
+                    _ => 0,
+                };
             }
             // The RF output projection may materialize BF16 before bias.
             // Other biased projections still add the bias to FP32 accumulators.
