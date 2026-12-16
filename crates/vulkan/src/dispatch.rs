@@ -37,13 +37,15 @@ fn split(n: usize) -> [usize; 2] {
 }
 
 // Measured cuBLASLt OUTPUT_TYPE reductions for the three DiT projection
-// shapes (SM120). Align each partial dot product to the 32-wide K tile.
+// shapes (SM120). The 3680-wide three-way reduction uses 1232+1232+1216
+// despite the logged stage width of 32. Check other sizes independently.
 pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
     let splits = match (m, n, k) {
         (65..=96, 3680, 1280) => 2,
         (97..=128, 1280, 3680) => 6,
         (129..=160, 1280, 3680) => 4,
-        (161..=256, 1280, 1280 | 3680) => 3,
+        (161..=256, 1280, 3680) => return 1232,
+        (161..=256, 1280, 1280) => 3,
         (257..=288, 1280, 1280 | 3680) => 2,
         _ => return 0,
     };
@@ -341,7 +343,7 @@ fn dit_interval_boundaries() {
         (65, 96, [0, 640, 0]),
         (97, 128, [0, 0, 640]),
         (129, 160, [0, 0, 928]),
-        (161, 256, [448, 0, 1248]),
+        (161, 256, [448, 0, 1232]),
         (257, 288, [640, 0, 1856]),
     ] {
         assert_eq!(intervals(start), expected);
