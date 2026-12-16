@@ -359,7 +359,7 @@ impl Vulkan {
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
-                || (i == UP96 && (!self.reference_rf || !option("IRO_VULKAN_UP96", false)))
+                || (i == UP96 && (!self.reference_rf || !option("IRO_VULKAN_UP96", true)))
                 || (i == ADALN
                     && (!self.reference_rf
                         || self.pipelines[RMS1280] == vk::Pipeline::null()
