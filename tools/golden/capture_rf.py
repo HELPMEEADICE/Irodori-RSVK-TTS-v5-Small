@@ -1,4 +1,4 @@
-"""Supplement a default-guidance text-only capture with RF inputs for isolated replay."""
+"""Supplement a default-guidance text or continuation capture with RF inputs."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -39,9 +39,13 @@ def main():
         opts = base["args"]
         if (base["matmul_tf32"] or base["cudnn_tf32"] or opts["trim_tail"]
                 or opts.get("cfg_guidance_mode") not in (None, "independent")
-                or opts["steps"] != 40 or any(opts.get(k) for k in ("ref_wav", "continuation_wav",
-                                                              "voice_caption", "style_caption"))):
-            parser.error("expected default guidance, text only, 40 steps, no trim, no TF32")
+                or opts["steps"] != 40 or any(opts.get(k) for k in ("ref_wav", "voice_caption", "style_caption"))):
+            parser.error("expected default text or continuation guidance, 40 steps, no trim, no TF32")
+        if opts.get("continuation_wav"):
+            if not opts.get("original_text") or args.text_mlp:
+                parser.error("continuation requires original text and does not support --text-mlp")
+            if "input_sha256" in base and hashlib.sha256(Path(opts["continuation_wav"]).read_bytes()).hexdigest() != base["input_sha256"]:
+                parser.error("changed continuation audio")
         jobs.append((base, argparse.Namespace(out=dest, step=int(step), rf_mlp=args.rf_mlp,
                                                text_mlp=args.text_mlp, blocks=args.blocks, all_steps=args.all_steps)))
     if len({base["args"]["precision"] for base, _ in jobs}) != 1:
@@ -94,18 +98,35 @@ def capture(rt, base, args, stack):
     cfg_rows = []
     text_layers = 0
     rf_layers = 0
+    continuation = bool(opts.get("continuation_wav"))
+    skip_text = 25 if continuation and opts.get("predict") else 0
     sdpa = torch.nn.functional.scaled_dot_product_attention
 
     def trace_sdpa(query, key, value, attn_mask=None, *a, **kw):
-        nonlocal text_layers, rf_layers
+        nonlocal text_layers, rf_layers, skip_text
         y = sdpa(query, key, value, attn_mask, *a, **kw)
         if query.shape[1] == 20 and len(times) == args.step + 1 and rf_layers < args.blocks:
             # RF uses an additive mask with inactive placeholder conditions.
             # Compact only the fully masked keys, preserving the active order.
             valid = attn_mask[0, 0, 0] == 0
             prefix, i = "attn", rf_layers
+            if continuation:
+                # The real masked call has a hole before the prefix. Re-evaluate
+                # one branch with its original mask, then compact K/V and keep
+                # the bias stride aligned. Neither probe affects model output.
+                dense = sdpa(query[:1], key[:1], value[:1], attn_mask[:1], *a, **kw)
+                k, v = (t[:1].transpose(1, 2)[:, valid].transpose(1, 2) for t in (key, value))
+                size = k.shape[2]
+                bias = attn_mask.new_zeros((1, 1, 1, (size + 7) // 8 * 8))[..., :size]
+                compact = sdpa(query[:1], k, v, bias, *a, **kw)
+                save(f"attn_valid_{i}", valid)
+                save(f"attn_dense_y_{i}", dense[0].transpose(0, 1))
+                save(f"attn_compact_y_{i}", compact[0].transpose(0, 1))
             rf_layers += 1
         elif query.shape[1] == 12 and text_layers < 25:
+            if skip_text:
+                skip_text -= 1
+                return y
             valid = slice(None)
             prefix, i = "text", text_layers
             text_layers += 1
@@ -125,6 +146,9 @@ def capture(rt, base, args, stack):
                     save(f"kv_{i}_text_{name}", t[0, mask[0]])
                     if "plain_ids" in base["tensors"] and t.shape[0] == 3:
                         save(f"kv_{i}_plain_{name}", t[2, mask[2]])
+                if continuation:
+                    for name, t in zip("kv", inputs[3][-2:], strict=True):
+                        save(f"kv_{i}_latent_{name}", t[0, inputs[1].prefix_mask[0]])
         def after(_, inputs, output):
             if len(times) == args.step + 1:
                 save(f"block_all_{i}", output)
@@ -165,6 +189,15 @@ def capture(rt, base, args, stack):
             hook(layer.mlp.Wo, save_input(f"text_geglu_{i}"), before=True)
             hook(layer.mlp.Wo, save_output(f"text_wo_{i}"))
 
+    if continuation:
+        def trace_prefix(name):
+            def record(module, inputs, output):
+                save(name, output[0])
+            return record
+        hook(model.prefix_encoder.in_proj, trace_prefix("prefix_in_proj"))
+        for i, block in enumerate(model.prefix_encoder.blocks):
+            hook(block, trace_prefix(f"prefix_{i}"))
+        hook(model.prefix_norm, trace_prefix("prefix"))
     for i, block in enumerate(model.blocks):
         if i < args.blocks:
             before, after = trace_block(i)
@@ -235,7 +268,8 @@ def capture(rt, base, args, stack):
     with patch.object(torch.nn.functional, "scaled_dot_product_attention", trace_sdpa), \
             patch.object(generation, "sample_euler_rf_cfg", trace_sample):
         result = rt.synthesize(SamplingRequest(text=opts["text"], seconds=None if opts.get("predict") else opts["seconds"],
-            seed=opts["seed"], num_steps=opts["steps"], trim_tail=False))
+            seed=opts["seed"], num_steps=opts["steps"], trim_tail=False,
+            original_text=opts.get("original_text"), continuation_wav=opts.get("continuation_wav")))
     save("audio", result.audio)
     if (len(times), len(mods), text_layers, rf_layers) != (40, 40 * 72, 25, args.blocks):
         raise RuntimeError(f"unexpected model trace: {len(times)}, {len(mods)}, {text_layers}, {rf_layers}")

@@ -89,3 +89,9 @@ f4491a6 提供 IRO_STAGE_PROFILE=1，在阶段前后等待后端，强制关闭�
 依次见 [Python](benchmarks/phase2-python-ieee.csv)、[CUDA](benchmarks/phase2-cu-mlp.csv)、[Vulkan](benchmarks/phase2-vk-rf.csv)。CUDA 使用 IRO_CUDA_RF=1 和 IRO_CUDA_MLP=1，Vulkan 使用数值文档列出的组合，加 IRO_VULKAN_GEMV_PAIR=1、IRO_VULKAN_DIT_SPLIT=1，计时时单行投影尚有末位差异。后续 699c425 修复该处，并以 46d1c1e 对应开关核验最终 latent。两端正式十次每次应用池新分配均为 0。CUDA 默认池预留峰值 2144 MiB，工作集峰值 3313.19 MiB，Vulkan 工作集峰值 2632.89 MiB。与默认 Python 相比 CUDA 多 277.792 ms，与关闭 cuDNN TF32 的 Python 相比多 45.644 ms。两种 Python 结果都保留。关闭 TF32 的重测未单独采集遥测。
 
 Vulkan 18d92c5 单次无图冷请求 serial 复查，3000×3680×1280 投影 763.52 ms，3000×1280×1280 投影 702.90 ms，1500×1610×20 注意力 418.15 ms，3000×1280×3680 回投 409.10 ms。共 57317 次 dispatch，复制 23322273952 B。serial 自身额外加入 116168 个内存屏障，因此提交量和等待次数不能代表生产图。CUDA 采样事件在打包 MLP 前观察到 2920 次 1920000 元素复制共 62.51 ms，SwiGLU 3000 行 44.64 ms，扩展门控投影结果 35.99 ms。
+
+## 48afd90 CUDA 联合分支正式复测
+
+同主基线配置，预热 3 次、测量 10 次。首个请求 3434.69 ms，均值 1853.246，P50 1853.147，P95/P99 1869.366，标准差 8.412 ms。RF 1190.505，解码 659.563 ms。与完整原始 Python 相差 +9.99%，相对于关闭 cuDNN TF32 的对照为 -3.33%。应用峰值 1509.11 / 2049.37 MiB，驱动查询 3422.75 MiB，CUDA 池预留 2144 MiB，工作集峰值 3311.21 MiB。各项口径重叠，不相加。
+
+cuBLASLt 每形状返回 8 个零工作区 FP32 候选。七点 192/96 通道原 SGEMM 166.10 / 109.69 µs，逐位相同的 Lt 最快 166.26 / 128.45 µs。384、768 通道候选不逐位相同，未替换。静态寄存器和共享内存用量见 crates/cuda/README.md，离线 ptxas 结果不能代替运行时计数器。

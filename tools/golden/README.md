@@ -288,3 +288,30 @@ $extra = "golden/phase2/tag-rf"
 ~~~
 
 先核对 `bf16_cases.py` 目录 `run.json` 的二进制哈希。更换二进制或后端时选择新目录。第一条命令补齐 40 次实际速度评估与 41 个步边界，重复的记录必须与基础捕获的哈希一致。索引从 0 开始。每步 CFG 行数记录于 `cfg_rows`。独立标签分支使用带标签文本、无文本、去标签文本三种条件。参考实现先应用文本差值，再应用标签与文本系数之差。默认线性调度下，该系数在第 0–11 步为 2，第 12–19 步为 −3，随后不启用两种引导。离线 `audit_euler.py --tag` 用本端记录的每步速度验证 CFG 与更新次序。注入模式 `steps` 每步固定输入，`tag_inputs` 再固定两类文本 KV 与调制表。注入后的波形只能用于误差归因。
+
+### 指定采样步的输入投影
+
+~~~powershell
+& $py -B -X utf8 tools/golden/capture_rf.py --reference $ref --base $tag --out golden/phase2/tag11 --step 11 --rf-mlp 0 --also $tag golden/phase2/tag20 20
+& $py -B -X utf8 tools/golden/replay_step.py --models "$ref/models" --backend cuda --exe $exe --base $tag --trajectory $extra --detail golden/phase2/tag11 --out golden/phase2/tag11-cuda
+& $py -B -X utf8 tools/golden/audit_mma.py --models "$ref/models" --golden golden/phase2/tag11 --rust golden/phase2/tag11-cuda --input-root $extra --input step_11 --output in_proj --weight in_proj.weight --bias in_proj.bias --all
+& $py -B -X utf8 tools/golden/probe_dit.py --trace $extra --models "$ref/models" --log golden/phase2/inproj.log --input step_11
+& $py -B -X utf8 tools/golden/probe_dit.py --log golden/phase2/inproj.log --csv golden/phase2/inproj.csv
+~~~
+
+`replay_step.py` 只给选定步回灌一次 Python 输入。在盘的 `step_11.f32` 保留回灌前值，核验实际输入还须查 `trace.log` 与 `report.json` 的输入哈希。第 20 步的基础状态已在轻量捕获中，核验时改用 `--input-root $tag --input step_20`。两个原始 CUDA 投影在同一输入下分别差 2、1 项，各共 67,840 项。CPU 诊断显示单个 K16 累加器再加偏置符合 Python，两个交错 K16 累加器符合旧 CUDA。
+
+RTX 5080 Laptop 上 PyTorch 2.10.0+cu128 对 BF16 32→1280 带偏置投影的 773 次记录均未拆分 K。M=1 采用算法 13，其余为算法 21。2–16 行选 16×16、128×1。17–672 行选 32×32，其中 17–51 行为 128×2，52–94、97–123、129–160 行为 64×1，其余为 32×1。673–768、1000 行选 64×64、32×6。1125、1500、2250、3000 行选 32×32、32×1。53、106、159 行的主分支复算都与标签第 11 步 Python 投影逐位一致。这些调度记录仅对应本机应用的版本与调用条件。
+
+### 参考音频与续写
+
+~~~powershell
+$full = "golden/suite/python/continuation"
+$cont = "golden/phase2/bf16-extra/python/continuation"
+& $py -B -X utf8 tools/golden/audit_reference.py --base $full --rust $rustContinuation
+& $py -B -X utf8 tools/golden/ablate.py --models "$ref/models" --backend vulkan --exe $exe --base $cont --extra $full --modes baseline pcm encoded reference prefix latent --out golden/phase2/continuation-diagnostic
+~~~
+
+`audit_reference.py` 仅用 CPU，支持 48 kHz 单声道 PCM16、目标 −16 LUFS、时长为 200 ms 的整数倍且不少于半秒。先核对原始采样，再分别比较两级滤波器前馈与反馈的计算次序，最后统计进入 BF16 编码器时不同的元素及四帧块。2 秒参考录音中，前馈使用融合乘加、反馈使用普通乘加与 Python 的两级输出逐位相同，归一化增益为 0.9619909525。
+
+轻量续写可从同一参考音频的完整记录补入 `reference`，须先匹配 FP32 编码器末级和参考 latent 的哈希。各个模式独立运行，依次为不注入、输入波形、编码器末级、参考 latent、前缀状态、最终 latent。说话人条件用 `speaker` 代替 `prefix`。轻量记录缺少部分步时，不填首次偏离步数。CSV 中的 WAV 报警仅检查音频，正式验收仍查 `bf16_cases.py` 的全部检查项。
