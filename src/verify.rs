@@ -60,10 +60,19 @@ fn components() -> Result<()> {
 #[test]
 #[ignore = "real model and GPU, up to 60 s"]
 fn decode_seams() -> Result<()> {
+    // Codec arithmetic remains FP32 in both modes. Dispatching the codec
+    // from the BF16 model additionally exercises the specialized pipelines.
+    for bf16 in [false, true] {
+        decode_seams_for(bf16)?;
+    }
+    Ok(())
+}
+
+fn decode_seams_for(bf16: bool) -> Result<()> {
     use std::path::PathBuf;
     let root = PathBuf::from(std::env::var("IRODORI_MODELS")?);
     let backend = backend(&std::env::var("BACKEND")?, 0)?;
-    let d = device::Device::open(backend, &root, false, 6144, None)?;
+    let d = device::Device::open(backend, &root, bf16, 6144, None)?;
     for frames in [103, 106, 449, 1500] {
         let z = d.normal(frames, 32, 531, 0)?;
         let y = d.read(&d.decode(&z, 4096)?)?;
@@ -96,7 +105,7 @@ fn decode_seams() -> Result<()> {
             energy += (*x as f64).powi(2);
         }
         let snr = 10. * (energy / mse).log10();
-        eprintln!("frames={frames} max={peak:e} seam={seam:e} snr={snr:.2}");
+        eprintln!("bf16={bf16} frames={frames} max={peak:e} seam={seam:e} snr={snr:.2}");
         ensure!(peak < 1e-4 && snr > 95., "DACVAE tile deviation");
     }
     Ok(())
