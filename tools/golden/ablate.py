@@ -48,7 +48,8 @@ MODES = {
     "out_norm": ["block_all_11"], "out_proj": ["rf_out_norm"],
     "latent": ["latent"], "decoder": ["latent", "out_proj", *layers("decoder", 25)],
     "duration": [], "duration_text": ["text"], "duration_y": layers("text_y", 25),
-    "reference": ["reference_latent"],
+    "pcm": ["reference"], "encoded": ["encoder_6"], "reference": ["reference_latent"],
+    "prefix": ["prefix"], "speaker": ["speaker"],
 }
 
 
@@ -58,8 +59,6 @@ def watched(mode, inject):
         return keys | {"duration", "duration_token_out_proj", *layers("duration", 3)}
     if mode == "decoder":
         return {"ids", "noise", *inject}
-    if mode == "reference":
-        return {"ids", "noise", "reference_latent", "speaker", "latent"}
     if mode in {"text_norm", "text_norm_y"}:
         keys.update(layers("text_qkv", 25) + layers("text_wo", 25))
     return keys | {"noise", "in_proj", "timestep", "time_table", "modulations",
@@ -83,6 +82,15 @@ def run(args, mode, dst, base, extra, options):
                 *layers("velocity", 40), *inject}
         keys.update(k for k in ("plain_ids", "plain", "duration") if k in base["tensors"])
         keys.update(k for k in ("timestep", "time_table", "modulations", *KV, *PLAIN) if k in extra["tensors"])
+    if args.condition:
+        # Compact captures contain just a subset of the temporal checkpoints.
+        # Never report these as a search across all 40 velocities.
+        keys = {"ids", "text", "noise", "in_proj", "attention_0", "block_0", "block_11",
+                "encoder_6", "reference_latent", args.condition, "latent", *inject}
+        keys.update(k for k in base["tensors"] if k.startswith(("step_", "velocity_", "duration"))
+                    or k in ("new_ids", "new"))
+        if "reference" in base["tensors"] or "reference" in extra.get("tensors", {}):
+            keys.add("reference")
     inputs = {}
     selected = {"time", "in_proj", *layers("attention"), *layers("block")} if detail else set()
     for name in keys | {"audio"}:
@@ -106,6 +114,8 @@ def run(args, mode, dst, base, extra, options):
             cmd += ["--seconds", str(options["seconds"])]
     if options.get("ref_wav"):
         cmd += ["--reference-audio", options["ref_wav"]]
+    if options.get("continuation_wav"):
+        cmd += ["--continuation-wav", options["continuation_wav"], "--original-text", options["original_text"]]
     env = os.environ.copy()
     env.pop("IRO_INJECT_DIR", None)
     env["IRO_TRACE_STEP"] = str(detail)
@@ -129,12 +139,13 @@ def run(args, mode, dst, base, extra, options):
     pairs = {}
     for name in sorted(keys):
         pair = pairs[name] = measure(inputs[name], dst / (name + ".f32"))
-        if "max_abs" not in pair or (name in {"ids", "noise"} and not pair["bitwise_file"]):
+        if "max_abs" not in pair or (name in {"ids", "new_ids", "noise"} and not pair["bitwise_file"]):
             raise ValueError(f"invalid {name} comparison: {pair}")
     row = dict(mode=mode, frames=stats["last"]["frames"], text_l2=pairs.get("text", {}).get("relative_l2"))
     for kind, count in (("step", 41), ("velocity", 40)):
-        row[f"first_{kind}_diff"] = next((i for i in range(count)
-           if not pairs.get(f"{kind}_{i}", {}).get("bitwise_file", True)), None)
+        if all(f"{kind}_{i}" in pairs for i in range(count)):
+            row[f"first_{kind}_diff"] = next((i for i in range(count)
+               if not pairs[f"{kind}_{i}"]["bitwise_file"]), None)
     if auto:
         row["predicted_frames"] = math.expm1(float(np.fromfile(dst / "duration.f32", "<f4")[0]))
     else:
@@ -159,7 +170,7 @@ def run(args, mode, dst, base, extra, options):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base", required=True, type=Path)
-    p.add_argument("--extra", type=Path, help="matching capture_rf.py directory")
+    p.add_argument("--extra", type=Path, help="matching capture_rf.py directory, or full reference audio capture")
     p.add_argument("--temporal", action="store_true", help="focus on 40 RF evaluations and compact captures")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--backend", required=True, choices=("cuda", "vulkan"))
@@ -175,17 +186,29 @@ def main():
             or base["sample_rate"] != 48000
             or base["matmul_tf32"] or base["cudnn_tf32"] or digest(args.base / "audio.wav") != base["wav_sha256"]):
         p.error("expected a valid seed 42 reference, 40 steps, 48 kHz, no trim or TF32")
-    if opts.get("ref_wav") and args.modes != ["reference"]:
-        p.error("for a reference WAV use --modes reference")
+    args.condition = "speaker" if opts.get("ref_wav") else "prefix" if opts.get("continuation_wav") else None
+    if args.condition:
+        path = opts.get("ref_wav") or opts.get("continuation_wav")
+        if (args.temporal or set(args.modes) - {"baseline", "pcm", "encoded", "reference", args.condition, "latent"}
+                or (opts.get("continuation_wav") and (opts.get("ref_wav") or not opts.get("original_text")))):
+            p.error(f"audio cases support --modes baseline pcm encoded reference {args.condition} latent")
+        if "input_sha256" in base and digest(Path(path)) != base["input_sha256"]:
+            p.error("reference WAV changed")
+        if "pcm" in args.modes and "reference" not in base["tensors"] and not args.extra:
+            p.error("compact PCM injection requires --extra with the same FP32 reference encoder output")
+    elif set(args.modes) & {"pcm", "encoded", "reference", "prefix", "speaker"}:
+        p.error("audio condition injection requires a matching capture")
     extra = {}
     if args.extra:
         extra = json.loads((args.extra / "manifest.json").read_text("utf8"))
         if not 0 <= extra.get("step", 0) < 40:
             p.error("expected trace step 0 through 39")
-        for name in ("noise", "latent", "audio"):
+        if args.condition and ("reference" not in extra["tensors"] or extra.get("step", 0)):
+            p.error("expected full capture of the same reference")
+        for name in (("encoder_6", "reference_latent") if args.condition else ("noise", "latent", "audio")):
             if base["tensors"][name]["sha256"] != extra["tensors"][name]["sha256"]:
                 p.error("inconsistent base and extra captures")
-    elif any(set(watched(m, MODES[m])) - set(base["tensors"]) for m in args.modes):
+    elif not args.condition and any(set(watched(m, MODES[m])) - set(base["tensors"]) for m in args.modes):
         p.error("missing --extra for these modes")
     if args.temporal:
         if not args.extra or any(m.startswith("duration") for m in args.modes):
