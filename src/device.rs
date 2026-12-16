@@ -123,6 +123,7 @@ pub(crate) struct ScheduleCache {
     pub packed: T,
 }
 pub struct Device {
+    pub(crate) early_release: bool,
     stages: Option<RefCell<BTreeMap<&'static str, (usize, f64)>>>,
     pool: Rc<RefCell<Pool>>,
     pub main: Weights,
@@ -185,6 +186,7 @@ impl Device {
             }
         }
         Ok(Self {
+            early_release: std::env::var("IRO_EARLY_RELEASE").as_deref() == Ok("1"),
             stages: (std::env::var("IRO_STAGE_PROFILE").as_deref() == Ok("1"))
                 .then(Default::default),
             main,
@@ -494,6 +496,9 @@ impl Device {
     }
     pub fn w(&self, name: &str) -> Result<T> {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
+    }
+    pub(crate) fn direct_branch(&self) -> bool {
+        self.trace.is_none() && self.pool.borrow().backend.prefer_joint_attention()
     }
     pub(crate) fn joint_branch(
         &self,

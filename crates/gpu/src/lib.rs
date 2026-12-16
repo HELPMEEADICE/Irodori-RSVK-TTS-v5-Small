@@ -176,6 +176,9 @@ pub trait Backend {
     fn prefer_packed_mlp(&self) -> bool {
         false
     }
+    fn prefer_joint_attention(&self) -> bool {
+        false
+    }
     /// BF16 gate, up and down projections [w1, w3, w2] for a 1280-wide input.
     /// The intermediate width is 3680. The result is BF16 rounded in FP32 storage.
     fn packed_mlp(&mut self, _out: Id, _x: Id, _weights: [Id; 3], _rows: usize) -> Result<bool> {

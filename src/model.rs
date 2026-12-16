@@ -187,6 +187,9 @@ impl Device {
         let h = self.measured("swiglu", || {
             self.round(self.map(&a, 3, Some(&b), None, 1.)?)
         })?;
+        if self.early_release {
+            drop((a, b));
+        }
         self.linear(&h, &format!("{p}.mlp.w2"))
     }
     pub fn latent_encoder(&self, z: &T, name: &str) -> Result<T> {
@@ -257,9 +260,7 @@ impl Device {
         let v = project("wv")?;
         let gate = project("gate")?;
         let all = self.empty(x.rows, x.d)?;
-        let direct = self.trace.is_none()
-            && self.dtype() == "bf16"
-            && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1");
+        let direct = self.direct_branch();
         for (j, ctx) in parts.iter().enumerate() {
             if direct && self.joint_branch(&all, [&q, &k, &v], ctx, rows, j * rows, offset)? {
                 continue;
@@ -285,7 +286,16 @@ impl Device {
             )?;
             self.copy(&all, &y, 0, j * y.len(), y.len())?;
         }
-        let h = self.round(self.map(&all, 5, Some(&gate), None, 1.)?)?;
+        // Once every branch has been submitted, the ordered GPU stream
+        // can reuse its projections for the gate and output projection.
+        if self.early_release {
+            drop((q, k, v));
+        }
+        let product = self.map(&all, 5, Some(&gate), None, 1.)?;
+        if self.early_release {
+            drop((all, gate));
+        }
+        let h = self.round(product)?;
         self.measured("attention_output", || self.linear(&h, &format!("{p}.wo")))
     }
     fn joint_sdpa(

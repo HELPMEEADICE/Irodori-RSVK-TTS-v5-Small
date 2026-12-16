@@ -486,8 +486,7 @@ impl Device {
             && self.trace.is_none()
             && std::env::var_os("IRO_NO_GRAPH").is_none();
         let batch_cfg = bf16_flag("IRO_BATCH_CFG");
-        let direct_branch =
-            self.trace.is_none() && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1");
+        let direct_branch = self.direct_branch();
         let trace_step = if self.trace.is_some() {
             Some(std::env::var("IRO_TRACE_STEP").map_or(Ok(0), |value| value.parse::<usize>())?)
         } else {
@@ -612,7 +611,13 @@ impl Device {
                         self.cat(&a.iter().collect::<Vec<_>>())?
                     }
                 };
+                if self.early_release {
+                    drop(h);
+                }
                 x = self.apply_mod(&x, &m, Some(&att))?;
+                if self.early_release {
+                    drop((att, m));
+                }
                 let m = self.block_mod(
                     current.as_ref(),
                     6 * i + 3,
