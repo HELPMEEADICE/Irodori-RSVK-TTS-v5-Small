@@ -7,3 +7,4 @@
 - 先运行 cargo fmt --all -- --check、cargo-clippy clippy --workspace --all-targets --offline -- -D warnings 和 ./scripts/test.ps1 -CheckModels。GNU 工具链本机用 cargo-clippy 防止 rustup 子命令误切 MSVC。设置 IRODORI_MODELS 或在根目录准备 models。./scripts/test.ps1 -GPU 需要实卡并执行接缝回归。组件追踪及回放见 tools/golden/README.md。
 - 所有计时必须等待 GPU，追踪日志不用于性能数据。区分应用池、后端工作区、驱动查询及系统工作集，注明硬件、步数、精度、输入和代码版本。版本改动后用独立输出目录，保留旧结果。发布前运行 tools/smoke-package.ps1 和 tools/api/smoke.py 并校验 ZIP 内容。
 - 第二阶段恢复时补读 OPTIMIZATION.md、PROFILING.md、NUMERICAL_VALIDATION.md。正式长句用 benchmarks/stress.ps1 的 long 场景，诊断事件、时间戳及追踪均需关闭。
+- 版本 15f7524 的完整矩阵用 benchmarks/acceptance.ps1 串行生成。固定可执行文件和新输出目录，不在测量期间覆盖该文件。long 使用 benchmarks/long.txt，standard 使用短文本，二者分别比较。每次升级核对生产回放及追踪，特别检查 BF16 标签、续写和三句时长。

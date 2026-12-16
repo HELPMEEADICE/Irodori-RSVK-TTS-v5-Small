@@ -2,7 +2,9 @@
 
 ## 第二阶段恢复入口（2026-12-17）
 
-恢复标签 phase2-base-71b3ee8。已完成本轮三后端基线、CUDA Events、Vulkan 时间戳和真实张量重放。cf909f2 合入 Vulkan 首轮优化。三句固定帧 BF16 仍超限。后续先读 [实验表](OPTIMIZATION.md)、[误差链](NUMERICAL_VALIDATION.md) 和 [瓶颈分析](PROFILING.md)。以下保留前一阶段记录。
+从标签 phase2-base-71b3ee8 继续。15f7524 是第二阶段完整性能矩阵的冻结版本。CUDA 3362.029 → 1768.822 ms，Vulkan 8574.555 → 2864.629 ms。三句不再跨时长边界，双端 177 帧同噪声的最终潜变量均已对齐。额外 BF16 的标签和续写问题已定位，按设备保留经过验证的舍入路径。详细版本、实验开关和已知误差见[实验表](OPTIMIZATION.md)、[误差链](NUMERICAL_VALIDATION.md)和[瓶颈分析](PROFILING.md)。
+
+尚需缩短 CUDA 的 FP32 解码时间，扩大长矩阵和不同条件的同噪声覆盖，并在其他硬件上验证。Vulkan 实测过本机 NVIDIA 和 Intel，AMD 暂无实卡。6 GiB 为软件预算，机器物理显存为 16 GiB。以下保留第一阶段开发记录。
 
 截至 2026-12-17，本地 main 已实现 CUDA 与 Vulkan 两条原生生成路径。发行目录 dist/irodori-both 可从当前工作区直接启动，另外两个单后端目录可通过 --models 指向原始模型。Git 与压缩包均不含权重。当前没有配置远程仓库。启动与重建见 [README](README.md)。
 

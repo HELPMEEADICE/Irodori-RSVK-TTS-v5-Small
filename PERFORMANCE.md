@@ -1,6 +1,21 @@
 # 性能与精度实测
 
-第二阶段实测独立记录在 [PROFILING.md](PROFILING.md) 和 [OPTIMIZATION.md](OPTIMIZATION.md)。2026-12-17 重测 60 秒 Python、CUDA、Vulkan 中位分别为 1684.817、3362.029、8574.555 ms，首轮 Vulkan 优化为 5169.474 ms。以下保留先前阶段数据。
+## 第二阶段同机复测
+
+2026-12-17，RTX 5080 Laptop。固定 60 秒、40 步、同一长句，无参考音频，无剪尾。中位数取 3 次预热后连续 10 次，含 288 万点回读，WAV 文件写入及 HTTP 单列。完整口径见 [PROFILING.md](PROFILING.md) 和 [OPTIMIZATION.md](OPTIMIZATION.md)。
+
+|路径|总耗时 ms|RF ms|解码 ms|活跃 / 预留 MiB|
+|---|---:|---:|---:|---:|
+|Python 原配置|1684.817|1238.245|439.141|3759 / 4608|
+|Python 关闭 cuDNN TF32|1916.965|1238.272|673.60|3491 / 4610|
+|CUDA 71b3ee8|3362.029|2468.648|890.822|1615.82 / 2353.78|
+|CUDA 15f7524|1768.822|1117.303|651.709|1509.11 / 1964.11|
+|Vulkan 71b3ee8|8574.555|7145.568|1428.536|1618.85 / 2365.07|
+|Vulkan 15f7524|2864.629|2178.088|684.933|1512.12 / 2049.81|
+
+各阶段独立取中位数。Python 使用 PyTorch 统计，Rust 使用应用池统计，驱动和主机内存另见[原始汇总](benchmarks/phase2-long.csv)。TF32 默认许可不等于每次卷积均使用了 TF32。Rust 未开启 TF32。CUDA 与原配置仍差 84.005 ms，FP32 解码仍比 650 ms 目标高 1.709 ms。
+
+## 第一阶段历史数据
 
 测试日期为本机 2026-12-17，Windows x64，RTX 5080 Laptop 16 GB，WDDM 621.47，CUDA Toolkit 13.3，GNU Rust Stable 1.100 Release。Python 使用参考项目随附 PyTorch 2.10.0+cu128 和原始优化配置，已确认启用融合解码、图池、分块和长投影。三套程序串行测试。同一模型，BF16 主模型，FP32 DACVAE，40 步，48 kHz，固定时长不剪尾。PyTorch 性能路径沿用其 cuDNN 默认数学模式，逐层精度基准另关 TF32。Rust 默认未开 Flash。PyTorch 和自定义内核的中间舍入与累加次序有差异。
 
