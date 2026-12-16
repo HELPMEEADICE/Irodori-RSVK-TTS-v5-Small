@@ -400,6 +400,14 @@ impl Device {
         let time = self.empty(1, 3840)?;
         let dt = self.empty(1, 1)?;
         let deltas = self.put(&ts.windows(2).map(|v| v[1] - v[0]).collect::<Vec<_>>(), 1)?;
+        // PyTorch multiplies a BF16 tensor by a zero-dimensional scalar.
+        // Cast the difference, not the two endpoints, at the velocity precision.
+        let deltas = if self.dtype() == "bf16" && std::env::var("IRO_BF16_DT").as_deref() == Ok("1")
+        {
+            self.round(deltas)?
+        } else {
+            deltas
+        };
         let graph = s.rescale_k.is_none()
             && s.speaker_kv_scale.is_none()
             && s.context_kv_cache
