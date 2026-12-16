@@ -134,7 +134,7 @@ fn main() -> Result<()> {
         "float16" => "fp16",
         d => d,
     };
-    let mut e = Engine::open(
+    let mut e = Engine::open_strict(
         &main_dir,
         &codec_dir,
         backend,

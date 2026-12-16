@@ -2,9 +2,25 @@
 
 使用 cudarc 动态加载 Driver API 与 cuBLAS，在单个私有流上执行。所有卷积、权重归一化、类型转换、采样、噪声生成都由 GPU 完成。模型层保持时间轴在前的连续布局。权重投影使用行主序 X[m,k]、W[n,k]，按列主序 Wᵀ X 交给 cuBLAS。DACVAE 使用 FP32 存储与累加，解码可单独选择乘法精度。
 
-### 解码乘法精度
+## 解码乘法精度
 
-`--decoder-math fp32` 保持原严格路径。`--decoder-math tf32` 或 `IRO_CUDA_TF32=1` 在解码期为七点分相卷积、融合残差的 1×1 投影和普通 FP32 矩阵乘法请求 `CUBLAS_COMPUTE_32F_FAST_TF32`。cuBLAS 按形状选择算法，可将乘数舍入到 TF32。该模式会改变波形，需要与严格 FP32 分开报告。专用末端单声道卷积、Snake、偏置、残差加法、编码器和 RF 维持原精度。切换时作废旧图，未修改句柄全局数学模式。显式请求 TF32 需要 SM80 或更新架构，设置 `NVIDIA_TF32_OVERRIDE=0` 时返回错误。
+默认 `--decoder-math auto` 在 SM80 及更新 CUDA 设备上允许 TF32。旧架构或设置 `NVIDIA_TF32_OVERRIDE=0` 时自动使用严格 FP32，此时显式请求 `--decoder-math tf32` 会报错。`--decoder-math fp32` 保持原严格路径。命令行优先于 `IRO_CUDA_TF32=0/1`，后者优先于配置中的 `model.decoder_math`。
+
+解码期内，每次符合范围的 GEMM 单独请求 [cuBLAS 13.3 的 CUBLAS_COMPUTE_32F_FAST_TF32](https://docs.nvidia.com/cuda/archive/13.3.0/cublas/index.html)。库可按形状选择 TF32 乘法，输入、输出及累加保持 FP32。切换时作废旧图，不改句柄全局模式。编码器、RF、Snake、偏置、残差加法及专用末端单声道卷积保留原精度。
+
+|主模型|启用 TF32 时的默认范围|允许使用 TF32 的矩阵乘法|
+|---|---|---|
+|BF16、FP16|`all`|七点分相卷积、融合残差的 1×1 投影、上采样及普通解码投影|
+|FP32|`late`|仅最后两级 192、96 通道残差的七点卷积和 1×1 投影，覆盖融合与展开路径|
+
+FP32 主模型使用 `all` 时，标签、续写及 KV 三项超限。改为 `late` 后通过原门槛。BF16 主模型的 60 秒同噪声测试中，最终潜变量与 Python 逐位一致，PCM SNR 从严格解码的 98.387 dB 变为 66.883 dB。TF32 结果须单列。实卡为 RTX 5080 Laptop，CUDA 13.3。见[数值验收](../../NUMERICAL_VALIDATION.md)和[计时对照](../../PERFORMANCE.md)。
+
+分块宽度至少为 1024 且使用紧凑尾段时，TF32 解码为前两级固定最多 120 个真实输入帧，末块向左取足上下文。后两级在小块上也用七相的 `[tap,channel]` 累加次序，避免跨过 2,097,152 个激活元素时切回 `[channel,tap]`。单独覆盖 `IRO_TF32_WINDOW`、`IRO_COMPACT_TAIL`、`IRO_CUDA_CONV7` 或裁剪第二级会改变验收条件。
+
+以下开关用于诊断，正式对照应清除。
+
+- `IRO_CUDA_TF32_OPS` 在启用 TF32 时覆盖范围。`7` 仅同通道七点卷积，`71` 再加同通道 1×1，`71u` 再加上采样。`late7` 仅最后两级七点卷积，`late96` 仅最后一级七点及 1×1 残差卷积。`late` 和 `all` 与上表含义相同。
+- `IRO_CUDA_TF32_FIXED=1` 使用 cuBLASLt 算法 21、64×64、16×6、无 split-K，检查 TF32 乘、FP32 累加和零工作区，最多缓存 256 组形状描述符。设备或库不支持该实现时返回错误。仅固定算法仍可能因卷积布局切换产生接缝偏差，默认使用 cuBLAS。
 
 设置 `IRO_CUDA_EVENTS=shapes` 可检查 `conv7_tf32`、`conv1_tf32`、`gemm_tf32` 调用，它们记录请求类型，不能据此推断 Tensor Core 实际利用率。独立测试 `cargo test --release -p iro-cuda --test conv -- decoder_tf32 --ignored --nocapture` 检查误差、切换后的图和恢复严格路径时的逐位一致性。设置 `IRO_CUDA_PROFILE=1` 可对 96、192、384 通道的长句形状做同步 A/B/B/A 测量。
 

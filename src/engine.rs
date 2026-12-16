@@ -133,6 +133,24 @@ impl Engine {
         step: usize,
         trace: Option<PathBuf>,
     ) -> Result<Self> {
+        let mut engine =
+            Self::open_strict(main_dir, codec_dir, name, index, dtype, budget, step, trace)?;
+        engine.set_decoder_tf32(engine.supports_decoder_tf32())?;
+        Ok(engine)
+    }
+    /// Start with strict decoder math so a caller can apply its own policy
+    /// after automatic backend selection, without initializing TF32 first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_strict(
+        main_dir: &Path,
+        codec_dir: &Path,
+        name: &str,
+        index: usize,
+        dtype: &str,
+        budget: usize,
+        step: usize,
+        trace: Option<PathBuf>,
+    ) -> Result<Self> {
         let t = Instant::now();
         let name = match name {
             "auto" if !cfg!(feature = "vulkan") => "cuda",
@@ -157,14 +175,13 @@ impl Engine {
             matches!(dtype, "fp16" | "bf16" | "fp32" | "auto"),
             "invalid dtype"
         );
-        let mut d = Device::from_dirs(gpu, main_dir, codec_dir, dtype != "fp32", budget, trace)?;
+        let d = Device::from_dirs(gpu, main_dir, codec_dir, dtype != "fp32", budget, trace)?;
         if d.profiling() {
             eprintln!("setup gpu_ms={gpu_ms:.4} tokenizer_ms={tokenizer_ms:.4} weights_and_device_ms={:.4}", ms(t)-gpu_ms-tokenizer_ms);
         }
         if dtype == "fp16" {
             d.set_fp16()?
         }
-        d.configure_decoder(d.supports_decoder_tf32())?;
         Ok(Self {
             d,
             tok,
