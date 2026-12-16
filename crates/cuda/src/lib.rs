@@ -21,6 +21,8 @@ use cudarc::{
 use iro_gpu::{Backend, Id, Op};
 use std::{collections::HashMap, sync::Arc};
 mod fuse;
+mod profile;
+use profile::{Call, Profile};
 
 /// CUDA driver counters in bytes. Device free space includes other processes.
 /// Pool high watermarks cover this process's default stream-ordered allocator
@@ -161,6 +163,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         }
     }
     Ok(Box::new(Cuda {
+        profile: Profile::open(&stream),
         stream,
         blas,
         f,
@@ -194,6 +197,7 @@ struct Cuda {
     // A graph may reference every buffer, scratch and cuBLAS workspace. Drop
     // this first. Never retain a graph if its storage can be released.
     graph: Option<CudaGraph>,
+    profile: Option<Box<Profile>>,
     recording: Option<Vec<Command>>,
     enable_graphs: bool,
     fold_rounds: bool,
@@ -227,13 +231,27 @@ fn size(dims: &[usize]) -> Result<usize> {
     Ok(n)
 }
 
+macro_rules! measure {
+    ($s:expr, $name:expr, $call:expr, $submit:expr) => {{
+        let start = match &mut $s.profile {
+            Some(p) => p.begin($name, $call)?,
+            None => None,
+        };
+        $submit;
+        if let (Some(p), Some(start)) = (&mut $s.profile, start) {
+            p.end(start)?;
+        }
+    }};
+}
+
 macro_rules! launch {
     ($s:expr,$name:literal,$count:expr,$($arg:expr),+ $(,)?) => {{
         let cfg=LaunchConfig{grid_dim:(($count).div_ceil(256) as u32,1,1),block_dim:(256,1,1),shared_mem_bytes:0};
         // Signatures correspond to kernels/ops.cu. All device addresses are
         // owned by self until the last enqueued user on this stream finishes.
-        unsafe { $s.stream.launch_builder(&$s.f[$name])$(.arg(&$arg))+.launch(cfg) }
-            .context($name)?;
+        measure!($s, $name, Call::Kernel,
+            unsafe { $s.stream.launch_builder(&$s.f[$name])$(.arg(&$arg))+.launch(cfg) }
+                .context($name)?);
     }};
 }
 
@@ -287,6 +305,9 @@ impl Cuda {
         let packed = weights + (wlen * 4) as u64;
         let temp = packed + (input * 4) as u64;
         let c = channels as i32;
+        if let Some(p) = &mut self.profile {
+            p.tag("Conv7", [rows, channels, dilation]);
+        }
         launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
         for start in (0..rows).step_by(chunk) {
             let n = (rows - start).min(chunk) * channels;
@@ -309,7 +330,7 @@ impl Cuda {
             // retain its fast large-matrix path with interleaved outputs.
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
-                unsafe {
+                measure!(self, "sgemm", Call::Blas, unsafe {
                     cublas::result::sgemm(
                         *self.blas.handle(),
                         T,
@@ -326,7 +347,7 @@ impl Cuda {
                         (temp + offset) as _,
                         7 * c,
                     )?;
-                }
+                });
             }
             let dest = y + (start * channels * 4) as u64;
             launch!(
@@ -368,6 +389,10 @@ impl Cuda {
             self.graph = None;
             self.scratch = None;
             self.scratch = Some(unsafe { self.stream.alloc(bytes.next_power_of_two())? });
+            if let Some(p) = &mut self.profile {
+                p.allocations += 1;
+                p.workspace = bytes.next_power_of_two();
+            }
         }
         Ok(self.scratch.as_ref().unwrap().device_ptr(&self.stream).0)
     }
@@ -395,7 +420,7 @@ impl Cuda {
             };
             // All four ranges were checked in run(). Each CTA stops at the
             // actual key and query counts, including non-aligned tail tiles.
-            unsafe {
+            measure!(self, name, Call::Kernel, unsafe {
                 self.stream
                     .launch_builder(&self.f[name])
                     .arg(&y)
@@ -407,7 +432,7 @@ impl Cuda {
                     .arg(&(heads as u32))
                     .arg(&(window as u32))
                     .launch(cfg)?;
-            }
+            });
             return Ok(());
         }
         // [T,H,64] is a batch of H column-major matrices [64,T].
@@ -420,7 +445,7 @@ impl Cuda {
             let m = tile.min(rows - start);
             let offset = (start * d as usize * 4) as u64;
             let stride = (m * keys) as i64;
-            unsafe {
+            measure!(self, "qk", Call::Blas, unsafe {
                 cublas::result::sgemm_strided_batched(
                     *self.blas.handle(),
                     T,
@@ -441,7 +466,7 @@ impl Cuda {
                     stride,
                     heads as i32,
                 )?;
-            }
+            });
             launch!(
                 self,
                 "softmax",
@@ -452,7 +477,7 @@ impl Cuda {
                 start as u32,
                 window as u32
             );
-            unsafe {
+            measure!(self, "pv", Call::Blas, unsafe {
                 cublas::result::sgemm_strided_batched(
                     *self.blas.handle(),
                     N,
@@ -473,7 +498,7 @@ impl Cuda {
                     64,
                     heads as i32,
                 )?;
-            }
+            });
         }
         Ok(())
     }
@@ -492,6 +517,9 @@ impl Backend for Cuda {
         let threads = ctx.attribute(THREADS)? as u32;
         let y = self.fp(out, size(&[len])?)?;
         let span = (sms * (threads / 256)).min((len as u32).div_ceil(256)) * 256;
+        if let Some(p) = &mut self.profile {
+            p.tag("Normal", [len, 0, 0]);
+        }
         launch!(self, "gaussian", len, y, len as u32, seed, span, offset);
         Ok(())
     }
@@ -502,6 +530,9 @@ impl Backend for Cuda {
         let n = size(&[rows, 512])?;
         let y = self.fp(out, n)?;
         let t = self.fp(t, rows)?;
+        if let Some(p) = &mut self.profile {
+            p.tag("Time", [rows, 0, 0]);
+        }
         launch!(self, "time_embedding", n / 2, y, t, (n / 2) as u32);
         Ok(())
     }
@@ -546,10 +577,14 @@ impl Backend for Cuda {
         // The original dispatches already ran eagerly. Only capture a second
         // submission after the exact workspaces and algorithms have warmed.
         // A capture does not execute the kernels; the Euler step runs once.
+        let started = self.profile.as_deref_mut().map(Profile::capture);
         if let Err(error) = self
             .stream
             .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         {
+            if let (Some(p), Some(start)) = (&mut self.profile, started) {
+                p.captured(start);
+            }
             eprintln!("CUDA Graph unavailable ({error}), using eager dispatch");
             self.enable_graphs = false;
             return Ok(());
@@ -557,6 +592,9 @@ impl Backend for Cuda {
         let submitted = self.capture(&cmds);
         // Always leave capture mode, including after a rejected operation.
         let finished = self.stream.end_capture(CUgraphInstantiate_flags(0));
+        if let (Some(p), Some(start)) = (&mut self.profile, started) {
+            p.captured(start);
+        }
         self.packed = None;
         match submitted.and_then(|_| Ok(finished?)) {
             Ok(graph) => self.graph = graph,
@@ -570,7 +608,7 @@ impl Backend for Cuda {
     fn graph_replay(&mut self) -> Result<bool> {
         self.packed = None;
         if let Some(graph) = &self.graph {
-            graph.launch()?;
+            measure!(self, "replay", Call::Replay, graph.launch()?);
             return Ok(true);
         }
         Ok(false)
@@ -606,6 +644,9 @@ impl Backend for Cuda {
             "invalid allocation size"
         );
         let m = self.stream.alloc_zeros(bytes)?;
+        if let Some(p) = &mut self.profile {
+            p.allocations += 1;
+        }
         if let Some(id) = self.free.pop() {
             self.mem[id] = Some(m);
             Ok(id)
@@ -639,21 +680,38 @@ impl Backend for Cuda {
             offset <= m.len() && data.len() <= m.len() - offset,
             "upload exceeds CUDA buffer"
         );
-        self.stream
-            .memcpy_htod(data, &mut m.slice_mut(offset..offset + data.len()))?;
+        measure!(
+            self,
+            "h2d",
+            Call::H2d(data.len()),
+            self.stream
+                .memcpy_htod(data, &mut m.slice_mut(offset..offset + data.len()))?
+        );
         self.sync()
     }
     fn download(&mut self, id: Id, data: &mut [u8]) -> Result<()> {
         self.recording = None;
         let view = self
-            .mem(id)?
+            .mem
+            .get(id)
+            .and_then(Option::as_ref)
+            .context("unknown CUDA buffer")?
             .try_slice(..data.len())
             .context("download exceeds CUDA buffer")?;
-        self.stream.memcpy_dtoh(&view, data)?;
+        measure!(
+            self,
+            "d2h",
+            Call::D2h(data.len()),
+            self.stream.memcpy_dtoh(&view, data)?
+        );
         self.sync()
     }
     fn sync(&mut self) -> Result<()> {
         self.stream.synchronize()?;
+        if let Some(p) = &mut self.profile {
+            p.syncs += 1;
+            p.collect()?;
+        }
         Ok(())
     }
 
@@ -687,6 +745,9 @@ impl Cuda {
             "CUDA requires distinct output"
         );
         self.stream.context().bind_to_thread()?;
+        if let Some(p) = &mut self.profile {
+            p.operation(op);
+        }
         match op {
             Op::Modulate { rows, index, gated } => {
                 ensure!(index < 72 && index.is_multiple_of(3), "invalid AdaLN index");
@@ -725,7 +786,7 @@ impl Cuda {
                     CUDA_R_32F
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
-                unsafe {
+                measure!(self, "gemm_ex", Call::Blas, unsafe {
                     cublas::result::gemm_ex(
                         *self.blas.handle(),
                         T,
@@ -747,7 +808,7 @@ impl Cuda {
                         CUBLAS_COMPUTE_32F,
                         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                     )?;
-                }
+                });
                 if self.mixed && bf16 {
                     launch!(
                         self,
@@ -814,14 +875,14 @@ impl Cuda {
             Op::Copy { src, dst, len } => {
                 let x = self.fp(a, src.checked_add(len).context("src overflow")?)?;
                 let y = self.fp(out, dst.checked_add(len).context("dst overflow")?)?;
-                unsafe {
+                measure!(self, "d2d", Call::D2d(len * 4), unsafe {
                     driver::result::memcpy_dtod_async(
                         y + dst as u64 * 4,
                         x + src as u64 * 4,
                         len * 4,
                         self.stream.cu_stream(),
                     )?;
-                }
+                });
             }
             Op::Norm {
                 rows,

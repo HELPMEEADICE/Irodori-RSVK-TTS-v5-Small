@@ -14,6 +14,14 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 测试需要显卡，nvrtc_build 单测总需要 NVRTC。显卡测试建议 SM80 或更新。可设置 IRO_CUDA_TEST_NOISE 指向参考程序使用 seed 42、50 帧、FP32 生成的 noise.f32，进行全量逐位比较。若设置 IRO_CUDA_PROFILE=1，conv 和 projections 测试会额外用长句形状测量一组重复调用的同步平均时间。
 
+## 算子分析
+
+设置 `IRO_CUDA_EVENTS=1` 后，后端在销毁时向 stderr 写出 `CUDA_EVENTS` CSV 和一行 `CUDA_COUNTS`。按同一实例自创建以来的累计 GPU 毫秒降序排列，包含初次上传和预热。设为 `shapes` 可按形状细分，Linear 为 M×N×K，Attention 为查询数×键数×头数，Conv7 为行数×通道×膨胀，Im2col/Col2im 为行数×通道×核宽。默认关闭。正式基准须清除此变量。
+
+- 以同一 CUDA 流上的两枚计时事件包围每次提交，在现有同步点收集结果。最多复用 4096 对，池满或退出时的额外同步计入 profile_syncs。gpu_ms 包含供给不足时的空闲间隔，host_submit_ms 为主机提交 API 耗时，两者可能重叠。不要相加。
+- 默认图内不插入事件。Graph/replay 单独测整图重放，capture_host_ms 记录捕获和实例化尝试的主机时间。设置 `IRO_NO_GRAPH=1` 可测 RF 各次调用，但不再包含图优化。两个模式均应单独保存结果。
+- kernels 仅计自研内核，blas 计库调用，无法据此知道库内部内核数。二者及 D2D 次数、字节数均按实际重放次数计入，纯捕获不累加。H2D、D2H、D2D 只计明确复制，不代表总显存带宽。stream_syncs 只计后端显式流同步。allocs 含应用缓冲与后端工作区分配次数，workspace_bytes 为后端自管工作区容量，不含 cuBLAS、驱动和事件开销。异常退出或提交失败的记录不可用于结论。
+
 ## 精度与优化
 
 - SM80 及更新架构可使用 BF16，SM75 混合精度选择 FP16，显式 FP16 也可在更新的 GPU 使用。混合精度权重在 GPU 上打包，激活在关键位置取整后以 FP32 暂存。投影用 16 位输入与权重、32 位累加。FP16 的指数范围小于 BF16，长文本或特殊输入需要额外校验。
