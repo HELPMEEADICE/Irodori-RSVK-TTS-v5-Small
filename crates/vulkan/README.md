@@ -82,6 +82,8 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 ## BF16 参考调度
 
+`IRO_VULKAN_GELU=legacy` 独立试验 BF16 GeGLU 对齐，采用与 CUDA 后端相同的分段 erf 多项式。使用 `cargo test --offline --release -p iro-vulkan --lib legacy_gelu -- --ignored --nocapture` 对所有 BF16 位模式测试重放，存在本地 `golden/phase2/gemv/gelu.f32` 时另做逐位核验。
+
 RTX 5080 Laptop（PCI 10de:2c19）默认使用 BF16 参考调度，设置 `IRO_VULKAN_RF=0` 可退回原配置。要求 32 线程 shuffle 子组、BF16 协作矩阵、16×16 矩阵管线和至少 41216 字节共享内存。初始化所需管线失败时自动重试原配置。其他设备以及 FP32 与 FP16 推理保持原调度。
 
 该组合将 `IRO_VULKAN_SDPA` 设为 `efficient8`，并对 `IRO_VULKAN_` 前缀下的 ROPE、RMS1280、MMA_TAIL、RF_SPLIT、TEXT_SPLIT、TIME、WELFORD、GEMV_PAIR、DIT_SPLIT 使用默认值 1。每个单项的显式设置优先。后端通过 `reference_schedule()` 通知共享层使用匹配的时间、分支和采样调度。

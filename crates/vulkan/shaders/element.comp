@@ -70,6 +70,48 @@ float gelu(float x) {
     float q=0.5*t*(0.254829592+t*(-0.284496736+t*(1.421413741+t*(-1.453152027+t*1.061405429))))*exp(-z*z);
     return x*(x<0.0?q:1.0-q);
 }
+
+// Match the FP32 erf polynomials in the CUDA backend's legacy GELU.
+// The large-argument branch must round erf before adding one, including
+// cancellation in the negative tail.
+float legacyErf(float x) {
+    float mag=abs(x);
+    if(mag>=4.) return sign(x);
+    bool tail=mag>=1.00295997;
+    precise float t=tail?mag:x*x;
+    precise float r=tail?0.000112198715:8.48349446e-05;
+    r=fma(t,r,tail?-0.00132752524:-0.000821309164);
+    r=fma(t,r,tail?0.00839653518:0.00521348882);
+    r=fma(t,r,tail?-0.0402465835:-0.0268687736);
+    r=fma(t,r,tail?0.159504309:0.112840049);
+    r=fma(t,r,tail?0.912917674:-0.376126647);
+    r=fma(t,r,tail?0.62906003:0.128379151);
+    if(!tail) return fma(r,x,x);
+    precise float v=1.-exp2(fma(r,-mag,-mag));
+    return x<0.?-v:v;
+}
+
+// A BF16 input below 2^-125 yields GELU(x)=x/2 to FP32 precision.
+// Some Vulkan devices flush that product to zero. Round the half to
+// BF16 first, then multiply its significand by that of the BF16 gate.
+float tinyGeluProduct(uint x,uint gate) {
+    uint signBit=(x^gate)&0x80000000u;
+    uint raw=(x>>16)&255u;
+    uint halfSig=(raw>>1)+uint((raw&3u)==3u);
+    uint sig=halfSig*(128u+((gate>>16)&127u));
+    int exponent=int((gate>>23)&255u);
+    if(sig==0 || exponent==0) return uintBitsToFloat(signBit);
+    // Exact product is sig * 2^(exponent-267).
+    int high=findMSB(sig);
+    int biased=exponent+high-140;
+    if(biased>0)
+        return uintBitsToFloat(signBit | (uint(biased)<<23) | ((sig<<(23-high))&0x7fffffu));
+    int shift=118-exponent;
+    if(shift>15) return uintBitsToFloat(signBit);
+    if(shift<=0) return uintBitsToFloat(signBit | (sig<<(-shift)));
+    uint bias=(1u<<(shift-1))-1u+((sig>>shift)&1u);
+    return uintBitsToFloat(signBit | ((sig+bias)>>shift));
+}
 // The timestep frequencies span 256 fixed indices, with exponent in
 // [-9.22, 0]. Split log2(e) and keep the base-2 exponent separate so
 // exp2 sees a small residual rather than a rounded large argument.
@@ -99,7 +141,16 @@ float mapValue(uint i,uint d,uint kind,float scale) {
         case 1: return x*b[j];
         case 2: return x/(1.0+exp(-x));
         case 3: return activation(x/(1.0+exp(-x)))*b[j];
-        case 4: return activation(gelu(x))*b[j];
+        case 4: {
+            if(p[11]!=0) {
+                uint bits=floatBitsToUint(x),gate=floatBitsToUint(b[j]);
+                if((bits&0x7fffffffu)<0x01000000u && ((bits|gate)&0xffffu)==0
+                    && (gate&0x7f800000u)!=0x7f800000u) return tinyGeluProduct(bits,gate);
+                precise float v=(.5*x)*(1.+legacyErf(.7071067811865475*x));
+                return activation(v)*b[j];
+            }
+            return activation(gelu(x))*b[j];
+        }
         case 5: return x*activation(1.0/(1.0+exp(-b[j])));
         case 6: return tanh(x);
         case 7: {

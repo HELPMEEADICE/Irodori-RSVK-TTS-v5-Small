@@ -204,3 +204,76 @@ fn packed_projection() -> anyhow::Result<()> {
     g.free(w)?;
     g.free(packed)
 }
+#[test]
+#[ignore = "scheduled Vulkan GPU required"]
+fn legacy_gelu() -> Result<()> {
+    if std::env::var("IRO_VULKAN_GELU").as_deref() != Ok("legacy") {
+        eprintln!("skip legacy_gelu: requires IRO_VULKAN_GELU=legacy");
+        return Ok(());
+    }
+    let mut g = super::open_device(0, true)?;
+    g.set_bf16(true);
+    let mut input: Vec<u32> = (0..=u16::MAX).map(|x| (x as u32) << 16).collect();
+    for v in &mut input {
+        if !f32::from_bits(*v).is_finite() {
+            *v = 0;
+        }
+    }
+    let len = input.len();
+    let x = g.alloc(len * 4)?;
+    let one = g.alloc(4)?;
+    let y = g.alloc(len * 4)?;
+    g.upload(x, bytemuck::cast_slice(&input))?;
+    g.upload(one, bytemuck::bytes_of(&1f32))?;
+    g.graph_begin();
+    g.run(
+        Op::Map {
+            len,
+            d: 1,
+            kind: 4,
+            scale: 1.,
+        },
+        y,
+        x,
+        one,
+        0,
+    )?;
+    g.graph_end()?;
+    let mut out = vec![0u8; len * 4];
+    let mut replay = vec![0u8; len * 4];
+    g.download(y, &mut out)?;
+    g.upload(y, &replay)?;
+    assert!(g.graph_replay()?);
+    g.download(y, &mut replay)?;
+    assert!(out == replay, "GELU replay drift");
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/phase2/gemv/gelu.f32");
+    if path.is_file() {
+        let expected = std::fs::read(path)?;
+        assert_eq!(expected.len(), out.len());
+        let diff = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .filter(|(x, y)| x != y)
+            .count();
+        println!("legacy GELU differences {diff}/{len}");
+        if let Some((i, (a, b))) = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        {
+            eprintln!(
+                "first mismatch at BF16 {i:#06x}: got {:#010x}, expected {:#010x}",
+                u32::from_le_bytes(*a),
+                u32::from_le_bytes(*b)
+            );
+        }
+        assert_eq!(diff, 0);
+    }
+    Ok(())
+}

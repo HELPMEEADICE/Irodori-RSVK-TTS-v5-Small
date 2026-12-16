@@ -57,6 +57,7 @@ struct Vulkan {
     rf_split: bool,
     text_split: bool,
     dit_rope: bool,
+    legacy_gelu: bool,
     dit_split: bool,
     gemv_pair: bool,
     efficient: bool,
@@ -205,6 +206,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             rf_split: option("IRO_VULKAN_RF_SPLIT", reference_rf),
             text_split: option("IRO_VULKAN_TEXT_SPLIT", reference_rf),
             dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
+            legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
             gemv_pair: option("IRO_VULKAN_GEMV_PAIR", reference_rf),
             efficient: matches!(sdpa.as_str(), "efficient" | "efficient8"),
@@ -898,6 +900,13 @@ impl Backend for Vulkan {
                     ..
                 }
             )
+        {
+            grid.constants[11] = 1;
+        }
+        if self.legacy_gelu
+            && self.round_linear
+            && !self.fp16
+            && matches!(op, Op::Map { kind: 4, .. })
         {
             grid.constants[11] = 1;
         }
