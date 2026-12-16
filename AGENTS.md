@@ -1,8 +1,8 @@
 # 开发约定
-恢复时先读 PROGRESS.md、ARCHITECTURE.md、PERFORMANCE.md 和 git status / log。
-参考 Python 目录和原始权重只读。禁止提交模型、音频、个人配置及生成缓存。
-最终推理只使用 Rust 和原生 GPU 后端。不能用缩短音频、减少步数或 CPU 算子回退改善数据。
-主维护者负责共享接口、模型编排、编解码、API、测试排程及分阶段中文 Git 提交。
-三名子任务分别维护 crates/weights 与 tools/golden、crates/cuda、crates/vulkan。测试 GPU 前向主维护者排队。
-使用稳定 Rust，cargo test --workspace，cargo build --release。单后端使用 --no-default-features --features cuda 或 vulkan。
-优化须保留前后同输入对照，计时先同步 GPU。
+
+- 恢复时先读 PROGRESS.md、ARCHITECTURE.md、PERFORMANCE.md，检查 git status -sb、git log --oneline 和 git remote -v。保留未提交工作。本仓库只做本地中文阶段提交，未授权不推送。
+- Python 参考项目和原始权重只读。Python 仅用于对照、生成 Golden 与开发测试。运行时只使用 Rust 和原生 GPU，禁止 CPU 回退核心计算，禁止缩短、降步数或降采样率改善数据。任何精度变化都要有同噪声逐层和 WAV 对照。大文件、私有路径、模型、生成音频、Golden、缓存、target 和 dist 不入库，保留 Cargo.lock。
+- 由主维护者负责共享接口、模型编排、编解码、API、集成、测试排程与 Git。按用户要求由三名子任务分别维护 crates/weights 与 tools/golden、crates/cuda、crates/vulkan。先约定算子签名和所有权。GPU 测试必须向主维护者排队，禁止各后端同时跑性能测试。
+- Windows 使用稳定版 Rust x64 和 Cargo。双端构建运行 ./scripts/build.ps1 -Backend both。单端将 both 换为 cuda 或 vulkan。开发环境 CUDA 13.3、Vulkan glslangValidator。单端使用 --no-default-features --features cuda 或 vulkan，不要在单端检验时用 --workspace 引入另一个后端。
+- 先运行 cargo fmt --all -- --check、cargo-clippy clippy --workspace --all-targets --offline -- -D warnings 和 ./scripts/test.ps1 -CheckModels。GNU 工具链本机用 cargo-clippy 防止 rustup 子命令误切 MSVC。设置 IRODORI_MODELS 或在根目录准备 models。./scripts/test.ps1 -GPU 需要实卡并执行接缝回归。组件追踪及回放见 tools/golden/README.md。
+- 所有计时必须等待 GPU，追踪日志不用于性能数据。区分应用池、后端工作区、驱动查询及系统工作集，注明硬件、步数、精度、输入和代码版本。版本改动后用独立输出目录，保留旧结果。发布前运行 tools/smoke-package.ps1 和 tools/api/smoke.py 并校验 ZIP 内容。

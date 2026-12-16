@@ -1,7 +1,33 @@
-# 工程记录
-已初始化本地 main。参考项目、权重头、采样路径及 DACVAE 实际层序已核查。当前在实现解析和两套设备接口。待验证全流程与数值差。
-M1 实测通过两个单元测试和原始权重集成检查，覆盖 1027 + 317 张量及日语分词。
-M2 CUDA 和 Vulkan 单算子测试已通过。Vulkan 同步在 Intel 核显做了基础测试。Golden 捕获脚本已生成日文 2 秒 40 步 FP32 和 BF16 参考数据。
-组件对照：2 s FP32 こんにちは，Rust CUDA 文本条件最大绝对误差 7.153e-7，直接解码相同 latent 波形 SNR 69.35 dB、余弦 0.999999942。小块与整段 max 3.576e-7。PCM16 编码与参考音频测试通过。已修正分块测试覆盖层追踪文件的问题，需重跑。
-Vulkan 在 RTX 5080 Laptop 上通过 40 步同噪声 2 秒端到端。关闭 Python cuDNN TF32 后，FP32 波形 SNR 为 CUDA 113.24 dB、Vulkan 110.67 dB。已实测参考音频路径（39 帧），默认 cuDNN 对照有明显 latent 偏差，需验证关闭 TF32 的参考编码。
-M7 本机 CUDA 实测两轮启动和退出，单轮七个作业，覆盖 HTTP WAV、ID 下载、NDJSON、分句流、WebSocket 正常结束和取消。支持 WAV 和 PCM。
+# 开发进度
+
+截至 2026-12-17，本地 main 已实现 CUDA 与 Vulkan 两条原生生成路径。发行目录 dist/irodori-both 可从当前工作区直接启动，另外两个单后端目录可通过 --models 指向原始模型。Git 与压缩包均不含权重。当前没有配置远程仓库。启动与重建见 [README](README.md)。
+
+## 已验证的阶段
+
+| 阶段 | 关键提交 | 实现和实测 |
+|---|---|---|
+| M0 | afe1bc5 | 检查本机工具链、只读参考源码与权重，建工作区，测试末端裁剪覆盖 |
+| M1 | 7b7523a、2f91bbe | mmap、原始 tokenizer、SafeTensors 和 PyTorch ZIP，核对 1027 + 317 个张量和文件 SHA-256 |
+| M2 | 10d25e8 | 两个 GPU 后端的初始化、基础算子及真实设备对照，另测 Intel 核显 |
+| M3 | d0b4e65 | 文本、参考音频和条件编码，PCM16 与参考音频预处理对照 |
+| M4–M5 | 6fe6c02 | CUDA 时长预测、40 步 RF、DACVAE、日文语音，逐层误差见后续结果 |
+| M6 | 99997b6 | Vulkan 完整生成和采样指令重放，RTX 与 Intel 均有真实 WAV |
+| M7 | 5986f00、fd32136、f0a7d1b | CLI、队列、HTTP、分句 WAV/PCM、NDJSON、WebSocket，服务各通过 16 个作业与 15 项追加请求 |
+| M8 | a82812b、c524f39、639d881、5f1fa61 | 图内舍入、分相卷积、调制表、BF16 协作矩阵、逐词元上传。优化后 20 组回放的 WAV 哈希与优化前一致 |
+| M9 | a0a8d26、66ecead、f2b7682 | 双层精确裁剪、1500 帧边界回归，三程序各完成 10 次 60 秒和 100 次混合请求，预算 6144 MiB，未测真实 8 GB 卡 |
+| M10 | fd32136、b2d15a8、f0a7d1b | Windows x64 三种 Release、PE 依赖检查、隔离 PATH 合成及开发验证脚本。重点兼容原项目常用接口 |
+
+## 回归入口
+
+- 运行 ./scripts/test.ps1 -CheckModels 验证普通测试及实际权重，另用 -GPU 运行设备测试。真实输入的测试标有 ignored，默认 cargo test 不包含这些结果。测试脚本、环境和协作规范见 [AGENTS.md](AGENTS.md)。
+- [accuracy.csv](benchmarks/accuracy.csv) 汇总 20 项逐层比较的 4630 对数据。全部通过各自工程阈值，覆盖 UTF-8 日文、标签删除、声线、风格、续写、参考编码、时长、独立及轮流 CFG、sway、rescale、部分层 KV 缩放。9 组为 FP32，每端仅一组 BF16，不能由此推定所有文本或说话人的主观音质。
+- [replay.csv](benchmarks/replay.csv) 核对优化前后相同噪声和参数的 WAV，两个后端各 10 项 SHA-256 相同。快速重放只覆盖最终文件。性能和误差细节见 [PERFORMANCE.md](PERFORMANCE.md)。
+- 本机试听文件在 artifacts/listen，使用 python、cuda、vulkan 前缀，bf16 是「こんにちは」，continuation 是「今日はいい天気ですね。」。另有 intel-bf16.wav。目录与 Golden 数据不入库。
+- ./tools/smoke-package.ps1 -Backend all -Models ./models 清理子进程 PATH 后检查三包，默认双端还可不传 -Models 使用包内模型。用参考项目的 Python 运行 tools/api/smoke.py --backend cuda --matrix 或 --backend vulkan --matrix 测本机私有端口，Python 仅用于开发期请求和检查。
+
+## 限制及继续工作
+
+1. 本机 Rust 比实时快，但 RTX 的 60 秒耗时仍高于本机 Python。优先改进联合注意力和 FP32 卷积。实验 Flash 不默认启用。当前未采用 cuDNN，也未对不同机器做离线算子调优。图在一个请求的相同分支间复用。跨请求复用的是权重、部分条件、时间特征与显存池。
+2. 未在 AMD 或实体 8 GB 显卡验证。Intel 仅验证 2 秒端到端与算子，通用 FP32 运算路径耗时显著。设备显存压力、驱动分配器以及操作系统保留量不能仅由应用计数推断。尚需更多设备、真人参考及长句主观听审。
+3. 服务默认本机使用，支持 WAV、PCM 与原项目部分兼容接口。尚无所有压缩输出格式、远程参考、LoRA、独立声纹、全部配置项或多候选。流式粒度为短语，取消需等待当前段完成。变速与 FFmpeg 实现不同。参考录音限制在 120 秒以内。
+4. 上线前在目标驱动中复测设备、隔离启动及长句。老驱动可能无法加载 PTX 9.3。Vulkan 仅在具备要求的设备上使用协作矩阵，其他设备走 GPU 着色器。非 Windows 尚未做发行测试。
