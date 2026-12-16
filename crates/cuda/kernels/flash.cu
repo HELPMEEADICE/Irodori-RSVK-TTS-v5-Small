@@ -110,10 +110,25 @@ __device__ __forceinline__ void copy_tile(unsigned tile[64][36],
     }
 }
 
-template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,typename Input>
+// Each span inserts masked columns immediately before a compact key.
+// After removing one span, subsequent comparisons are in the next span's
+// coordinate system. Unused entries have zero length.
+struct KeyGaps {
+    unsigned long long spans[4];
+    __device__ __forceinline__ int key(int i) const {
+        #pragma unroll
+        for(int j=0;j<4;j++) {
+            int offset=(int)(unsigned)spans[j], n=(int)(spans[j]>>32);
+            if(i>=offset) i=(i-offset<n)?-1:i-n;
+        }
+        return i;
+    }
+};
+
+template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,typename Input>
 __device__ __forceinline__ void flash(
     float *y,const Input *q,const Input *k,const Input *v,
-    int rows,int keys,int heads,int window,const unsigned short *gate=nullptr) {
+    int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
     int first=blockIdx.x*64+(threadIdx.x/32)*16;
@@ -132,8 +147,10 @@ __device__ __forceinline__ void flash(
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
     // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
     __shared__ __align__(16) unsigned K[64][36], V[64][36];
+    __shared__ unsigned valid[64];
     const float log2e=1.4426950408889634f;
     static_assert(!Prefetch || sizeof(Input)==2, "prefetch requires packed inputs");
+    static_assert(!(Prefetch && Masked), "prefetch requires contiguous key rows");
     if(Prefetch) {
         copy_tile(K,(const unsigned short*)k,stride,0,keys);
         asm volatile("cp.async.commit_group;" ::: "memory");
@@ -147,9 +164,12 @@ __device__ __forceinline__ void flash(
         } else {
             #pragma unroll
             for(int r=threadIdx.x/32;r<64;r+=4){
-                int i=(start+r)*stride+2*lane;
-                K[r][lane]=start+r<keys?load_pair<HalfQK>(k+i):0;
-                V[r][lane]=start+r<keys?load_pair<HalfPV>(v+i):0;
+                int key=Masked?gaps.key(start+r):start+r;
+                bool real=start+r<keys && (!Masked || key>=0);
+                if(Masked && lane==0) valid[r]=real;
+                int i=Masked && !real?0:key*stride+2*lane;
+                K[r][lane]=real?load_pair<HalfQK>(k+i):0;
+                V[r][lane]=real?load_pair<HalfPV>(v+i):0;
             }
         }
         __syncthreads();
@@ -184,7 +204,7 @@ __device__ __forceinline__ void flash(
                     // Masked Efficient SDPA converts each scaled QK to log2
                     // units before taking the row maximum. Rounding here can
                     // change a probability's BF16 encoding at a midpoint.
-                    value=(key<keys && (!window || abs(query-key)<=window))
+                    value=((Masked?valid[key-start]:key<keys) && (!window || abs(query-key)<=window))
                         ? value*0.125f*(Efficient ? log2e : 1.f) : -__int_as_float(0x7f800000);
                     best=fmaxf(best,value);
                 }
@@ -286,6 +306,12 @@ FLASH64(flash64_half,true,true,false,false)
 FLASH64(flash64_pv16,false,true,false,false)
 FLASH64(flash64_efficient,false,false,true,false)
 FLASH64(flash64_k8,false,false,true,true)
+extern "C" __global__ void __launch_bounds__(128) masked_k8(float *y,
+        const float *q,const float *k,const float *v,int rows,int keys,int heads,
+        unsigned long long a,unsigned long long b,unsigned long long c,unsigned long long d) {
+    KeyGaps gaps={{a,b,c,d}};
+    flash<false,false,true,true,false,true>(y,q,k,v,rows,keys,heads,0,nullptr,gaps);
+}
 extern "C" __global__ void __launch_bounds__(128) joint_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys) {

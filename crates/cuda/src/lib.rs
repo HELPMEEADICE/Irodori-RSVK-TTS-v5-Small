@@ -173,6 +173,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "flash64_pv16",
             "flash64_efficient",
             "flash64_k8",
+            "masked_k8",
             "joint_pack",
             "joint_context",
             "joint_k8",
@@ -297,7 +298,18 @@ struct PackedAttention {
     max_keys: usize,
 }
 
+#[derive(Clone, Copy)]
+struct Masked {
+    buffers: [Id; 4],
+    rows: usize,
+    heads: usize,
+    keys: usize,
+    padded: usize,
+    spans: [u64; 4],
+}
+
 enum Fused {
+    Masked(Masked),
     Qkv(PackedAttention),
     AdaLn(PackedAdaLn),
     Mlp(PackedMlp),
@@ -415,6 +427,51 @@ impl Cuda {
             && self.mixed
             && !self.fp16
             && (self.reference_flash || self.flash == Some("flash64_k8"))
+    }
+    fn run_masked(&mut self, op: Masked) -> Result<()> {
+        self.stream.context().bind_to_thread()?;
+        let Masked {
+            buffers: [out, q, k, v],
+            rows,
+            heads,
+            keys,
+            padded,
+            spans: [a, b, c, d],
+        } = op;
+        let len = size(&[rows, heads, 64])?;
+        let kvlen = size(&[keys, heads, 64])?;
+        let y = self.fp(out, len)?;
+        let q = self.fp(q, len)?;
+        let k = self.fp(k, kvlen)?;
+        let v = self.fp(v, kvlen)?;
+        if self.packed.is_some_and(|(id, _)| id == out) {
+            self.packed = None;
+        }
+        if let Some(p) = &mut self.profile {
+            p.tag("MaskedAttention", [rows, padded, heads]);
+        }
+        let cfg = LaunchConfig {
+            grid_dim: (rows.div_ceil(64) as u32, heads as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        measure!(self, "masked_k8", Call::Kernel, unsafe {
+            self.stream
+                .launch_builder(&self.f["masked_k8"])
+                .arg(&y)
+                .arg(&q)
+                .arg(&k)
+                .arg(&v)
+                .arg(&(rows as u32))
+                .arg(&(padded as u32))
+                .arg(&(heads as u32))
+                .arg(&a)
+                .arg(&b)
+                .arg(&c)
+                .arg(&d)
+                .launch(cfg)?;
+        });
+        Ok(())
     }
     fn run_joint(&mut self, op: &Joint) -> Result<()> {
         const D: usize = 1280;
@@ -1170,6 +1227,50 @@ impl Backend for Cuda {
         }
         Ok(true)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn masked_attention(
+        &mut self,
+        out: Id,
+        q: Id,
+        k: Id,
+        v: Id,
+        rows: usize,
+        heads: usize,
+        keys: usize,
+        spans: &[(usize, usize)],
+    ) -> Result<bool> {
+        if !self.supports_joint_k8() || heads > 65535 || spans.len() > 4 || spans.is_empty() {
+            return Ok(false);
+        }
+        ensure!(![q, k, v].contains(&out), "masked attention alias");
+        let mut packed = [0; 4];
+        let mut padded = keys;
+        let mut prev = 0;
+        for (dst, &(offset, n)) in packed.iter_mut().zip(spans) {
+            ensure!(
+                offset > prev && offset < keys && n > 0,
+                "invalid internal key gap"
+            );
+            padded = padded.checked_add(n).context("masked keys overflow")?;
+            *dst = (offset as u64) | ((n as u64) << 32);
+            prev = offset;
+        }
+        size(&[padded, heads, 64])?;
+        let op = Masked {
+            buffers: [out, q, k, v],
+            rows,
+            heads,
+            keys,
+            padded,
+            spans: packed,
+        };
+        self.run_masked(op)?;
+        if let Some(r) = &mut self.recording {
+            r.groups
+                .push((std::mem::take(&mut r.commands), Fused::Masked(op)));
+        }
+        Ok(true)
+    }
     fn prefer_packed_attention(&self) -> bool {
         self.reference_schedule()
             && self.prefer_joint_attention()
@@ -1352,6 +1453,7 @@ impl Backend for Cuda {
             for (span, op) in &cmds.groups {
                 self.capture(span)?;
                 match op {
+                    Fused::Masked(op) => self.run_masked(*op)?,
                     Fused::Qkv(qkv) => self.run_qkv(qkv)?,
                     Fused::AdaLn(ada) => self.run_adaln(*ada)?,
                     Fused::Mlp(mlp) => self.run_mlp(*mlp)?,
