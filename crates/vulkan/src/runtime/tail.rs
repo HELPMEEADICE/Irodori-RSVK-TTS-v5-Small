@@ -92,7 +92,7 @@ fn fma_mlp() -> Result<()> {
     }
     let n = 3680;
     let k = 1280;
-    for m in [50usize, 129, 177, 1500, 3000] {
+    for m in [2usize, 50, 63, 64, 65, 127, 128, 129, 177, 1500, 3000] {
         let x = gpu.alloc(m * k * 4)?;
         let w = gpu.alloc(n * k * 4)?;
         let b = gpu.alloc(n * 4)?;

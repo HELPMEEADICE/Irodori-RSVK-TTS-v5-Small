@@ -731,16 +731,8 @@ impl Backend for Vulkan {
                     && k == 3072) as u32;
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
-            } else if self.fma_mlp
-                && !self.fp16
-                && m > 1
-                && n == 3680
-                && k == 1280
-                && m.div_ceil(64) <= 65535
-            {
-                grid.shader = FMA_MLP;
-                let width = if self.wide_mlp { 128 } else { 64 };
-                grid.groups = [n.div_ceil(width) as u32, m.div_ceil(64) as u32, 1];
+            } else if self.fma_mlp && !self.fp16 {
+                grid.specialize_mlp(self.wide_mlp);
             }
         }
         self.enqueue(grid, buffers)

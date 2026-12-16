@@ -49,6 +49,17 @@ fn elements(dims: &[usize]) -> Result<usize> {
 }
 
 impl Grid {
+    // Apply only to a validated packed BF16 matrix product. The shader
+    // specializes both dimensions and uses a two-dimensional dispatch.
+    pub fn specialize_mlp(&mut self, wide: bool) {
+        if let [m, 3680, 1280, 1, ..] = self.constants {
+            let rows = m.div_ceil(64);
+            if self.shader == 2 && rows <= 65535 {
+                self.shader = FMA_MLP;
+                self.groups = [3680u32.div_ceil(if wide { 128 } else { 64 }), rows, 1];
+            }
+        }
+    }
     pub fn mono(rows: usize) -> Result<Self> {
         let [x, y] = split(rows.div_ceil(4));
         Self::new(MONO, [x, y, 1], &[rows, 96, 7])
@@ -300,6 +311,38 @@ fn modulation_bounds() {
     assert!(Grid::for_op(op(0, false), affine).is_ok());
     for index in [1, 70, 72, usize::MAX] {
         assert!(Grid::for_op(op(index, false), affine).is_err());
+    }
+}
+
+#[test]
+fn mlp_shape_guards() {
+    let grid = |m, n, k, bf16| {
+        let bytes = [4 * m * n, 4 * m * k, (if bf16 { 2 } else { 4 }) * n * k, 0];
+        let op = Op::Linear { m, n, k, bf16 };
+        for i in 0..3 {
+            let mut short = bytes;
+            short[i] -= 4;
+            assert!(Grid::for_op(op, short).is_err());
+        }
+        Grid::for_op(op, bytes).unwrap()
+    };
+    for m in [2, 63, 64, 65, 128, 129, 1500, 3000] {
+        for (wide, columns) in [(false, 58), (true, 29)] {
+            let mut g = grid(m, 3680, 1280, true);
+            g.specialize_mlp(wide);
+            assert_eq!(g.shader, FMA_MLP);
+            assert_eq!(g.groups, [columns, m.div_ceil(64) as u32, 1]);
+        }
+    }
+    for mut g in [
+        grid(1, 3680, 1280, true),
+        grid(2, 3648, 1280, true),
+        grid(2, 3680, 1296, true),
+        grid(2, 3680, 1280, false),
+    ] {
+        let old = (g.shader, g.groups);
+        g.specialize_mlp(true);
+        assert_eq!(old, (g.shader, g.groups));
     }
 }
 
