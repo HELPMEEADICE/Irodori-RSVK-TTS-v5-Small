@@ -1018,7 +1018,8 @@ impl Backend for Cuda {
         Ok(true)
     }
     fn prefer_joint_attention(&self) -> bool {
-        self.supports_joint_k8() && std::env::var("IRO_CUDA_JOINT").as_deref() == Ok("1")
+        self.supports_joint_k8()
+            && std::env::var("IRO_CUDA_JOINT").map_or(self.reference, |v| v == "1")
     }
     #[allow(clippy::too_many_arguments)]
     fn joint_attention(
