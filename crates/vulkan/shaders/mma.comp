@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x=32) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared bfloat16_t X[256];
+shared float T[1024];
+void main(){
+    uint m=p[0],n=p[1],k=p[2];
+    uint lane=gl_SubgroupInvocationID;
+    uint row=gl_WorkGroupID.y*16;
+    uint col=gl_WorkGroupID.x*64;
+    coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseA> x;
+    coopmat<bfloat16_t, gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator> accum[4];
+    for(uint i=0;i<4;i++) accum[i]=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    for(uint t=0;t<k;t+=16) {
+        for(uint i=lane;i<256;i+=32){
+            uint r=row+i/16;
+            X[i]=bfloat16_t(r<m?a[r*k+t+i%16]:0.0);
+        }
+        subgroupBarrier();
+        coopMatLoad(x,X,0,16,gl_CooperativeMatrixLayoutRowMajor);
+        for(uint s=0;s<4;s++) {
+            coopMatLoad(w,b,((col+16*s)*k+t)/2,k/2,gl_CooperativeMatrixLayoutColumnMajor);
+            accum[s]=coopMatMulAdd(x,w,accum[s]);
+        }
+        subgroupBarrier();
+    }
+    for(uint s=0;s<4;s++) coopMatStore(accum[s],T,16*s,64,gl_CooperativeMatrixLayoutRowMajor);
+    subgroupBarrier();
+    for(uint i=lane;i<1024;i+=32) {
+        uint r=row+i/64, j=col+i%64;
+        float z=T[i]+(p[4]!=0?c[j]:0.);
+        uint bits=floatBitsToUint(z);
+        if(p[5]!=0 && !isnan(z)) z=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
+        if(r<m) y[r*n+j]=z;
+    }
+}

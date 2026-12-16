@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use ash::{vk, Entry};
 
 pub(super) struct Instance {
-    _entry: Entry,
+    pub entry: Entry,
     pub raw: ash::Instance,
 }
 
@@ -30,7 +30,7 @@ impl Instance {
                 &vk::InstanceCreateInfo::default().application_info(&app),
                 None,
             )?;
-            Ok(Self { _entry: entry, raw })
+            Ok(Self { entry, raw })
         }
     }
 
@@ -83,7 +83,13 @@ impl Instance {
                     .map(|h| h.size)
                     .sum();
                 let name = props.device_name_as_c_str()?.to_string_lossy().into_owned();
-                let info = format!("{name} · Vulkan {}.{} · {} MiB · subgroup {} · FP16 {} · BF16 ext {} · cooperative matrix ext {}",
+                let mma = !super::coop::SHADER.is_empty()
+                    && props.api_version >= vk::API_VERSION_1_2
+                    && subgroup.subgroup_size == 32
+                    && supported("VK_KHR_shader_bfloat16")
+                    && supported("VK_KHR_cooperative_matrix")
+                    && super::coop::available(self, gpu);
+                let info = format!("{name} · Vulkan {}.{} · {} MiB · subgroup {} · FP16 {} · BF16 ext {} · cooperative matrix ext {} · BF16 MMA {mma}",
                     vk::api_version_major(props.api_version),vk::api_version_minor(props.api_version), bytes>>20,
                     subgroup.subgroup_size, float16.shader_float16!=0,supported("VK_KHR_shader_bfloat16"),supported("VK_KHR_cooperative_matrix"));
                 list.push(Adapter {
@@ -93,6 +99,7 @@ impl Instance {
                     mem,
                     info,
                     bytes,
+                    mma,
                 });
             }
         }
@@ -107,6 +114,7 @@ impl Instance {
 }
 
 pub(super) struct Adapter {
+    pub mma: bool,
     pub gpu: vk::PhysicalDevice,
     pub family: u32,
     pub props: vk::PhysicalDeviceProperties,

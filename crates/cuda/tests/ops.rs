@@ -191,6 +191,39 @@ fn ops() -> Result<()> {
             .collect::<Vec<_>>();
         check(g, y, &expected)?;
     }
+    let a = upload(g, &[-25., -4., 0., 1., 4., 25.])?;
+    for kind in [12, 13] {
+        g.run(
+            Map {
+                len: 6,
+                d: 6,
+                kind,
+                scale: 1.,
+            },
+            y,
+            a,
+            0,
+            0,
+        )?;
+        check(
+            g,
+            y,
+            &[-25f32, -4., 0., 1., 4., 25.].map(|v| {
+                if kind == 12 {
+                    v.exp().ln_1p()
+                } else {
+                    v.clamp(-3., 3.).exp()
+                }
+            }),
+        )?;
+    }
+    let mem = iro_cuda::memory(0)?;
+    eprintln!("CUDA memory {mem:?}");
+    assert!(
+        mem.free <= mem.total
+            && mem.pool_used <= mem.pool_used_peak
+            && mem.pool_reserved <= mem.pool_reserved_peak
+    );
     g.free(y)?;
     assert!(g.free(y).is_err());
     Ok(())
@@ -201,7 +234,11 @@ fn ops() -> Result<()> {
 fn nvrtc_build() -> Result<()> {
     use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
     compile_ptx_with_opts(
-        include_str!("../kernels/ops.cu"),
+        concat!(
+            include_str!("../kernels/ops.cu"),
+            "\n",
+            include_str!("../kernels/flash.cu")
+        ),
         CompileOptions {
             arch: Some("compute_80"),
             fmad: Some(false),

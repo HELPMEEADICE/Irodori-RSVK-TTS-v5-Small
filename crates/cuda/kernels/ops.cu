@@ -18,6 +18,14 @@ KERNEL pack_bf16(unsigned short *y, const float *x, int length) {
     y[i] = to_bf(x[i]);
 }
 
+__device__ __forceinline__ float round_bf(float x) {
+    return __uint_as_float((unsigned)to_bf(x)<<16);
+}
+KERNEL bias_round(float *y, const float *bias, int length, int d) {
+    INDEX;
+    y[i]=round_bf(bias ? y[i]+bias[i%d] : y[i]);
+}
+
 KERNEL point(float *y, const float *x, const float *b, const float *c,
              int length, int d, int op, float scale) {
     INDEX;
@@ -37,7 +45,13 @@ KERNEL point(float *y, const float *x, const float *b, const float *c,
         case 8: v = v*b[i%d]+c[i%d]; break;
         case 9: v += scale; break;
         case 10: v *= scale; break;
-        case 11: v = __uint_as_float((unsigned)to_bf(v)<<16); break;
+        case 11: v = round_bf(v); break;
+        case 12: v = v > 20.f ? v : log1pf(expf(v)); break;
+        case 13: v = expf(fmaxf(-3.f,fminf(v,3.f))); break;
+        // The reference rounds gated activations before multiplying.
+        case 103: v = round_bf(v/(1.f+expf(-v)))*b[i%d]; break;
+        case 104: v = round_bf((0.5f*v)*(1.f+erff(0.7071067811865475f*v)))*b[i%d]; break;
+        case 105: v *= round_bf(1.f/(1.f+expf(-b[i%d]))); break;
     }
     y[i]=v;
 }
@@ -115,8 +129,14 @@ KERNEL rope(float *y, const float *x, int length, int heads, int rot, float thet
     int b=a+(split ? 32 : 1);
     float u=x[a],v=x[b];
     if(head<rot) {
-        float angle=(start+step*t)*powf(theta,-lane/32.f);
+        // ModernBERT stores inv_freq as a floating module buffer. During
+        // mixed-precision loading that buffer becomes BF16; the trigonometric
+        // outputs are also rounded before the FP32 complex multiply.
+        float f=powf(theta,-lane/32.f);
+        if(split==2) f=round_bf(f);
+        float angle=(start+step*t)*f;
         float c=cosf(angle),s=sinf(angle);
+        if(split==2){ c=round_bf(c); s=round_bf(s); }
         y[a]=u*c-v*s; y[b]=u*s+v*c;
     } else { y[a]=u; y[b]=v; }
 }
@@ -167,4 +187,3 @@ KERNEL col2im(float *y,const float *x,int length,int input,int channels,int k,in
     }
     y[i]=sum;
 }
-

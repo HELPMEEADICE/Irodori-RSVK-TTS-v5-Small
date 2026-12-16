@@ -11,12 +11,19 @@ fn main() {
             continue;
         }
         let dest = out.join(path.file_name().unwrap()).with_extension("spv");
+        let mma = path.ends_with("mma.comp");
+        let api = if mma { "vulkan1.2" } else { "vulkan1.1" };
         let status = Command::new(&compiler)
-            .args(["-V", "--target-env", "vulkan1.1", "-o"])
+            .args(["-V", "--target-env", api, "-o"])
             .arg(&dest)
             .arg(&path)
             .status()
             .expect("Vulkan build needs glslangValidator (or set GLSLANG_VALIDATOR to its path)");
+        if mma && !status.success() {
+            println!("cargo:warning=BF16 cooperative matrix unavailable with this GLSL compiler, building generic Vulkan GEMM");
+            fs::write(&dest, []).unwrap();
+            continue;
+        }
         assert!(
             status.success(),
             "GLSL compilation failed: {}",

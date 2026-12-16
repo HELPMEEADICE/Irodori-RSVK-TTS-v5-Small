@@ -82,7 +82,7 @@ impl Grid {
                 )?;
                 Self::new(
                     3,
-                    [rows.div_ceil(8), heads, 1],
+                    [rows.div_ceil(16), heads, 1],
                     &[rows, keys, heads, window],
                 )
             }
@@ -106,7 +106,7 @@ impl Grid {
                 kind,
                 scale,
             } => {
-                ensure!(d > 0 && kind <= 11, "invalid map");
+                ensure!(d > 0 && kind <= 13, "invalid map");
                 check(
                     len,
                     len,

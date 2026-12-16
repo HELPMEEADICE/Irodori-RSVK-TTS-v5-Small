@@ -31,6 +31,7 @@ struct Vulkan {
     pipelines: Vec<vk::Pipeline>,
     pending: usize,
     failed: bool,
+    round_linear: bool,
 }
 
 impl Drop for Vulkan {
@@ -61,7 +62,7 @@ impl Drop for Vulkan {
 
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let instance = Instance::new()?;
-    let adapter = instance
+    let mut adapter = instance
         .adapters()?
         .into_iter()
         .nth(index)
@@ -70,11 +71,21 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         .queue_family_index(adapter.family)
         .queue_priorities(&[1.0]);
     unsafe {
-        let dev = instance.raw.create_device(
-            adapter.gpu,
-            &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
-            None,
-        )?;
+        let fast = if adapter.mma && std::env::var_os("IRO_VULKAN_NO_MMA").is_none() {
+            super::coop::create(&instance, adapter.gpu, &[queue_info]).ok()
+        } else {
+            None
+        };
+        adapter.mma = fast.is_some();
+        let dev = if let Some(dev) = fast {
+            dev
+        } else {
+            instance.raw.create_device(
+                adapter.gpu,
+                &vk::DeviceCreateInfo::default().queue_create_infos(&[queue_info]),
+                None,
+            )?
+        };
         let queue = dev.get_device_queue(adapter.family, 0);
         let mut engine = Box::new(Vulkan {
             _instance: instance,
@@ -96,6 +107,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             pipelines: Vec::new(),
             pending: 0,
             failed: false,
+            round_linear: false,
         });
         engine.init()?;
         Ok(engine)
@@ -156,7 +168,11 @@ impl Vulkan {
             None,
         )?;
         self.cache = d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
-        for bytes in SHADERS {
+        for (i, bytes) in SHADERS
+            .into_iter()
+            .chain(self.adapter.mma.then_some(super::coop::SHADER))
+            .enumerate()
+        {
             let code = ash::util::read_spv(&mut Cursor::new(bytes))?;
             let module =
                 d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
@@ -169,6 +185,10 @@ impl Vulkan {
                 .layout(self.layout);
             let pipeline = d.create_compute_pipelines(self.cache, &[info], None);
             d.destroy_shader_module(module, None);
+            if i == SHADERS.len() && pipeline.is_err() {
+                self.adapter.mma = false;
+                break;
+            }
             self.pipelines.extend(pipeline.map_err(|(_, error)| error)?);
         }
         Ok(())
@@ -214,6 +234,12 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn set_bf16(&mut self, enabled: bool) {
+        self.round_linear = enabled;
+    }
+    fn linear_round_fused(&self) -> bool {
+        self.round_linear
+    }
     fn alloc(&mut self, bytes: usize) -> Result<Id> {
         self.arena.alloc(&self.dev, &self.adapter, bytes)
     }
@@ -299,7 +325,20 @@ impl Backend for Vulkan {
         if c == 0 {
             bytes[3] = 0;
         }
-        let grid = Grid::for_op(op, bytes)?;
+        let mut grid = Grid::for_op(op, bytes)?;
+        if let Op::Linear {
+            m,
+            n,
+            k,
+            bf16: true,
+        } = op
+        {
+            grid.constants[5] = self.round_linear as u32;
+            if self.adapter.mma && n % 64 == 0 && k % 16 == 0 && m.div_ceil(16) <= 65535 {
+                grid.shader = SHADERS.len();
+                grid.groups = [(n / 64) as u32, m.div_ceil(16) as u32, 1];
+            }
+        }
         self.record()?;
         unsafe {
             let set = self.sets[self.pending - 1];

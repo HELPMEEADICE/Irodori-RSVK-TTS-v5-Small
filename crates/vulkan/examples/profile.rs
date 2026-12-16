@@ -1,0 +1,79 @@
+//! Synchronized Vulkan operator microbenchmarks.
+//! Set IRO_VULKAN_NO_MMA=1 to compare the generic path on the same hardware.
+use anyhow::Result;
+use iro_gpu::Op;
+use std::time::Instant;
+fn main() -> Result<()> {
+    let mut g = iro_vulkan::open(0)?;
+    g.set_bf16(true);
+    println!("{}", iro_vulkan::devices()?[0]);
+    let data = (0..(1280 * 4608))
+        .map(|i| ((i % 37) as f32 - 18.) / 64.)
+        .collect::<Vec<_>>();
+    let mut ids = [0; 4];
+    for id in &mut ids {
+        *id = g.alloc(data.len() * 4)?;
+        g.upload(*id, bytemuck::cast_slice(&data))?;
+    }
+    let [out, a, w, c] = ids;
+    let packed = g.alloc(data.len() * 2)?;
+    g.run(Op::Pack { len: data.len() }, packed, w, 0, 0)?;
+    for op in [
+        Op::Linear {
+            m: 600,
+            n: 1280,
+            k: 1280,
+            bf16: true,
+        },
+        Op::Linear {
+            m: 3000,
+            n: 1280,
+            k: 1280,
+            bf16: true,
+        },
+        Op::Linear {
+            m: 4096,
+            n: 192,
+            k: 1344,
+            bf16: false,
+        },
+        Op::Attn {
+            rows: 600,
+            keys: 680,
+            heads: 20,
+            window: 0,
+        },
+        Op::Attn {
+            rows: 3000,
+            keys: 3080,
+            heads: 20,
+            window: 0,
+        },
+    ] {
+        let (b, c, len) = match op {
+            Op::Linear { bf16, m, n, .. } => (if bf16 { packed } else { w }, 0, m * n),
+            Op::Attn { rows, heads, .. } => (w, c, rows * heads * 64),
+            _ => unreachable!(),
+        };
+        g.run(op, out, a, b, c)?;
+        g.sync()?;
+        let mut us = Vec::new();
+        for _ in 0..7 {
+            let t = Instant::now();
+            g.run(op, out, a, b, c)?;
+            g.sync()?;
+            us.push(t.elapsed().as_micros());
+        }
+        us.sort_unstable();
+        let mut output = vec![0f32; len];
+        g.download(out, bytemuck::cast_slice_mut(&mut output))?;
+        assert!(output.iter().all(|v| v.is_finite()));
+        println!(
+            "{op:?} median {} us, sum {:.6}",
+            us[3],
+            output.iter().map(|&v| v as f64).sum::<f64>()
+        );
+    }
+    Ok(())
+}
+

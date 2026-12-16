@@ -88,6 +88,7 @@ pub enum Op {
 // 0 a+b*scale, 1 a*b, 2 silu(a), 3 silu(a)*b, 4 gelu_exact(a)*b,
 // 5 a*sigmoid(b), 6 tanh(a), 7 a+sin(a*b)^2/(b+1e-9),
 // 8 a*b+c, 9 a+scale, 10 a*scale, 11 round a to bf16 then extend to float
+// 12 softplus(a), 13 exp(clamp(a, -3, 3))
 pub trait Backend {
     fn set_bf16(&mut self, _enabled: bool) {}
     fn linear_round_fused(&self) -> bool { false }

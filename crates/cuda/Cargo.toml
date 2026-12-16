@@ -7,3 +7,6 @@ edition = "2021"
 anyhow = "1"
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "nvrtc", "cuda-13030", "dynamic-loading"] }
 iro-gpu = { path = "../gpu" }
+
+[build-dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "nvrtc", "cuda-13030", "dynamic-loading"] }

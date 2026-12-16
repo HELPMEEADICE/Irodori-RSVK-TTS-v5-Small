@@ -30,6 +30,11 @@ float mapValue(uint i,uint d,uint kind,float scale) {
         case 9: return x+scale;
         case 10: return x*scale;
         case 11: return uintBitsToFloat(bf16(x)<<16);
+        case 12: {
+            float z=exp(-abs(x));
+            return max(x,0.)+(z<1e-4?z:log(1.+z));
+        }
+        case 13: return exp(clamp(x,-3.,3.));
     }
     return uintBitsToFloat(0x7fc00000u);
 }

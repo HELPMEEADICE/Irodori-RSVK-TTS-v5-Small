@@ -1,3 +1,4 @@
+mod coop;
 mod device;
 mod memory;
 pub use device::devices;

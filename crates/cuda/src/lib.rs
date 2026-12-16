@@ -21,6 +21,58 @@ use cudarc::{
 use iro_gpu::{Backend, Id, Op};
 use std::{collections::HashMap, sync::Arc};
 
+/// CUDA driver counters in bytes. Device free space includes other processes.
+/// Pool high watermarks cover this process's default stream-ordered allocator
+/// since creation, including attention scratch. They do not include unrelated
+/// cuBLAS allocations, display memory or the context's fixed overhead.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    pub total: u64,
+    pub free: u64,
+    pub pool_supported: bool,
+    pub pool_reserved: u64,
+    pub pool_reserved_peak: u64,
+    pub pool_used: u64,
+    pub pool_used_peak: u64,
+}
+
+/// Call after synchronizing the backend. Never resets the caller's counters.
+pub fn memory(index: usize) -> Result<Memory> {
+    use driver::sys::{cuDeviceGetDefaultMemPool, cuMemPoolGetAttribute, CUmemPool_attribute::*};
+    ensure!(
+        unsafe { driver::sys::is_culib_present() },
+        "CUDA driver unavailable"
+    );
+    let ctx = CudaContext::new(index)?;
+    let (free, total) = ctx.mem_get_info()?;
+    let mut pool = std::ptr::null_mut();
+    if ctx.has_async_alloc() {
+        // The primary context owns this handle for the duration of all reads.
+        unsafe {
+            cuDeviceGetDefaultMemPool(&mut pool, ctx.cu_device()).result()?;
+        }
+    }
+    let query = |attr| -> Result<u64> {
+        let mut value = 0u64;
+        if !pool.is_null() {
+            // The four usage counters below all have CUDA type cuuint64_t.
+            unsafe {
+                cuMemPoolGetAttribute(pool, attr, (&mut value as *mut u64).cast()).result()?;
+            }
+        }
+        Ok(value)
+    };
+    Ok(Memory {
+        total: total as u64,
+        free: free as u64,
+        pool_supported: ctx.has_async_alloc(),
+        pool_reserved: query(CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?,
+        pool_reserved_peak: query(CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH)?,
+        pool_used: query(CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?,
+        pool_used_peak: query(CU_MEMPOOL_ATTR_USED_MEM_HIGH)?,
+    })
+}
+
 /// Query the driver without creating a context or initializing cuBLAS.
 pub fn devices() -> Result<Vec<String>> {
     if !unsafe { driver::sys::is_culib_present() } {
@@ -39,6 +91,7 @@ pub fn devices() -> Result<Vec<String>> {
 pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     unsafe {
         ensure!(driver::sys::is_culib_present(), "CUDA driver unavailable");
+        #[cfg(not(embedded_ptx))]
         ensure!(nvrtc::sys::is_culib_present(), "NVRTC library unavailable");
         ensure!(
             cublas::sys::is_culib_present(),
@@ -53,8 +106,20 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let stream = ctx.new_stream()?;
     let blas = CudaBlas::new(stream.clone())?;
     let (major, minor) = ctx.compute_capability()?;
+    ensure!((major, minor) >= (7, 5), "CUDA 13 requires SM75 or newer");
+    #[cfg(embedded_ptx)]
+    let ptx = nvrtc::Ptx::from_src(if major >= 8 {
+        include_str!(concat!(env!("OUT_DIR"), "/compute_80.ptx"))
+    } else {
+        include_str!(concat!(env!("OUT_DIR"), "/compute_75.ptx"))
+    });
+    #[cfg(not(embedded_ptx))]
     let ptx = nvrtc::compile_ptx_with_opts(
-        include_str!("../kernels/ops.cu"),
+        concat!(
+            include_str!("../kernels/ops.cu"),
+            "\n",
+            include_str!("../kernels/flash.cu")
+        ),
         nvrtc::CompileOptions {
             name: Some("ops.cu".into()),
             fmad: Some(false),
@@ -67,6 +132,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack_bf16",
+        "bias_round",
         "point",
         "gather",
         "slice_rows",
@@ -80,6 +146,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     ] {
         f.insert(name, module.load_function(name)?);
     }
+    if major >= 8 {
+        f.insert("flash64", module.load_function("flash64")?);
+    }
     Ok(Box::new(Cuda {
         stream,
         blas,
@@ -87,7 +156,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mem: vec![None],
         free: Vec::new(),
         scratch: None,
-        bf16: major >= 8,
+        sm80: major >= 8,
+        bf16: false,
+        flash: std::env::var("IRO_CUDA_FLASH").as_deref() == Ok("1"),
     }))
 }
 
@@ -98,7 +169,9 @@ struct Cuda {
     mem: Vec<Option<CudaSlice<u8>>>,
     free: Vec<Id>,
     scratch: Option<CudaSlice<u8>>,
+    sm80: bool,
     bf16: bool,
+    flash: bool,
 }
 
 // Shape validation also protects C++ signed indexing in the CUDA kernels.
@@ -162,6 +235,29 @@ impl Cuda {
         heads: usize,
         window: usize,
     ) -> Result<()> {
+        if self.bf16 && self.sm80 && self.flash && heads <= 65535 {
+            let cfg = LaunchConfig {
+                grid_dim: ((rows as u32).div_ceil(64), heads as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // All four ranges were checked in run(). Each CTA stops at the
+            // actual key and query counts, including non-aligned tail tiles.
+            unsafe {
+                self.stream
+                    .launch_builder(&self.f["flash64"])
+                    .arg(&y)
+                    .arg(&q)
+                    .arg(&k)
+                    .arg(&v)
+                    .arg(&(rows as u32))
+                    .arg(&(keys as u32))
+                    .arg(&(heads as u32))
+                    .arg(&(window as u32))
+                    .launch(cfg)?;
+            }
+            return Ok(());
+        }
         // [T,H,64] is a batch of H column-major matrices [64,T].
         // Keep all keys for each query. Only tile the independent query axis.
         let d = (heads * 64) as i32;
@@ -231,6 +327,12 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn set_bf16(&mut self, enabled: bool) {
+        self.bf16 = enabled;
+    }
+    fn linear_round_fused(&self) -> bool {
+        self.bf16
+    }
     fn alloc(&mut self, bytes: usize) -> Result<Id> {
         ensure!(
             bytes > 0 && bytes <= isize::MAX as usize,
@@ -291,7 +393,7 @@ impl Backend for Cuda {
                 let w = self.ptr(b, size(&[n, k])? * if bf16 { 2 } else { 4 })?;
                 let bias = if c != 0 { self.fp(c, n)? } else { 0 };
                 let dt = if bf16 {
-                    ensure!(self.bf16, "BF16 GEMM requires SM80+");
+                    ensure!(self.sm80, "BF16 GEMM requires SM80+");
                     let tmp = self.workspace(xlen * 2)?;
                     launch!(self, "pack_bf16", xlen, tmp, x, xlen as u32);
                     x = tmp;
@@ -323,7 +425,9 @@ impl Backend for Cuda {
                         cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                     )?;
                 }
-                if bias != 0 {
+                if self.bf16 && bf16 {
+                    launch!(self, "bias_round", len, y, bias, len as u32, n as u32);
+                } else if bias != 0 {
                     launch!(self, "point", len, y, y, bias, 0u64, len as u32, n as u32, 0u32, 1f32);
                 }
             }
@@ -451,7 +555,7 @@ impl Backend for Cuda {
                     heads as u32,
                     rot as u32,
                     theta,
-                    split as u32,
+                    if split && self.bf16 { 2u32 } else { split as u32 },
                     start,
                     step
                 );
@@ -483,14 +587,19 @@ impl Backend for Cuda {
             } => {
                 let y = self.fp(out, size(&[len])?)?;
                 let x = self.fp(a, len)?;
-                ensure!(kind <= 11, "unknown CUDA Map {kind}");
+                ensure!(kind <= 13, "unknown CUDA Map {kind}");
                 let w = if matches!(kind, 0 | 1 | 3 | 4 | 5 | 7 | 8) {
                     self.fp(b, size(&[d])?)?
                 } else {
                     0
                 };
                 let z = if kind == 8 { self.fp(c, d)? } else { 0 };
-                launch!(self, "point", len, y, x, w, z, len as u32, d as u32, kind, scale);
+                let code = if self.bf16 && matches!(kind, 3..=5) {
+                    kind + 100
+                } else {
+                    kind
+                };
+                launch!(self, "point", len, y, x, w, z, len as u32, d as u32, code, scale);
             }
             Op::Mean { rows, d } => {
                 let x = self.fp(a, size(&[rows, d])?)?;

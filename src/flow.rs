@@ -1,0 +1,325 @@
+use crate::{
+    device::{Device, T},
+    model::Conditions,
+};
+use anyhow::{ensure, Result};
+use iro_gpu::Op;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Sampling {
+    #[serde(alias = "steps")]
+    pub num_steps: usize,
+    pub cfg_scale_text: f32,
+    pub cfg_scale_speaker: f32,
+    pub cfg_scale_voice: f32,
+    pub cfg_scale_style: f32,
+    pub cfg_scale_tag: f32,
+    pub cfg_min_t: f64,
+    pub cfg_max_t: f64,
+    pub cfg_min_t_voice: f64,
+    pub cfg_min_t_style: f64,
+    pub cfg_min_t_tag: f64,
+    pub cfg_guidance_mode: String,
+    pub t_schedule_mode: String,
+    pub sway_coeff: f32,
+    pub truncation_factor: Option<f32>,
+}
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            num_steps: 40,
+            cfg_scale_text: 3.,
+            cfg_scale_speaker: 5.,
+            cfg_scale_voice: 3.,
+            cfg_scale_style: 5.,
+            cfg_scale_tag: 5.,
+            cfg_min_t: 0.5,
+            cfg_max_t: 1.,
+            cfg_min_t_voice: 0.7,
+            cfg_min_t_style: 0.7,
+            cfg_min_t_tag: 0.7,
+            cfg_guidance_mode: "independent".into(),
+            t_schedule_mode: "linear".into(),
+            sway_coeff: -1.,
+            truncation_factor: None,
+        }
+    }
+}
+impl Sampling {
+    fn schedule(&self) -> Result<Vec<f32>> {
+        ensure!((1..=1000).contains(&self.num_steps), "invalid steps");
+        ensure!(
+            matches!(
+                self.cfg_guidance_mode.as_str(),
+                "independent" | "alternating"
+            ),
+            "bad guidance mode"
+        );
+        ensure!(
+            matches!(self.t_schedule_mode.as_str(), "linear" | "sway"),
+            "bad time schedule"
+        );
+        let n = self.num_steps;
+        let step = 1. / n as f32;
+        let times: Vec<_> = (0..=n)
+            .map(|i| {
+                let mut u = if i < (n + 1) / 2 {
+                    i as f32 * step
+                } else {
+                    (-(n as f32 - i as f32)).mul_add(step, 1.)
+                };
+                if self.t_schedule_mode == "sway" {
+                    u = (u + self.sway_coeff * ((std::f32::consts::FRAC_PI_2 * u).cos() + u - 1.))
+                        .clamp(0., 1.)
+                }
+                (1. - u) * 0.999
+            })
+            .collect();
+        ensure!(
+            times.windows(2).all(|a| a[0] > a[1]),
+            "schedule must decrease"
+        );
+        Ok(times)
+    }
+    fn branches(&self, c: &Conditions, t: f64, step: usize) -> Vec<(usize, f32)> {
+        let mut a = vec![];
+        if t > self.cfg_max_t {
+            return a;
+        }
+        let txt = if t >= self.cfg_min_t {
+            self.cfg_scale_text.max(0.)
+        } else {
+            0.
+        };
+        if txt > 0. {
+            a.push((0, txt))
+        }
+        for (i, (present, scale, min)) in [
+            (c.speaker.is_some(), self.cfg_scale_speaker, self.cfg_min_t),
+            (
+                c.voice.is_some(),
+                self.cfg_scale_voice,
+                self.cfg_min_t_voice,
+            ),
+            (
+                c.style.is_some(),
+                self.cfg_scale_style,
+                self.cfg_min_t_style,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if present && scale > 0. && t >= min {
+                a.push((i + 1, scale))
+            }
+        }
+        if c.plain.is_some() {
+            let tag = if t >= self.cfg_min_t_tag.max(self.cfg_min_t) {
+                self.cfg_scale_tag
+            } else {
+                0.
+            };
+            if tag != txt {
+                a.push((5, tag - txt))
+            }
+        }
+        if self.cfg_guidance_mode == "alternating" && !a.is_empty() {
+            let choices: Vec<_> = (0..4)
+                .filter(|i| a.iter().any(|&(j, _)| j == *i || (*i == 0 && j == 5)))
+                .collect();
+            let pick = choices[step % choices.len()];
+            a.retain(|&(j, _)| j == pick || (pick == 0 && j == 5))
+        }
+        a
+    }
+}
+type Kv = Vec<Vec<Option<(T, T)>>>;
+struct Mod {
+    shift: T,
+    scale: T,
+    gate: T,
+}
+impl Device {
+    fn contexts(&self, c: &Conditions) -> Result<Kv> {
+        let mut layers = vec![];
+        for i in 0..12 {
+            let p = format!("blocks.{i}.attention");
+            let mut ctx = vec![];
+            for (name, x) in [
+                ("text", Some(&c.text)),
+                ("speaker", c.speaker.as_ref()),
+                ("voice", c.voice.as_ref()),
+                ("style", c.style.as_ref()),
+                ("latent", c.prefix.as_ref()),
+                ("text", c.plain.as_ref()),
+            ] {
+                ctx.push(if let Some(x) = x {
+                    let mut k = self.norm(
+                        &self.linear(x, &format!("{p}.wk_{name}"))?,
+                        &format!("{p}.k_norm"),
+                        false,
+                    )?;
+                    if name == "latent" {
+                        k = self.rope(&k, 10, 10000., false, 0., 4.)?
+                    }
+                    Some((k, self.linear(x, &format!("{p}.wv_{name}"))?))
+                } else {
+                    None
+                });
+            }
+            layers.push(ctx);
+        }
+        Ok(layers)
+    }
+    fn time_table(&self, times: &[f32]) -> Result<T> {
+        // Only N*512 scalar sinusoidal schedule constants, uploaded once.
+        let mut table = Vec::with_capacity(times.len() * 512);
+        for &t in times {
+            let t = if self.bf {
+                f32::from_bits((t.to_bits() + 0x7fff + ((t.to_bits() >> 16) & 1)) & 0xffff0000)
+            } else {
+                t
+            };
+            for j in 0..512 {
+                let f = 1000. * (-10000f32.ln() * (j % 256) as f32 / 256.).exp();
+                table.push(if j < 256 {
+                    (f * t).cos()
+                } else {
+                    (f * t).sin()
+                })
+            }
+        }
+        let mut h = self.round(self.put(&table, 512)?)?;
+        for i in [0, 2, 4] {
+            h = self.linear(&h, &format!("cond_module.{i}"))?;
+            if i != 4 {
+                h = self.silu(&h)?
+            }
+        }
+        Ok(h)
+    }
+    fn modulation(&self, time: &T, p: &str) -> Result<Mod> {
+        let part = |j: usize, name: &str| -> Result<T> {
+            let x = self.slice(time, j * 1280, 1280)?;
+            let h = self.linear(&self.silu(&x)?, &format!("{p}.{name}_down"))?;
+            self.add(&x, &self.linear(&h, &format!("{p}.{name}_up"))?)
+        };
+        Ok(Mod {
+            shift: part(0, "shift")?,
+            scale: self.round(self.map(&part(1, "scale")?, 9, None, None, 1.)?)?,
+            gate: self.round(self.unary(&part(2, "gate")?, 6)?)?,
+        })
+    }
+    fn adaln(&self, x: &T, m: &Mod) -> Result<T> {
+        let w = self.cached("ones", || self.put(&[1f32; 1280], 1280))?;
+        let h = self.op(
+            x.rows,
+            x.d,
+            Op::Norm {
+                rows: x.rows,
+                d: 1280,
+                groups: 1,
+                layer: false,
+            },
+            x,
+            Some(&w),
+            None,
+        )?;
+        self.round(self.map(&h, 8, Some(&m.scale), Some(&m.shift), 1.)?)
+    }
+    pub fn flow(&self, c: &Conditions, noise: &T, s: &Sampling) -> Result<T> {
+        let ts = s.schedule()?;
+        let kv = self.contexts(c)?;
+        let table = self.time_table(&ts[..s.num_steps])?;
+        let mut z = self.round(noise.clone())?;
+        self.dump("noise", &z)?;
+        if let Some(factor) = s.truncation_factor {
+            ensure!(factor > 0., "invalid truncation");
+            z = self.round(self.map(&z, 10, None, None, factor)?)?
+        }
+        for (step, pair) in ts.windows(2).enumerate() {
+            let branches = s.branches(c, pair[0] as f64, step);
+            let count = 1 + branches.len();
+            self.dump(&format!("step_{step}"), &z)?;
+            let time = self.range(&table, step, 1)?;
+            let projected = self.linear(&z, "in_proj")?;
+            if step == 0 {
+                self.dump("time", &time)?;
+                self.dump("in_proj", &projected)?
+            }
+            let mut x = if count == 1 {
+                projected
+            } else {
+                self.cat(&vec![&projected; count])?
+            };
+            for (i, ctx) in kv.iter().enumerate() {
+                let key = format!("blocks.{i}");
+                let m = self.modulation(&time, &format!("{key}.attention_adaln"))?;
+                let h = self.adaln(&x, &m)?;
+                let mut a = vec![];
+                for j in 0..count {
+                    let skip = if j == 0 {
+                        usize::MAX
+                    } else {
+                        branches[j - 1].0
+                    };
+                    let parts: Vec<_> = (0..5)
+                        .filter(|&k| k != skip)
+                        .filter_map(|k| ctx[if k == 0 && skip == 5 { 5 } else { k }].as_ref())
+                        .collect();
+                    let row = if count == 1 {
+                        h.clone()
+                    } else {
+                        self.range(&h, j * z.rows, z.rows)?
+                    };
+                    a.push(self.joint(&row, &format!("{key}.attention"), &parts, c.offset)?);
+                }
+                if step == 0 {
+                    self.dump(&format!("attention_{i}"), &a[0])?
+                }
+                let att = if count == 1 {
+                    a.pop().unwrap()
+                } else {
+                    self.cat(&a.iter().collect::<Vec<_>>())?
+                };
+                x = self.gated(&x, &m.gate, &att)?;
+                let m = self.modulation(&time, &format!("{key}.mlp_adaln"))?;
+                x = self.gated(&x, &m.gate, &self.mlp(&self.adaln(&x, &m)?, &key)?)?;
+                if step == 0 && self.trace.is_some() {
+                    self.dump(&format!("block_{i}"), &self.range(&x, 0, z.rows)?)?
+                }
+            }
+            let all = self.linear(&self.norm(&x, "out_norm", false)?, "out_proj")?;
+            self.dump(&format!("velocity_{step}"), &all)?;
+            let full = if count == 1 {
+                all.clone()
+            } else {
+                self.range(&all, 0, z.rows)?
+            };
+            let mut v = full.clone();
+            for (i, &(_, scale)) in branches.iter().enumerate() {
+                let drop = self.range(&all, (i + 1) * z.rows, z.rows)?;
+                let diff = self.round(self.map(&full, 0, Some(&drop), None, -1.)?)?;
+                v = self.add(&v, &self.round(self.map(&diff, 10, None, None, scale)?)?)?;
+            }
+            z = self.add(
+                &z,
+                &self.round(self.map(&v, 10, None, None, pair[1] - pair[0])?)?,
+            )?;
+        }
+        self.dump(&format!("step_{}", s.num_steps), &z)?;
+        self.dump("latent", &z)?;
+        Ok(z)
+    }
+}
+#[test]
+fn schedule() {
+    let t = Sampling::default().schedule().unwrap();
+    assert_eq!(t.len(), 41);
+    assert_eq!(t[0], 0.999);
+    assert_eq!(t[40], 0.);
+    assert!(t[19] > 0.5 && t[20] < 0.5);
+}

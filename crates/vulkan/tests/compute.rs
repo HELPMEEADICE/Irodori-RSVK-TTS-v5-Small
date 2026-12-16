@@ -54,65 +54,114 @@ fn compute() -> Result<()> {
     println!("{:?}", iro_vulkan::devices()?);
     let mut dev = iro_vulkan::open(index)?;
     let g = dev.as_mut();
-    let (m, n, k) = (37, 68, 81);
-    let x = input(m * k, 1);
-    let w = input(n * k, 9);
-    let bias = input(n, 4);
-    let packed: Vec<_> = w
-        .chunks_exact(2)
-        .map(|pair| f32::from_bits((bf(pair[0]).to_bits() >> 16) | bf(pair[1]).to_bits()))
-        .collect();
-    for bf16 in [false, true] {
-        let conv = |v: f32| if bf16 { bf(v) } else { v };
-        let expected = (0..m * n)
-            .map(|i| {
-                let (s, t) = (i / n, i % n);
-                (0..k)
-                    .map(|j| conv(x[s * k + j]) * conv(w[t * k + j]))
-                    .sum::<f32>()
-                    + bias[t]
-            })
-            .collect::<Vec<_>>();
+    for (m, n, k) in [(37, 68, 81), (39, 128, 80)] {
+        let x = input(m * k, 1);
+        let w = input(n * k, 9);
+        let bias = input(n, 4);
+        let packed: Vec<_> = w
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| f32::from_bits((bf(pair[0]).to_bits() >> 16) | bf(pair[1]).to_bits()))
+            .collect();
+        for bf16 in [false, true] {
+            let conv = |v: f32| if bf16 { bf(v) } else { v };
+            let expected = (0..m * n)
+                .map(|i| {
+                    let (s, t) = (i / n, i % n);
+                    (0..k)
+                        .map(|j| conv(x[s * k + j]) * conv(w[t * k + j]))
+                        .sum::<f32>()
+                        + bias[t]
+                })
+                .collect::<Vec<_>>();
+            check(
+                g,
+                Op::Linear { m, n, k, bf16 },
+                &x,
+                if bf16 { &packed } else { &w },
+                &bias,
+                &expected,
+            )?;
+            if bf16 {
+                g.set_bf16(true);
+                let low: Vec<_> = expected.iter().copied().map(bf).collect();
+                check(g, Op::Linear { m, n, k, bf16 }, &x, &packed, &bias, &low)?;
+                g.set_bf16(false);
+            }
+        }
+        let a = g.alloc(w.len() * 4)?;
+        let b = g.alloc(w.len() * 2)?;
+        g.upload(a, bytemuck::cast_slice(&w))?;
+        g.run(Op::Pack { len: w.len() }, b, a, 0, 0)?;
+        let mut got = vec![0u32; packed.len()];
+        g.download(b, bytemuck::cast_slice_mut(&mut got))?;
+        assert_eq!(got.as_slice(), bytemuck::cast_slice::<_, u32>(&packed));
+        // Exercise automatic batch submission and descriptor recycling.
+        let arr = vec![0.0f32; 32];
+        g.upload(a, bytemuck::cast_slice(&arr))?;
+        let (mut src, mut dst) = (a, b);
+        for _ in 0..1027 {
+            g.run(
+                Op::Map {
+                    len: 32,
+                    d: 32,
+                    kind: 9,
+                    scale: 1.,
+                },
+                dst,
+                src,
+                0,
+                0,
+            )?;
+            std::mem::swap(&mut src, &mut dst);
+        }
+        let mut result = [0f32; 32];
+        g.download(src, bytemuck::cast_slice_mut(&mut result))?;
+        assert_eq!([1027.; 32], result);
+        g.free(a)?;
+        g.free(b)?;
+    }
+    for kind in 0..=13 {
+        let x = [-1.5f32, 0., 1.5];
+        let b = [0.6f32, 1.2, 2.3];
+        let c = [0.4f32, -2.7, 0.85];
+        let scale = 0.3;
+        let expected = [0usize, 1, 2].map(|i| {
+            let a = x[i];
+            let w = b[i];
+            let z = c[i];
+            match kind {
+                0 => a + w * scale,
+                1 => a * w,
+                2 => a / (1. + (-a).exp()),
+                3 => a / (1. + (-a).exp()) * w,
+                4 => [-0.1002108, 0., 1.3997892][i] * w,
+                5 => a / (1. + (-w).exp()),
+                6 => a.tanh(),
+                7 => a + (a * w).sin().powi(2) / (w + 1e-9),
+                8 => a * w + z,
+                9 => a + scale,
+                10 => a * scale,
+                11 => bf(a),
+                12 => a.exp().ln_1p(),
+                _ => a.clamp(-3., 3.).exp(),
+            }
+        });
         check(
             g,
-            Op::Linear { m, n, k, bf16 },
+            Op::Map {
+                kind,
+                d: 3,
+                len: 3,
+                scale,
+            },
             &x,
-            if bf16 { &packed } else { &w },
-            &bias,
+            &b,
+            &c,
             &expected,
         )?;
     }
-    let a = g.alloc(w.len() * 4)?;
-    let b = g.alloc(w.len() * 2)?;
-    g.upload(a, bytemuck::cast_slice(&w))?;
-    g.run(Op::Pack { len: w.len() }, b, a, 0, 0)?;
-    let mut got = vec![0u32; packed.len()];
-    g.download(b, bytemuck::cast_slice_mut(&mut got))?;
-    assert_eq!(got.as_slice(), bytemuck::cast_slice::<_, u32>(&packed));
-    // Exercise automatic batch submission and descriptor recycling.
-    let arr = vec![0.0f32; 32];
-    g.upload(a, bytemuck::cast_slice(&arr))?;
-    let (mut src, mut dst) = (a, b);
-    for _ in 0..1027 {
-        g.run(
-            Op::Map {
-                len: 32,
-                d: 32,
-                kind: 9,
-                scale: 1.,
-            },
-            dst,
-            src,
-            0,
-            0,
-        )?;
-        std::mem::swap(&mut src, &mut dst);
-    }
-    let mut result = [0f32; 32];
-    g.download(src, bytemuck::cast_slice_mut(&mut result))?;
-    assert_eq!([1027.; 32], result);
-    g.free(a)?;
-    g.free(b)?;
 
     let rows = 31;
     let heads = 3;
