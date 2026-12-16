@@ -223,10 +223,22 @@ impl Device {
         Ok(h)
     }
     fn modulation(&self, time: &T, p: &str) -> Result<Mod> {
-        let part = |j: usize, name: &str| -> Result<T> {
+        let inputs = self.modulation_inputs(time)?;
+        self.modulation_from(&inputs, p)
+    }
+    fn modulation_inputs(&self, time: &T) -> Result<[(T, T); 3]> {
+        let prepare = |j: usize| -> Result<(T, T)> {
             let x = self.slice(time, j * 1280, 1280)?;
-            let h = self.linear(&self.silu(&x)?, &format!("{p}.{name}_down"))?;
-            self.add(&x, &self.linear(&h, &format!("{p}.{name}_up"))?)
+            let h = self.silu(&x)?;
+            Ok((x, h))
+        };
+        Ok([prepare(0)?, prepare(1)?, prepare(2)?])
+    }
+    fn modulation_from(&self, inputs: &[(T, T); 3], p: &str) -> Result<Mod> {
+        let part = |j: usize, name: &str| -> Result<T> {
+            let (x, activated) = &inputs[j];
+            let h = self.linear(activated, &format!("{p}.{name}_down"))?;
+            self.add(x, &self.linear(&h, &format!("{p}.{name}_up"))?)
         };
         Ok(Mod {
             shift: part(0, "shift")?,
@@ -322,10 +334,13 @@ impl Device {
         Ok((table, Some(packed)))
     }
     fn pack_modulations(&self, table: &T, packed: &T, step: Option<usize>) -> Result<()> {
+        // All 24 sublayers read the same three slices and their rounded
+        // SiLU values. Keep the original row count for each projection.
+        let inputs = self.modulation_inputs(table)?;
         let mut offset = 0;
         for i in 0..12 {
             for name in ["attention", "mlp"] {
-                let m = self.modulation(table, &format!("blocks.{i}.{name}_adaln"))?;
+                let m = self.modulation_from(&inputs, &format!("blocks.{i}.{name}_adaln"))?;
                 for v in [m.shift, m.scale, m.gate] {
                     let (start, len) = step.map_or((0, v.len()), |s| (s * 1280, 1280));
                     self.copy(packed, &v, 0, offset + start, len)?;
