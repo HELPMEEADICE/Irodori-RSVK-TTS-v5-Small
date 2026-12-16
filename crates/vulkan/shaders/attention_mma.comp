@@ -11,6 +11,7 @@
 layout(constant_id=0) const uint mode=0;
 const bool splitK=mode!=0;
 const bool joint=mode==2;
+const bool masked=mode==4;
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec2 q[]; };
@@ -19,6 +20,20 @@ layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 shared uint QP[64*32],K[64*32],V[64*32];
 shared float S[64*64],adjust[64];
+
+// Keep the original tile boundaries even when the caller omits masked
+// context tensors. Each span starts at a compact (not padded) offset.
+uint compactKey(uint key) {
+    if(masked) {
+        for(uint i=0;i<p[11];i++) {
+            uint gap=p[4+i], start=gap>>16, count=gap&65535u;
+            if(key<start) break;
+            if(key-start<count) return 0xffffffffu;
+            key-=count;
+        }
+    }
+    return key;
+}
 
 uint packPair(vec2 pair) {
     uvec2 bits=floatBitsToUint(pair);
@@ -78,10 +93,12 @@ void main() {
     for(uint t=0;t<keys;t+=64) {
         barrier();
         [[unroll]] for(uint i=0;i<16;i++){
-            uint r=base+i, j=((t+r)*heads+head)*32+lane;
+            uint r=base+i, key=compactKey(t+r);
+            uint j=(key*heads+head)*32+lane;
             uint jk=n*heads*32+j,jv=jk+keys*heads*32;
-            K[r*32+lane]=t+r<keys?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
-            V[r*32+lane]=t+r<keys?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
+            bool load=t+r<keys && key!=0xffffffffu;
+            K[r*32+lane]=load?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
+            V[r*32+lane]=load?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
         }
         barrier();
         [[unroll]] for(uint j=0;j<4;j++){
@@ -103,7 +120,8 @@ void main() {
                 uint z=8*j+2*c;
                 [[unroll]] for(uint u=0;u<2;u++) {
                     uint key=t+z+u;
-                    bool visible=key<keys && (window==0 || uint(abs(int(first+row)-int(key)))<=window);
+                    bool visible=key<keys && compactKey(key)!=0xffffffffu
+                        && (window==0 || uint(abs(int(first+row)-int(key)))<=window);
                     precise float scaled=S[row*64+z+u]*scale;
                     score[j][u]=visible?scaled:low;
                     best=max(best,score[j][u]);

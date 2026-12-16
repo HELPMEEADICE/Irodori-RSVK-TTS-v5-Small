@@ -187,6 +187,22 @@ pub trait Backend {
     fn prefer_packed_attention(&self) -> bool {
         false
     }
+    /// SDPA over compact K/V with logical masked rows before each indicated
+    /// compact key. Pairs are (offset, mask length), ordered and coalesced.
+    #[allow(clippy::too_many_arguments)]
+    fn masked_attention(
+        &mut self,
+        _out: Id,
+        _q: Id,
+        _k: Id,
+        _v: Id,
+        _rows: usize,
+        _heads: usize,
+        _keys: usize,
+        _spans: &[(usize, usize)],
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Packed BF16 wq/wk/wv/gate, followed by rounded FP32 q_norm/k_norm.
     /// Each branch has rows / branches.len() queries and ordered (K,V,len)
     /// pairs. Restart RoPE at start per branch. Return the rounded gated

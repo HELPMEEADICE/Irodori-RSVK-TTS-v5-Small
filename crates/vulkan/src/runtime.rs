@@ -1,8 +1,8 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MLP_DOWN, MLP_GATE, MONO, NORM64,
-        PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        Grid, ADALN, CONV96, EFFICIENT, FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO,
+        NORM64, PACK_ROWS, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -349,6 +349,11 @@ impl Vulkan {
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
+                || (i == MASKED
+                    && (!self.reference_rf
+                        || !self.efficient
+                        || !self.split_k
+                        || !option("IRO_VULKAN_MASKED", false)))
                 || (i == JOINT
                     && (!self.reference_rf
                         || !self.efficient
@@ -384,7 +389,11 @@ impl Vulkan {
                 || (i == EFFICIENT && self.split_k)
                 || (i == FMA_MLP && self.wide_mlp)
                 || matches!(i, RES7 | PROJECTION | UP96);
-            let mode = if i == JOINT { 2 } else { u32::from(specialize) };
+            let mode = match i {
+                JOINT => 2,
+                MASKED => 4,
+                _ => u32::from(specialize),
+            };
             match self.create_pipeline(bytes, mode) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
@@ -397,6 +406,7 @@ impl Vulkan {
                             | JOINT
                             | ADALN
                             | UP96
+                            | MASKED
                             | MONO
                             | CONV96
                             | LAYER768
@@ -416,7 +426,7 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -520,6 +530,42 @@ impl Vulkan {
 }
 
 impl Backend for Vulkan {
+    fn masked_attention(
+        &mut self,
+        out: Id,
+        q: Id,
+        k: Id,
+        v: Id,
+        rows: usize,
+        heads: usize,
+        keys: usize,
+        spans: &[(usize, usize)],
+    ) -> Result<bool> {
+        if !self.reference_schedule() || self.pipelines[MASKED] == vk::Pipeline::null() {
+            return Ok(false);
+        }
+        ensure!(![q, k, v].contains(&out), "masked attention alias");
+        let buffers = [
+            self.arena.view(out)?,
+            self.arena.view(q)?,
+            self.arena.view(k)?,
+            self.arena.view(v)?,
+        ];
+        let mut grid = Grid::for_op(
+            Op::Attn {
+                rows,
+                keys,
+                heads,
+                window: 0,
+            },
+            buffers.map(|b| b.range as usize),
+        )?;
+        if !grid.masked(spans) {
+            return Ok(false);
+        }
+        self.enqueue(grid, buffers)?;
+        Ok(true)
+    }
     fn prefer_packed_adaln(&self) -> bool {
         self.reference_schedule() && self.pipelines[ADALN] != vk::Pipeline::null()
     }

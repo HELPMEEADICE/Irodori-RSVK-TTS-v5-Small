@@ -18,7 +18,8 @@ pub const PROJECTION: usize = 19;
 pub const JOINT: usize = 20;
 pub const ADALN: usize = 21;
 pub const UP96: usize = 22;
-pub const SHADERS: [&[u8]; 23] = [
+pub const MASKED: usize = 23;
+pub const SHADERS: [&[u8]; 24] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -42,6 +43,7 @@ pub const SHADERS: [&[u8]; 23] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/adaln.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/residual1.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -96,6 +98,29 @@ fn elements(dims: &[usize]) -> Result<usize> {
 }
 
 impl Grid {
+    // Slots 4..10 carry (compact offset, omitted rows) in 16-bit halves.
+    // Slot 10 remains zero for graph alias analysis.
+    pub fn masked(&mut self, spans: &[(usize, usize)]) -> bool {
+        let keys = self.constants[1] as usize;
+        if spans.is_empty() || spans.len() > 6 || keys > 65535 {
+            return false;
+        }
+        let mut prev = 0;
+        let mut padded = keys;
+        for (i, &(pos, len)) in spans.iter().enumerate() {
+            if pos < prev || pos > keys || len == 0 || len > 65535 - padded {
+                return false;
+            }
+            self.constants[4 + i] = ((pos as u32) << 16) | len as u32;
+            padded += len;
+            prev = pos;
+        }
+        self.shader = MASKED;
+        self.groups[0] = self.constants[0].div_ceil(64);
+        self.constants[1] = padded as u32;
+        self.constants[11] = spans.len() as u32;
+        true
+    }
     pub fn specialize_upsample(&mut self) {
         let [m, n, k, mixed, bias, ..] = self.constants;
         if self.shader == 2
@@ -408,6 +433,31 @@ fn dit_interval_boundaries() {
     assert_eq!(dit_interval(177, 32, 1280), 0);
 }
 
+#[test]
+fn mask_offsets() {
+    let make = || {
+        Grid::for_op(
+            Op::Attn {
+                rows: 48,
+                heads: 20,
+                keys: 67,
+                window: 0,
+            },
+            [67 * 1280 * 4; 4],
+        )
+        .unwrap()
+    };
+    let mut grid = make();
+    assert!(grid.masked(&[(54, 2), (54, 4), (54, 4)]));
+    assert_eq!(grid.constants[1], 77);
+    assert_eq!(grid.constants[4], (54 << 16) | 2);
+    assert_eq!(grid.constants[10], 0);
+    assert_eq!(grid.constants[11], 3);
+    assert!(!make().masked(&[(55, 2), (54, 4)]));
+    assert!(!make().masked(&[(54, usize::MAX)]));
+    assert!(!make().masked(&[(68, 1)]));
+    assert!(!make().masked(&[(54, 2); 7]));
+}
 #[test]
 fn upsample_shape_guards() {
     for (m, n, k, mixed, bias, expected) in [
