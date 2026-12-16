@@ -1,4 +1,4 @@
-"""Collect cuBLASLt dispatch for the three no-bias RF matrix shapes. No timing claims."""
+"""Collect cuBLASLt dispatch for RF matrix shapes. No timing claims."""
 import argparse
 import csv
 import json
@@ -9,10 +9,12 @@ import re
 
 def capture(args):
     manifest = json.loads((args.trace / "manifest.json").read_text("utf8"))
-    if not args.kv and (manifest["precision"] != "bf16" or manifest.get("rf_mlp") != 0):
+    if not (args.kv or args.input) and (manifest["precision"] != "bf16" or manifest.get("rf_mlp") != 0):
         raise ValueError("expected capture_rf.py --rf-mlp 0, BF16")
     if args.kv and manifest["args"]["precision"] != "bf16":
         raise ValueError("expected BF16 text capture")
+    if args.input and manifest.get("precision", manifest.get("args", {}).get("precision")) != "bf16":
+        raise ValueError("expected BF16 step capture")
     if args.log.exists() or min(args.rows) < 1:
         raise ValueError("choose a new log and positive row counts")
     args.log.parent.mkdir(parents=True, exist_ok=True)
@@ -25,15 +27,18 @@ def capture(args):
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = True
     with torch.inference_mode(), safe_open(args.models / "Irodori-TTS-v5-Small/model.safetensors",
                                            framework="pt", device="cpu") as model:
-        for layer in (("attention.wv_text",) if args.kv else ("attention.wv", "mlp.w1", "mlp.w2")):
-            w = model.get_tensor(f"blocks.0.{layer}.weight").cuda().bfloat16()
-            key = "text" if args.kv else "mlp_swiglu" if layer == "mlp.w2" else "attention_in_0"
+        layers = ("attention.wv_text",) if args.kv else ("attention.wv", "mlp.w1", "mlp.w2")
+        for layer in (("in_proj",) if args.input else layers):
+            prefix = layer if args.input else "blocks.0." + layer
+            w = model.get_tensor(prefix + ".weight").cuda().bfloat16()
+            bias = model.get_tensor(prefix + ".bias").cuda().bfloat16() if args.input else None
+            key = args.input or ("text" if args.kv else "mlp_swiglu" if layer == "mlp.w2" else "attention_in_0")
             x = np.fromfile(args.trace / f"{key}.f32", "<f4").reshape(-1, w.shape[1])
             # Preserve the production strides. Repeated input measures dispatch only.
             h = torch.from_numpy(x).cuda().bfloat16().repeat((max(args.rows) + len(x) - 1) // len(x), 1)
             for m in args.rows:
-                y = torch.nn.functional.linear(h[:m], w)
-                if args.kv and m in (len(x), 2 * len(x)):
+                y = torch.nn.functional.linear(h[:m], w, bias)
+                if (args.kv or args.input) and m in (len(x), 2 * len(x), 3 * len(x)):
                     y.float().cpu().numpy().tofile(args.log.with_suffix(f".m{m}.f32"))
             torch.cuda.synchronize()
             print(layer, tuple(w.shape), len(args.rows), flush=True)
@@ -67,7 +72,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--models", type=Path, default=Path("models"))
     p.add_argument("--log", type=Path, required=True)
-    p.add_argument("--kv", action="store_true", help="sweep the text-to-KV projection using a BF16 capture")
+    projection = p.add_mutually_exclusive_group()
+    projection.add_argument("--kv", action="store_true", help="sweep the text-to-KV projection using a BF16 capture")
+    projection.add_argument("--input", metavar="STEP", help="sweep in_proj using a captured state such as step_11")
     p.add_argument("--rows", nargs="+", type=int, default=[*range(1, 769), 1000, 1125, 1500, 2250, 3000])
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--trace", type=Path, help="capture_rf.py --rf-mlp 0 directory for GPU sweep")

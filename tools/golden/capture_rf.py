@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--text-mlp", action="store_true", help="also record each ModernBERT MLP")
     parser.add_argument("--step", type=int, default=0, help="zero-based RF step for block and SDPA traces")
     parser.add_argument("--all-steps", action="store_true", help="also save every RF input, velocity and CFG batch")
-    parser.add_argument("--rf-mlp", type=int, help="export inputs, weights and outputs for one RF MLP block")
+    parser.add_argument("--rf-mlp", type=int, help="export QKV projections and MLP fixtures for one RF block")
     parser.add_argument("--blocks", type=int, choices=range(1, 13), default=12,
                         help="store only the first N RF blocks while evaluating all 12")
     parser.add_argument("--also", nargs=3, metavar=("BASE", "OUT", "STEP"), action="append",
@@ -188,6 +188,12 @@ def capture(rt, base, args, stack):
     if args.step or "in_proj" not in base["tensors"]:
         hook(model.in_proj, trace_selected("in_proj"))
     if args.rf_mlp is not None:
+        attention = model.blocks[args.rf_mlp].attention
+        for name in ("wq", "wk", "wv", "gate", "wo"):
+            def raw_projection(module, inputs, output, name=name):
+                if len(times) == args.step + 1:
+                    save("rf_" + name, output)
+            hook(getattr(attention, name), raw_projection)
         mlp = model.blocks[args.rf_mlp].mlp
 
         def trace_mlp(module, inputs, output):
