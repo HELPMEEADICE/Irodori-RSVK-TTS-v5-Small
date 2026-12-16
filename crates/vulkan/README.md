@@ -50,6 +50,10 @@ Remove-Item Env:IRO_VULKAN_SMALL_MMA
 
 `vk_profile` 的 descriptor_updates 为描述符集更新调用数，capture_cpu_ms 为成功录制二级命令的 CPU 时间。page_peak_bytes 统计设备页 vkAllocateMemory 的峰值，主机可见暂存单列。copy_bytes 仅为 Copy 着色器复制的有效载荷，未含 Slice、着色器中间张量及硬件缓存流量。统计要求 pending=0 且 failed=false。
 
+## D=64 归一化实验
+
+设置 `IRO_VULKAN_NORM64=1` 在支持 32 线程子组与 shuffle 的 NVIDIA 设备试验每个子组处理一个 64 维向量的加权 RMSNorm。按原共享内存归约树从间隔 32 开始两两相加。保留图内舍入和两个输出，未满足能力要求时沿用原管线。使用 `cargo test --offline --release -p iro-vulkan --lib compare_norm64 -- --ignored --nocapture` 运行逐位对照与独立调度耗时测试。
+
 ## BF16 非整块列宽实验
 
 速度场 MLP 的 w1 和 w3 输出宽度为 3680，末块有 32 列。设置 `IRO_VULKAN_MMA_TAIL=1` 在支持 BF16 MMA 的设备上将可选列宽放宽至 16 的倍数。普通管线仍按 32×64 分块，在最后一块对每个 16 列权重片、偏置及输出做边界保护，不分配填充张量。短句的 16×16 管线按实际列数分发。MMA 累加顺序不同于通用着色器，逐层与波形回归前保持显式开启。

@@ -75,8 +75,9 @@ fn label(grid: &Grid, shapes: bool) -> String {
         4 => "gemv",
         5 => "conv7",
         6 => "attention_sg",
-        7 => "mma",
-        8 => "mma16",
+        crate::dispatch::NORM64 => "norm64",
+        i if i == crate::dispatch::SHADERS.len() => "mma",
+        i if i == crate::dispatch::SHADERS.len() + 1 => "mma16",
         _ => "other",
     };
     if !shapes {
@@ -184,7 +185,10 @@ impl Profile {
     pub unsafe fn finish(self, gpu: &Vulkan) {
         gpu.dev.destroy_query_pool(self.pool, None);
         let a = &gpu.arena;
-        eprintln!("vk_timing extra_execution_barriers={}", self.timing_barriers);
+        eprintln!(
+            "vk_timing extra_execution_barriers={}",
+            self.timing_barriers
+        );
         eprintln!("vk_profile submits={} fence_waits={} dispatches={} barriers={} descriptor_updates={} captures={} capture_cpu_ms={:.6} replays={} h2d_bytes={} d2h_bytes={} copy_bytes={} page_allocations={} page_peak_bytes={} staging_bytes={} pending={} failed={}", self.submits,self.submits,self.dispatches,self.barriers,self.sets,self.captures,self.record_time.as_secs_f64()*1e3,self.replays,self.h2d,self.d2h,self.copy,a.allocations,a.peak,gpu.staging.as_ref().map_or(0,|b| b.allocated),self.labels.len(),gpu.failed);
         let mut rows: Vec<_> = self.totals.into_iter().collect();
         rows.sort_by(|(_, (_, a)), (_, (_, b))| b.total_cmp(a));

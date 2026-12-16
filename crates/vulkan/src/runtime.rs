@@ -1,6 +1,6 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, SHADERS, SHUFFLE},
+    dispatch::{Grid, NORM64, SHADERS, SHUFFLE},
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -41,6 +41,7 @@ struct Vulkan {
     fp16: bool,
     small_mma: bool,
     mma_tail: bool,
+    norm64: bool,
     capture: Option<Vec<Node>>,
     graph: Option<Replay>,
     retired: Vec<Replay>,
@@ -136,6 +137,7 @@ fn open_device(index: usize, small_mma: bool) -> Result<Box<Vulkan>> {
             fp16: false,
             small_mma,
             mma_tail: std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() == Ok("1"),
+            norm64: std::env::var("IRO_VULKAN_NORM64").as_deref() == Ok("1"),
             capture: None,
             graph: None,
             retired: Vec::new(),
@@ -242,15 +244,21 @@ impl Vulkan {
             .chain(self.adapter.mma.then_some(super::coop::SHADER))
             .enumerate()
         {
-            if i == SHUFFLE && !self.adapter.shuffle {
+            if i == NORM64 {
+                self.norm64 &= self.adapter.shuffle;
+            }
+            if (i == SHUFFLE && !self.adapter.shuffle) || (i == NORM64 && !self.norm64) {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
             }
             match self.create_pipeline(bytes, i == SHADERS.len() && self.mma_tail) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
-                Err(error) if i == SHUFFLE || i == SHADERS.len() => {
+                Err(error) if i == SHUFFLE || i == NORM64 || i == SHADERS.len() => {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
-                    if i == SHUFFLE {
+                    if i == NORM64 {
+                        self.norm64 = false;
+                        self.pipelines.push(vk::Pipeline::null());
+                    } else if i == SHUFFLE {
                         self.adapter.shuffle = false;
                         self.pipelines.push(vk::Pipeline::null());
                     } else {
@@ -575,6 +583,20 @@ impl Backend for Vulkan {
         }
         let mut grid = Grid::for_op(op, bytes)?;
         grid.constants[9] = self.fp16 as u32;
+        if self.norm64
+            && b != 0
+            && matches!(
+                op,
+                Op::Norm {
+                    d: 64,
+                    layer: false,
+                    ..
+                }
+            )
+        {
+            grid.shader = NORM64;
+            grid.groups[0] = grid.groups[0].div_ceil(4);
+        }
         if let Op::Attn { rows, .. } = op {
             if self.adapter.shuffle {
                 grid.shader = SHUFFLE;
@@ -702,6 +724,81 @@ fn compare_mma_tiles() -> Result<()> {
             assert_eq!(mismatch, 0);
         }
         for id in [x, w, b, packed, y] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "scheduled 32-lane shuffle Vulkan GPU required"]
+fn compare_norm64() -> Result<()> {
+    let mut gpu = open_device(0, true)?;
+    ensure!(gpu.norm64, "set IRO_VULKAN_NORM64=1 on a supported device");
+    for rows in [1, 27, 3540, 30000, 65537] {
+        let len = rows * 64;
+        let x = gpu.alloc(len * 4)?;
+        let b = gpu.alloc(20 * 64 * 4)?;
+        let y = gpu.alloc(len * 4)?;
+        let rounded = gpu.alloc(len * 4)?;
+        gpu.normal(x, len, 42, 0)?;
+        gpu.normal(b, 20 * 64, 42, 1)?;
+        let norm = Op::Norm {
+            rows,
+            d: 64,
+            groups: 20,
+            layer: false,
+        };
+        let convert = Op::Map {
+            len,
+            d: len,
+            kind: 11,
+            scale: 1.,
+        };
+        let mut run = |optimized: bool| -> Result<(Vec<u32>, Vec<u32>)> {
+            gpu.norm64 = optimized;
+            gpu.graph_begin();
+            gpu.run(norm, y, x, b, 0)?;
+            gpu.run(convert, rounded, y, 0, 0)?;
+            gpu.graph_end()?;
+            // Change inputs to check that both graph outputs are written.
+            gpu.normal(x, len, 42, 2)?;
+            ensure!(gpu.graph_replay()?, "norm64 graph failed");
+            let mut raw = vec![0u32; len];
+            let mut low = vec![0u32; len];
+            gpu.download(y, bytemuck::cast_slice_mut(&mut raw))?;
+            gpu.download(rounded, bytemuck::cast_slice_mut(&mut low))?;
+            gpu.normal(x, len, 42, 0)?;
+            Ok((raw, low))
+        };
+        let (raw, low) = run(false)?;
+        let (new, rounded_new) = run(true)?;
+        for (old, new) in [(&raw, &new), (&low, &rounded_new)] {
+            for (i, (&a, &b)) in old.iter().zip(new).enumerate() {
+                assert!(f32::from_bits(a).is_finite());
+                assert_eq!(a, b, "norm64 rows={rows}, i={i}");
+            }
+        }
+        let mut samples = [Vec::new(), Vec::new()];
+        for iteration in 0..8 {
+            for index in [iteration % 2, 1 - iteration % 2] {
+                gpu.norm64 = index == 1;
+                let start = std::time::Instant::now();
+                for _ in 0..16 {
+                    gpu.run(norm, y, x, b, 0)?;
+                }
+                gpu.sync()?;
+                if iteration > 0 {
+                    samples[index].push(start.elapsed().as_secs_f64() * 1e6 / 16.);
+                }
+            }
+        }
+        let [old, new] = samples.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[3]
+        });
+        println!("norm64 rows={rows} exact replay; median_us shared={old:.3} shuffle={new:.3}");
+        for id in [x, b, y, rounded] {
             gpu.free(id)?;
         }
     }

@@ -2,7 +2,8 @@ use anyhow::{ensure, Result};
 use iro_gpu::Op;
 
 pub const SHUFFLE: usize = 6;
-pub const SHADERS: [&[u8]; 7] = [
+pub const NORM64: usize = 7;
+pub const SHADERS: [&[u8]; 8] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -10,6 +11,7 @@ pub const SHADERS: [&[u8]; 7] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/gemv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv7.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_sg.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/norm64.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
