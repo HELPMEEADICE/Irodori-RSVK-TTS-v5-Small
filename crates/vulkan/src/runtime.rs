@@ -1,6 +1,8 @@
 use super::{
     device::{Adapter, Instance},
-    dispatch::{Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, SHADERS, SHUFFLE},
+    dispatch::{
+        Grid, CONV96, EFFICIENT, FMA_MLP, LAYER768, MONO, NORM64, RMS1280, SHADERS, SHUFFLE,
+    },
     memory::{Arena, Buffer, STAGE},
 };
 use anyhow::{ensure, Context, Result};
@@ -285,6 +287,9 @@ impl Vulkan {
                 || (i == LAYER768
                     && (!self.adapter.shuffle
                         || std::env::var("IRO_VULKAN_WELFORD").as_deref() != Ok("1")))
+                || (i == RMS1280
+                    && (!self.adapter.shuffle
+                        || std::env::var("IRO_VULKAN_RMS1280").as_deref() != Ok("1")))
             {
                 self.pipelines.push(vk::Pipeline::null());
                 continue;
@@ -297,7 +302,7 @@ impl Vulkan {
                 Err(error)
                     if matches!(
                         i,
-                        SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO | CONV96 | LAYER768
+                        SHUFFLE | NORM64 | FMA_MLP | EFFICIENT | MONO | CONV96 | LAYER768 | RMS1280
                     ) || i == SHADERS.len() =>
                 {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
@@ -306,7 +311,7 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 | LAYER768 => {}
+                        MONO | CONV96 | LAYER768 | RMS1280 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -685,6 +690,26 @@ impl Backend for Vulkan {
         {
             grid.shader = NORM64;
             grid.groups[0] = grid.groups[0].div_ceil(4);
+        }
+        if self.pipelines[RMS1280] != vk::Pipeline::null() && self.round_linear && !self.fp16 {
+            match op {
+                Op::Norm {
+                    d: 1280,
+                    layer: false,
+                    groups: 1,
+                    ..
+                } if b != 0 => {
+                    grid.shader = RMS1280;
+                    grid.groups[0] = grid.groups[0].div_ceil(4);
+                }
+                Op::Map {
+                    d: 1280, kind: 8, ..
+                }
+                | Op::Modulate { gated: false, .. } => {
+                    grid.constants[7] = 1;
+                }
+                _ => {}
+            }
         }
         if let Op::Attn { rows, .. } = op {
             if self.efficient && self.round_linear && !self.fp16 {

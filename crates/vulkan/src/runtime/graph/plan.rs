@@ -23,7 +23,9 @@ impl Node {
         let len = match self.grid.shader {
             0 if p[0] == 0 && p[3] != 8 => p[1], // Map, excluding use of C
             0 if p[0] == 5 => 2 * p[1],          // RoPE pairs
-            1 | crate::dispatch::NORM64 | crate::dispatch::LAYER768 => p[0] * p[1],
+            1 | crate::dispatch::NORM64 | crate::dispatch::LAYER768 | crate::dispatch::RMS1280 => {
+                p[0] * p[1]
+            }
             _ => return false,
         };
         len == round.grid.constants[1] && p[9] == round.grid.constants[9] && p[10] == 0
