@@ -1,0 +1,3 @@
+series,run,gpu,observations,temp_c,power_w,sm_mhz,vram_mhz,gpu_pct,memory_busy_pct
+01420b1,cuda,NVIDIA GeForce RTX 5080 Laptop GPU,22,63.91..79.69,33.65..174.2,0..2535,14001..14001,0..100,0..29
+01420b1,vulkan,NVIDIA GeForce RTX 5080 Laptop GPU,39,52.53..77.94,25.55..173.31,0..2595,14001..14001,2..100,0..11

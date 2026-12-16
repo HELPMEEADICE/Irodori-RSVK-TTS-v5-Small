@@ -51,3 +51,7 @@ Windows x64 三种包冻结在 `9109bdc`。双端 [60 秒复测](benchmarks/phas
 ## 发行后诊断的恢复点
 
 发行源码标签 phase2-win64-9109bdc，打包脚本需包含 4264258 的变量名修复。核验见 [包哈希](benchmarks/phase2-package.csv) 和 [32 项重跑](benchmarks/phase2-release-regression.csv)。发行产物未包含 e2e0689 的参考编码器实验。该实验在 Vulkan 无注入续写上已对齐最终潜变量，见 [逐项记录](benchmarks/phase2-encoder.csv)。请勿将实验开关统一设为默认，CUDA 续写存在单独的投影舍入问题。
+
+### 发行包校验
+
+构建标识 phase2-tf32-win64，详见[文件大小与校验值](benchmarks/phase2-package-tf32.csv)和[长句运行传感器](benchmarks/phase2-win64-sensors.csv)。三包分别核对 70、68、64 个文件，未带权重。打包重新链接后双端 EXE SHA 与计时构建不同，Rust 与内核源码均为 01420b1。重新运行三包四条合成路径和双端包九项模式验证，结果与计时构建一致。60 秒计时和 HTTP 矩阵取自打包前同源码构建。
