@@ -148,6 +148,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "slice_rows",
         "mean",
         "row_norm",
+        "fp32_weight_norm",
         "layer768",
         "rope",
         "softmax",
@@ -228,6 +229,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         bf16_rf_bias: gemm == Some("bf16bias"),
         reference,
         welford: std::env::var("IRO_CUDA_WELFORD").ok().map(|v| v == "1"),
+        weight_norm: std::env::var("IRO_CUDA_WEIGHT_NORM").as_deref() == Ok("1"),
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
@@ -354,6 +356,7 @@ struct Cuda {
     reference_flash: bool,
     gate_kernel: &'static str,
     welford: Option<bool>,
+    weight_norm: bool,
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
@@ -1891,19 +1894,32 @@ impl Cuda {
                 let x = self.fp(a, len)?;
                 let y = self.fp(out, len)?;
                 let g = self.fp(b, rows)?;
-                launch!(
-                    self,
-                    "row_norm",
-                    size(&[rows, 32])?,
-                    y,
-                    x,
-                    g,
-                    rows as u32,
-                    d as u32,
-                    1u32,
-                    2u32,
-                    0u32
-                );
+                ensure!(out != b, "weight norm output overlaps gain");
+                if self.weight_norm {
+                    launch!(
+                        self,
+                        "fp32_weight_norm",
+                        size(&[rows, 256])?,
+                        y,
+                        x,
+                        g,
+                        d as u32
+                    );
+                } else {
+                    launch!(
+                        self,
+                        "row_norm",
+                        size(&[rows, 32])?,
+                        y,
+                        x,
+                        g,
+                        rows as u32,
+                        d as u32,
+                        1u32,
+                        2u32,
+                        0u32
+                    );
+                }
             }
             Op::Rope {
                 rows,

@@ -195,6 +195,33 @@ KERNEL row_norm(float *y, const float *x, const float *w, int rows, int d, int g
     }
 }
 
+// Follow ATen WeightNorm.cu first-dimension FP32 order. Each lane of
+// warp 0 reduces eight partial rows, combining strides 128, 64 and 32
+// before the warp sum. All threads consume one shared reciprocal norm.
+KERNEL fp32_weight_norm(float *y,const float *v,const float *g,int d) {
+    __shared__ float partial[256];
+    int tid=threadIdx.x, row=blockIdx.x;
+    v+=row*d;
+    y+=row*d;
+    float sum=0.f;
+    for(int j=tid;j<d;j+=256) sum=__fmaf_rn(v[j],v[j],sum);
+    partial[tid]=sum;
+    __syncthreads();
+    if(tid<32) {
+        float u[4];
+        #pragma unroll
+        for(int j=0;j<4;j++) u[j]=partial[tid+32*j]+partial[tid+32*j+128];
+        sum=(u[0]+u[2])+(u[1]+u[3]);
+        #pragma unroll
+        for(int distance=16;distance>0;distance/=2)
+            sum+=__shfl_down_sync(0xffffffff,sum,distance);
+        if(tid==0) partial[0]=__fdiv_rn(1.f,__fsqrt_rn(sum));
+    }
+    __syncthreads();
+    float inv=partial[0], gain=g[row];
+    for(int j=tid;j<d;j+=256) y[j]=__fmul_rn(gain,v[j])*inv;
+}
+
 // [rows,1280], one warp per row. Keep the same ten float4 reductions
 // per lane as row_norm. Only the affine result is rounded to BF16.
 __device__ __forceinline__ float affine(float x, float inv, float scale, float shift) {
