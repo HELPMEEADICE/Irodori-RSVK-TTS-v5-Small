@@ -109,14 +109,15 @@ def verify(root):
 
 def seam_offsets(step, compact, window=0):
     """Match decode_tiles and tail_tiles, including the optional fixed TF32 window."""
-    if window and (window != 120 or step < 4096 or not compact):
+    if window and (window != 120 or step < 1024 or not compact):
         raise ValueError("invalid decoder_window, tile or compact_tail in runtime stats")
     if step == 0:
         return []
     if window:
         # Both halos are retained during decoding. Tail starts are relative
         # to the kept region, including a left-shifted final window.
-        block = min(step * 3 // 120, window - 16)
+        # Smaller tiles keep the 102-frame stride of the 4096 layout.
+        block = max(102, min(step * 3 // 120, window - 16))
     else:
         block = ((step + 119) // 120) * 3
         if 1500 <= block:

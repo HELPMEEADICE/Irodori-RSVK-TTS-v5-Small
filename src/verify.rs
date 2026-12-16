@@ -73,6 +73,43 @@ fn decode_seams() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires real models and CUDA SM80+"]
+fn tf32_smaller_tiles() -> Result<()> {
+    let root = std::path::PathBuf::from(std::env::var("IRODORI_MODELS")?);
+    let mut d = device::Device::open(backend("cuda", 0)?, &root, true, 6144, None)?;
+    d.configure_decoder(true)?;
+    let mut failures = Vec::new();
+    for frames in [50, 120, 121, 208, 449, 1500] {
+        let z = d.normal(frames, 32, 531, 0)?;
+        let full = d.read(&d.decode(&z, 4096)?)?;
+        for tile in [1024, 2048] {
+            let test = d.read(&d.decode(&z, tile)?)?;
+            ensure!(
+                full.len() == frames * 1920 && test.len() == full.len(),
+                "short decode"
+            );
+            let mut peak = 0f32;
+            let mut error = 0f64;
+            let mut signal = 0f64;
+            for (&x, y) in full.iter().zip(test) {
+                let delta = x - y;
+                peak = peak.max(delta.abs());
+                error += (delta as f64).powi(2);
+                signal += (x as f64).powi(2);
+            }
+            let snr = 10. * (signal / error).log10();
+            eprintln!("frames={frames} tile={tile} max={peak:e} snr={snr:.2}");
+            if !(peak < 1e-4 && snr > 95.) {
+                failures.push((frames, tile));
+            }
+        }
+    }
+    ensure!(failures.is_empty(), "TF32 tile deviation {failures:?}");
+    Ok(())
+}
+
 fn decode_seams_for(bf16: bool, failures: &mut Vec<(bool, usize)>) -> Result<()> {
     use std::path::PathBuf;
     let root = PathBuf::from(std::env::var("IRODORI_MODELS")?);

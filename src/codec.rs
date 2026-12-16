@@ -199,7 +199,9 @@ impl Device {
         // Stage 2 dilated residuals need 39 rows and tail tiles need 16.
         // Keep 64 on either interior edge. Cropping after transposed
         // convolution retains its full context and the true signal ends.
-        let (left, right) = if std::env::var("IRO_TRIM_STAGE2").as_deref() == Ok("1") {
+        let (left, right) = if self.decoder_window(step) == 0
+            && std::env::var("IRO_TRIM_STAGE2").as_deref() == Ok("1")
+        {
             (
                 (skip * 120).saturating_sub(64),
                 ((z.rows - skip - keep) * 120).saturating_sub(64),
@@ -213,9 +215,18 @@ impl Device {
         }
         let output = self.empty(keep * 1920, 1)?;
         let mut offset = 0;
-        for (left, width, crop, n) in tail_tiles(x.rows, step, skip * 120 - left, keep * 120)? {
-            let audio = self.decode_tail(self.range(&x, left, width)?)?;
-            self.copy(&output, &audio, crop, offset, n)?;
+        for (first, width, crop, n) in tail_tiles(x.rows, step, skip * 120 - left, keep * 120)? {
+            // Keep the requested output stride. Below 2^21 elements the
+            // fused residual dispatch changes, so extend the real input
+            // context (1536 elements per row) and crop the extra samples.
+            let width = if self.decoder_window(step) > 0 {
+                width.max(1408).min(x.rows)
+            } else {
+                width
+            };
+            let start = first.min(x.rows - width);
+            let audio = self.decode_tail(self.range(&x, start, width)?)?;
+            self.copy(&output, &audio, crop + (first - start) * 16, offset, n)?;
             offset += n;
         }
         Ok(output)
@@ -225,7 +236,7 @@ impl Device {
     }
     pub(crate) fn decoder_window(&self, step: usize) -> usize {
         if self.decoder_math() == "tf32"
-            && step >= 4096
+            && step >= 1024
             && self.compact_tail(step)
             && std::env::var("IRO_TF32_WINDOW").as_deref() != Ok("0")
         {
@@ -253,11 +264,11 @@ impl Device {
         if z.rows <= block {
             return self.decode_part(z, step, 0, z.rows);
         }
-        // Do not upsample the discarded eight-frame halo. Align the useful
-        // interval to at most three tiles while retaining full upstream context.
+        // Skip upsampling the halo. Low-memory TF32 requests only shrink
+        // the tail tiles, so stage 2 still sees the same row count.
         let compact = self.compact_tail(step);
         let block = if width > 0 {
-            (step * 3 / 120).min(width - 16)
+            (step * 3 / 120).clamp(102, width - 16)
         } else if compact {
             step * 3 / 120
         } else {

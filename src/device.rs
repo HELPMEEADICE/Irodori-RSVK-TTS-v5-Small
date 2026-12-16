@@ -333,7 +333,7 @@ impl Device {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {
                 Ok(value) => value == "1",
-                Err(_) => self.pool.borrow().backend.prefer_compact_tail(),
+                Err(_) => self.decoder_tf32 || self.pool.borrow().backend.prefer_compact_tail(),
             }
     }
     pub fn fused_residual(&self) -> bool {

@@ -294,6 +294,10 @@ pub trait Backend {
     fn reference_schedule(&self) -> bool {
         false
     }
+    /// Support must include device capability and driver overrides.
+    fn supports_decoder_tf32(&self) -> bool {
+        false
+    }
     /// Change only the decoder's eligible FP32 matrix multiplications.
     /// Implementations must not change stored data or the RF math mode.
     fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {

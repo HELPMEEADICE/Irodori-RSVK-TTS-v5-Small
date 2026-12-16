@@ -809,12 +809,12 @@ impl Cuda {
         dilation: usize,
         snake: Option<[u64; 2]>,
     ) -> Result<bool> {
-        // For small tensors launch and filter reordering costs outweigh
-        // the savings. Keep the ordinary path for C=768 and small blocks.
-        if !self
-            .conv7
-            .unwrap_or(channels <= 384 && rows.saturating_mul(channels) >= 2 * 1024 * 1024)
-            || !matches!(channels, 96 | 192 | 384 | 768)
+        // A shorter tail tile must not swap the [tap,channel] reduction
+        // for im2col's [channel,tap] before subsequent TF32 roundings.
+        let tf32_tail = self.decoder_tf32 != DecoderTf32::Off && matches!(channels, 96 | 192);
+        if !self.conv7.unwrap_or(
+            tf32_tail || channels <= 384 && rows.saturating_mul(channels) >= 2 * 1024 * 1024,
+        ) || !matches!(channels, 96 | 192 | 384 | 768)
             || !matches!(dilation, 1 | 3 | 9)
         {
             return Ok(false);
@@ -1137,6 +1137,9 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn supports_decoder_tf32(&self) -> bool {
+        self.sm80 && std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() != Ok("0")
+    }
     fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             ensure!(
