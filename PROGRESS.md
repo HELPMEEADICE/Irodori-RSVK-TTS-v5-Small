@@ -109,3 +109,7 @@ daabfed 实现半精度乘法、单精度累加，512bba4 增加模式校验和�
 SM120 BF16 打包投影覆盖短句和带参考的三分支 60 秒输入，复用 MLP 缓冲区，长查询使用 matrix_k8。保留双端默认混合解码、严格精度选项和现有 API。双端开发包 rf8final 在 RTX 5080 Laptop 上测得带参考 60 秒 CUDA RF 1520.65 ms，旧 CUDA 1810.43 ms，Vulkan 1885.23 ms。七组暖请求 CUDA 的 RF 与总耗时均低于 Vulkan。冷启动未见稳定改善，见[完整对照](benchmarks/rf8-performance.csv)。
 
 格式、严格 Clippy、模型、双端构建、双端 GPU 算子与接缝、CUDA API 和生产回放通过。CUDA 12 组连续请求双哈希与旧版相同。c9f8fb7 将回收检查从 9 次扩展至 21 次，保留原序列前缀和原回收阈值。详见[数值验收](NUMERICAL_VALIDATION.md)。
+
+## Intel Raptor Lake 核显（5f85438）
+
+设备 1 的通用 Vulkan 路径新增分块 BF16 投影和按通道转置的七点卷积。2、10、60 秒热态耗时为 7.10、30.56、237.94 秒，相对 c770d31 提速 2.46、2.25、1.90 倍。详见[实测、复现与数值限制](benchmarks/intel-xe.md)及[完整计时和内存表](benchmarks/intel-xe.csv)。续写和三句的生产 WAV 与旧版相同，但相对 Python 仍超限。未启用原生 FP16 实验。
