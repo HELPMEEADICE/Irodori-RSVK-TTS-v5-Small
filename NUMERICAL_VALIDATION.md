@@ -160,3 +160,10 @@ RTX 5080 Laptop，Release 双端包 v4final。原模型、40 步、48 kHz，Vulk
 [追加诊断](benchmarks/vae6-cross.csv)对相同 5、60 秒带参考输入记录噪声、RF 步和潜变量。两端 noise 与 step_0 一致，各后端内部切换严格和混合模式时 latent 均逐位一致，未注入的追踪与生产 WAV 相同。跨端在 step_1 已有差异。60 秒 step_20 和最终 latent 相对 L2 达 0.15132 和 0.23913，超过沿用的 0.10 警戒线。两端严格解码的生产 WAV 直接对齐仅 3.64 dB，两端混合也为 3.64 dB。该额外场景不能宣称跨端数值一致。原 Python Golden 集合仍通过。尚未定位参考编码或 RF 内部的首个偏差算子。
 
 仅注入严格 CUDA 的 latent.f32，保留各端完整 40 步，日志确认注入 125×32 或 1500×32。表中 injected_cuda_latent 为 True 的轨迹误差是覆盖前的计算值，WAV 则使用覆盖后的输入。此时 60 秒两端严格解码 SNR 为 97.19 dB，两端混合 68.27 dB，5 秒分别为 99.90 和 73.67 dB。由此可将大的跨端波形偏差定位到 VAE 解码前。注入仅用于诊断。
+
+## 双端默认策略验收（e9579c1）
+
+RTX 5080 Laptop、双端 Release vae7auto，BF16 主模型、外部固定噪声、40 步、48 kHz、不剪尾。用 tools/golden/decoder_modes.py 验证[18 项选择与覆盖](benchmarks/vae7-modes.csv)。双端默认、显式混合、auto 覆盖严格配置以及缺配置文件时的 2 秒 WAV 逐位一致。双端混合、双端严格和 CUDA TF32 的 WAV 均复现 vae6final 对应模式。禁用 Vulkan 参考调度时自动选 FP32，这一项同时改变 RF 调度，单独记录。CUDA 驱动禁用 TF32 时沿用严格自动策略。本次未使用其他型号 GPU。
+
+两端默认模式分别通过独立 PATH 包冒烟、实际试听、16 项 HTTP / WebSocket 任务、请求矩阵和 IPC 退出。回收开关各 9 次变长请求，CUDA 实际回收 3 次，Vulkan 35 次。两端各自 FP32 与 PCM 双哈希与此前显式混合模式完全相同（CUDA vae6、Vulkan vae5）。
+默认模式复用 2 秒 BF16 Golden，CUDA 与 Vulkan 各 192 对、零错误，包含生产回放。双端额外混合接缝各 10 组均为零差。

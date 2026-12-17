@@ -50,7 +50,7 @@ $meta.references.bf16
 
 ### CUDA 和 Vulkan BF16 主模型的实验解码验证
 
-只在开发验证进程中按后端设置 `IRO_GOLDEN_CUDA_FP16=1` 或 `IRO_GOLDEN_VULKAN_FP16=1`。CUDA 实验与 `IRO_CUDA_TF32=1` 互斥。验证脚本只给对应后端的 BF16 合成命令添加 `--decoder-math fp16_acc32`，追踪和生产回放均要求报告 `codec=fp32`、`codec_math=fp16_acc32`、`decoder_tf32_scope=off`。FP32 主模型和 Python 参考捕获保持原配置。混合套件以 run.json 的 case_codec_math 为逐项请求记录。未指定实验模式时，CUDA 仍按原策略选择 TF32 或 FP32，Vulkan 默认严格 FP32。
+只在开发验证进程中按后端设置 `IRO_GOLDEN_CUDA_FP16=1` 或 `IRO_GOLDEN_VULKAN_FP16=1`。CUDA 实验与 `IRO_CUDA_TF32=1` 互斥。验证脚本只给对应后端的 BF16 合成命令添加 `--decoder-math fp16_acc32`，追踪和生产回放均要求报告 `codec=fp32`、`codec_math=fp16_acc32`、`decoder_tf32_scope=off`。FP32 主模型和 Python 参考捕获保持原配置。混合套件以 run.json 的 case_codec_math 为逐项请求记录。未指定时两端 auto 均优先使用混合解码。Vulkan 严格对照可设 IRO_GOLDEN_VULKAN_FP16=0。
 
 ~~~powershell
 $env:IRO_GOLDEN_VULKAN_FP16 = '1'
@@ -514,7 +514,7 @@ foreach ($b in 'cuda','vulkan') {
 
 ### DACVAE 严格 FP32 与 TF32 同输入对照
 
-`codec=fp32` 表示张量存储类型，`codec_math` 表示实际解码运算策略。没有设置 `IRO_CUDA_TF32` 时，验证器记录 CUDA 请求策略为 `auto`，按运行时报告的 `decoder_tf32_supported` 核验实际模式。早期程序缺少能力字段时，读取实际 `codec_math`，两字段均缺失的旧记录按严格 FP32 处理。需要固定模式时，用 `--variant tf32:IRO_CUDA_TF32=1` 或 `--variant strict:IRO_CUDA_TF32=0`。对 `suite.py` 使用同名环境变量。请求 TF32 时必须明确收到 `codec_math=tf32`。Vulkan 默认严格 FP32。生产与追踪模式必须一致。`replay.py` 逐位回放时锁定旧基线的实际模式，显式设置冲突时拒绝执行。
+`codec=fp32` 表示张量存储类型，`codec_math` 表示实际解码运算策略。双端默认记录请求策略为 `auto`，按运行时报告的 `decoder_fp16_ready` 和 `decoder_tf32_supported` 核验实际模式。早期程序缺少能力字段时，读取实际 `codec_math`，两字段均缺失的旧记录按严格 FP32 处理。需要固定模式时，用 `--variant tf32:IRO_CUDA_TF32=1` 或 `--variant strict:IRO_CUDA_TF32=0`。对 `suite.py` 使用同名环境变量。请求 TF32 时必须明确收到 `codec_math=tf32`。生产与追踪模式必须一致。`replay.py` 逐位回放时锁定旧基线的实际模式，显式设置冲突时拒绝执行。
 
 各解码模式沿用相同的 BF16 或 FP32 主模型验收阈值。FP32 主模型使用 TF32 解码时，仍按 FP32 的严格门槛记录每项失败。Python 原始套件及 60 秒 Golden 继续禁用 cuBLAS 和 cuDNN 的 TF32。`decoder_tf32_scope` 记录允许使用 TF32 的算子范围，生产和追踪必须一致。离线汇总对未报告该字段的早期版本留空。重放历史 TF32 测试时优先沿用旧 stats 的范围，其次看旧 `IRO_CUDA_TF32_OPS` 开关，两者均缺失时沿用旧实现的 `all`。如本机配置文件强制关闭 TF32，回归时请一并指定 `IRO_CUDA_TF32=0`，使配置和预期相符。
 

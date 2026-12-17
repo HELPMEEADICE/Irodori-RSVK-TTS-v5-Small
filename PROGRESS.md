@@ -97,3 +97,9 @@ daabfed 实现半精度乘法、单精度累加，512bba4 增加模式校验和�
 - RTX 5080 Laptop 带参考 60 秒同噪声，对 TF32 两轮解码加速 1.32–1.35 倍，总耗时下降 1.1%–2.4%。Vulkan 混合解码仍更快。见[分档记录](benchmarks/vae6-performance.csv)和[倒序复测](benchmarks/vae6-reverse.csv)。
 - 格式、Clippy、模型检查、双端 Release、GPU、双端接缝、Golden、三句、续写、生产回放、回收、API 和抽听完成。见[逐层记录](benchmarks/vae6-layers.csv)和[音频对照](benchmarks/vae6-audio.csv)。后续优先考察七点卷积读写及带参考的 RF 耗时。
 - 额外带参考的 60 秒跨端检查在 RF 阶段超出 0.10 警戒线，两端严格模式也存在。固定同一潜变量后两端混合解码 SNR 68.27 dB。详见 NUMERICAL_VALIDATION.md。
+
+## 双端默认混合解码（e9579c1）
+
+本条更新前述历史默认策略。用户已授权 CUDA 和 Vulkan 在 BF16 主模型下按能力默认使用 fp16_acc32。保持 model.decoder_math 为 auto 即可。显式要求严格解码请传 --decoder-math fp32。CUDA 混合不可用时优先 TF32，Vulkan 混合不可用时选 FP32。旧配置和 CUDA 环境变量的显式覆盖继续生效。
+
+双端开发包 vae7auto，实卡 RTX 5080 Laptop。格式、Clippy、模型、GPU、双端混合接缝、独立 PATH、API、回收和默认模式 Golden 回放通过。见[选择矩阵](benchmarks/vae7-modes.csv)。此轮只改变选择策略，没有重新计时。

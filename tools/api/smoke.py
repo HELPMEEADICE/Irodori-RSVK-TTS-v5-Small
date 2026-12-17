@@ -49,7 +49,10 @@ try:
             assert health["backend"] == args.backend
             expected = args.decoder_math or "auto"
             if expected == "auto":
-                expected = "tf32" if args.backend == "cuda" and health.get("decoder_tf32_supported") else "fp32"
+                if health.get("decoder_fp16_ready"):
+                    expected = "fp16_acc32"
+                else:
+                    expected = "tf32" if args.backend == "cuda" and health.get("decoder_tf32_supported") else "fp32"
             assert health.get("codec_math", "fp32") == expected
             if expected == "fp16_acc32":
                 assert health["decoder_tf32_scope"] == "off"

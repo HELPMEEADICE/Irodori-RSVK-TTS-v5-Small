@@ -1,4 +1,4 @@
-"""Check decoder selection on a TF32-capable CUDA + Vulkan release host."""
+"""Check decoder selection on a mixed-capable CUDA + Vulkan release host."""
 import argparse
 import csv
 import hashlib
@@ -47,19 +47,25 @@ def main():
                     raise ValueError((name, info))
                 digest = hashlib.sha256(wav.read_bytes()).hexdigest()
                 for row in rows:
-                    if (row["backend"], row["mode"]) == (backend, mode) and row["wav_sha256"] != digest:
+                    if name != "vulkan_fallback" and (row["backend"], row["mode"]) == (backend, mode) and row["wav_sha256"] != digest:
                         raise ValueError(f"{name} differs from {row['case']}")
             rows.append(dict(case=name, backend=backend, mode=mode, scope=scope, wav_sha256=digest))
 
-        check("default", "tf32")
-        check("missing_key", "tf32", config=root / "absent.yaml")
+        for backend in ("cuda", "vulkan"):
+            check(backend + "_default", "fp16_acc32", backend=backend)
+            check(backend + "_explicit", "fp16_acc32", "--decoder-math", "fp16_acc32", backend=backend)
+            check(backend + "_auto", "fp16_acc32", "--decoder-math", "auto", config=strict, backend=backend)
+            check(backend + "_missing", "fp16_acc32", config=root / "absent.yaml", backend=backend)
+        check("env_strict", "fp32", IRO_CUDA_TF32="0")
+        check("env_tf32", "tf32", IRO_CUDA_TF32="1")
         check("strict_config", "fp32", config=strict)
         check("explicit_strict", "fp32", "--decoder-math", "fp32",
               IRO_CUDA_TF32="1", IRO_CUDA_TF32_OPS="invalid")
         check("explicit_tf32", "tf32", "--decoder-math", "tf32", IRO_CUDA_TF32="0")
         check("driver_disabled", "fp32", NVIDIA_TF32_OVERRIDE="0")
         check("disabled_force", "reject", "--decoder-math", "tf32", NVIDIA_TF32_OVERRIDE="0")
-        check("vulkan", "fp32", backend="vulkan")
+        check("vulkan_strict", "fp32", "--decoder-math", "fp32", backend="vulkan")
+        check("vulkan_fallback", "fp32", backend="vulkan", IRO_VULKAN_RF="0")
         check("vulkan_force", "reject", "--decoder-math", "tf32", backend="vulkan")
     with args.out.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=rows[0], lineterminator="\n")

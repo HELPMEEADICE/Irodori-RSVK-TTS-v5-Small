@@ -7,13 +7,16 @@
 [![Vulkan](https://img.shields.io/badge/GPU-Vulkan-AC162C?logo=vulkan)](crates/vulkan/README.md)
 [![Audio](https://img.shields.io/badge/audio-48%20kHz-8A2BE2)](#推理选项)
 
-**默认解码**　`model.decoder_math` 默认是 `auto`。支持 TF32 的 NVIDIA CUDA 设备会自动使用 TF32 乘法，保留 FP32 累加和存储。Vulkan、较早 CUDA 设备和设置了 `NVIDIA_TF32_OVERRIDE=0` 的环境使用严格 FP32。旧配置若写了 `fp32` 会继续生效，改成 `auto` 即可启用自动选择。
+**默认解码**　保持 `model.decoder_math: auto`。使用默认 BF16 主模型时，CUDA 和 Vulkan 优先选择 `fp16_acc32`。VAE 部分卷积和投影使用 FP16 乘数、FP32 累加，编码器和 RF 的精度不变。与严格 FP32 解码有微小波形差异。见[性能实测](PERFORMANCE.md)和[同噪声对照](NUMERICAL_VALIDATION.md)。
 
-**切换方式**　给合成、服务或基准命令加 `--decoder-math fp32` 可恢复严格解码，加 `--decoder-math auto` 可覆盖旧配置。显式 `--decoder-math tf32` 在不支持时返回错误。优先顺序为命令行、CUDA 环境变量 `IRO_CUDA_TF32=0/1`、配置文件。通过启动日志、`/healthz` 或推理统计的 `codec_math` 和 `decoder_tf32_scope` 核查实际选择。主模型 BF16 允许全部适用的解码卷积使用 TF32，主模型 FP32 只对后两级残差卷积启用。若要两者都用严格 FP32，请同时指定 `--dtype fp32 --decoder-math fp32`。
+| 后端 | 混合解码条件 | 自动选择时不满足条件 |
+|---|---|---|
+| CUDA | SM 12.0，cuBLASLt 通过 HMMA、FP16 输入、FP32 累加和布局检查 | 支持 TF32 时选 TF32，否则 FP32 |
+| Vulkan | 已验证的 RTX 5080 Laptop 参考调度，支持 FP16 协作矩阵并成功创建管线 | FP32 |
 
-**CUDA 混合解码（实验）**　使用 `--backend cuda --dtype bf16 --decoder-math fp16_acc32` 或配置 `model.decoder_math: fp16_acc32`。仅启用 SM 12.0，要求 cuBLASLt 通过 HMMA、FP16 输入、FP32 累加和矩阵布局检查。默认仍按能力启用 TF32。严格对照请显式指定 `--decoder-math fp32`。见[同噪声实测](PERFORMANCE.md)。
+**切换方式**　已有配置显式写入的 `fp32` 或 `tf32` 继续生效。改回 `auto` 或传 `--decoder-math auto` 即可自动选择。显式 `--decoder-math fp16_acc32` 或 `--decoder-math tf32` 在不支持时返回错误。需要严格解码时使用 `--decoder-math fp32`，需要主模型也为 FP32 时再加 `--dtype fp32`。
 
-**Vulkan 混合解码（实验）**　使用 `--backend vulkan --dtype bf16 --decoder-math fp16_acc32`，也可以将 `model.decoder_math` 设为 `fp16_acc32`。仅在已验证的 RTX 5080 Laptop 参考调度且驱动支持 FP16 协作矩阵时可用。不支持时显式报错。仅改变 VAE 解码中部分卷积的乘法精度，FP32 累加，音频可能与严格解码有细微差异。Vulkan 的 `auto` 仍为严格 FP32。见[性能](PERFORMANCE.md)和[同噪声对照](NUMERICAL_VALIDATION.md)。
+命令行优先于 CUDA 环境变量 `IRO_CUDA_TF32=0/1`（强制 FP32 / TF32），后者优先于配置文件。CUDA 在 `NVIDIA_TF32_OVERRIDE=0` 时沿用严格 FP32 自动策略。通过启动日志、`/healthz` 和推理统计的 `codec_math` 核实实际选择。混合解码时 `decoder_tf32_scope=off`，`codec=fp32` 仍表示存储类型。
 
 **第二阶段实测**　Windows x64、RTX 5080 Laptop、BF16、40 步、48 kHz、不剪尾，固定 60 秒长句，预热 3 次测 10 次，计至完整波形回读。[发行代码 `01420b1`](benchmarks/phase2-tf32-auto.csv) 的 CUDA 自动 TF32 中位 1.475 秒，Vulkan 严格 FP32 中位 2.952 秒。此前严格 FP32 解码版 `9109bdc` 的 CUDA 为 1.766 秒。TF32 对照 Python 同噪声长句的 PCM SNR 为 66.88 dB，存在可测的波形差异。见[性能与显存](PROFILING.md)、[优化记录](OPTIMIZATION.md)和[同噪声验证](NUMERICAL_VALIDATION.md)。
 

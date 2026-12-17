@@ -4,7 +4,7 @@
 
 ## 解码乘法精度
 
-默认 `--decoder-math auto` 在 SM80 及更新 CUDA 设备上允许 TF32。旧架构或设置 `NVIDIA_TF32_OVERRIDE=0` 时自动使用严格 FP32，此时显式请求 `--decoder-math tf32` 会报错。`--decoder-math fp32` 保持原严格路径。命令行优先于 `IRO_CUDA_TF32=0/1`，后者优先于配置中的 `model.decoder_math`。
+默认 `--decoder-math auto` 在 SM 12.0 且 BF16 主模型、cuBLASLt 混合计划可用时优先使用 FP16 乘数与 FP32 累加。其余 SM80 及更新 CUDA 设备沿用 TF32。旧架构或设置 `NVIDIA_TF32_OVERRIDE=0` 时自动使用严格 FP32，此时显式请求 `--decoder-math tf32` 会报错。`--decoder-math fp32` 保持原严格路径。命令行优先于 `IRO_CUDA_TF32=0/1`，后者优先于配置中的 `model.decoder_math`。
 
 解码期内，每次符合范围的 GEMM 单独请求 [cuBLAS 13.3 的 CUBLAS_COMPUTE_32F_FAST_TF32](https://docs.nvidia.com/cuda/archive/13.3.0/cublas/index.html)。库可按形状选择 TF32 乘法，输入、输出及累加保持 FP32。切换时作废旧图，不改句柄全局模式。编码器、RF、Snake、偏置、残差加法及专用末端单声道卷积保留原精度。
 

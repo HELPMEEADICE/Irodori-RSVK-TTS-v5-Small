@@ -64,7 +64,7 @@ def requested_math(env, backend, dtype=None):
                 raise ValueError("conflicting CUDA decoder modes")
             return "fp16_acc32"
     if backend == "vulkan":
-        return "fp32"
+        return "fp32" if env.get(FP16_FLAGS[backend]) == "0" else "auto"
     flag = env.get("IRO_CUDA_TF32")
     if flag is None:
         return "auto"
@@ -74,7 +74,7 @@ def requested_math(env, backend, dtype=None):
 
 
 def decoder_args(mode):
-    return ["--decoder-math", mode] if mode == "fp16_acc32" else []
+    return [] if mode == "auto" else ["--decoder-math", mode]
 
 
 def codec_math(stats, expected=None):
@@ -90,7 +90,12 @@ def codec_math(stats, expected=None):
         raise ValueError("fp16_acc32 requires CUDA or Vulkan BF16 with TF32 off")
     if scope is not None and (not scope or (scope == "off") != (actual != "tf32")):
         raise ValueError("inconsistent decoder TF32 scope")
-    if expected == "auto":
+    ready = stats.get("decoder_fp16_ready", False)
+    if type(ready) is not bool or ready and stats.get("dtype") != "bf16":
+        raise ValueError("invalid decoder_fp16_ready")
+    if expected == "auto" and ready:
+        expected = "fp16_acc32"
+    elif expected == "auto":
         # Before capability reporting, the binary selected strict FP32
         # unless TF32 was requested. Use its recorded effective policy.
         expected = actual if supported is None else ("tf32" if backend == "cuda" and supported else "fp32")

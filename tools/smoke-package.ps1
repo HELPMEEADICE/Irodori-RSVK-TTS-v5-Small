@@ -20,7 +20,7 @@ param(
     [ValidateRange(0,65535)][int]$VulkanDevice = 0,
     [string]$OutputDirectory = "$PSScriptRoot\..\artifacts\package-smoke",
     [ValidateRange(1,3600)][int]$TimeoutSeconds = 180,
-    [ValidateSet('auto','fp32','tf32')][string]$DecoderMath,
+    [ValidateSet('auto','fp32','tf32','fp16_acc32')][string]$DecoderMath,
     [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$ReleaseId
 )
 Set-StrictMode -Version Latest
@@ -120,11 +120,12 @@ foreach ($build in $packages) {
         }
         $wav = Join-Path $out "$build-$api.wav"
         $cmd = "synthesize --backend $api --device $id --text $text --seed 42 --steps 40 --seconds 2 --no-trim --output `"$wav`""
-        $math=if($api -ne 'cuda'){'fp32'}elseif($DecoderMath){$DecoderMath.ToLowerInvariant()}else{'auto'}
+        $math=if($api -ne 'cuda' -and $DecoderMath -eq 'tf32'){'fp32'}elseif($DecoderMath){$DecoderMath.ToLowerInvariant()}else{'auto'}
         if($DecoderMath){$cmd+=" --decoder-math $math"}
         $result = Invoke-ReleaseCommand $dir $cmd
         if ($math -eq 'auto') {
-            $math=if($result.PSObject.Properties['decoder_tf32_supported'] -and $result.decoder_tf32_supported){'tf32'}else{'fp32'}
+            $math=if($result.PSObject.Properties['decoder_fp16_ready'] -and $result.decoder_fp16_ready){'fp16_acc32'}
+                  elseif($result.PSObject.Properties['decoder_tf32_supported'] -and $result.decoder_tf32_supported){'tf32'}else{'fp32'}
         }
         $actual=if($result.PSObject.Properties['codec_math']){$result.codec_math}else{'fp32'}
         if ($actual -ne $math -or $result.status -ne 'ok' -or $result.backend -ne $api -or $result.device -ne $id -or
