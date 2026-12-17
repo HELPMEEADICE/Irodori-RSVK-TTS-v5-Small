@@ -270,9 +270,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
-            Ok("2") => "matrix_k8",
-            Ok("1") => "prefetch_k8",
-            _ => "gated_k8",
+            Ok("2") => Some("matrix_k8"),
+            Ok("1") => Some("prefetch_k8"),
+            Ok(_) => Some("gated_k8"),
+            Err(_) => None,
         },
         flash: match flash.as_deref() {
             Ok("1") => Some("flash64"),
@@ -475,7 +476,7 @@ struct Cuda {
     bf16_rf_bias: bool,
     reference: bool,
     reference_flash: bool,
-    gate_kernel: &'static str,
+    gate_kernel: Option<&'static str>,
     welford: Option<bool>,
     weight_norm: bool,
     legacy_gelu: bool,
@@ -693,7 +694,11 @@ impl Cuda {
             shared_mem_bytes: 0,
         };
         let name = if gate.is_some() {
-            self.gate_kernel
+            self.gate_kernel.unwrap_or(if rows >= 1024 {
+                "matrix_k8"
+            } else {
+                "gated_k8"
+            })
         } else {
             "joint_k8"
         };
@@ -713,6 +718,20 @@ impl Cuda {
         });
         Ok(())
     }
+    fn projection_prefix(rows: usize) -> usize {
+        if rows <= 288 {
+            lt::DIT_WORKSPACE
+        } else {
+            0
+        }
+    }
+    fn projection_workspace(&mut self, rows: usize, bytes: usize) -> Result<(u64, u64)> {
+        // Preserve the short DiT split-K reductions. The workspace prefix
+        // is disjoint from the packed inputs and outputs during replay.
+        let prefix = Self::projection_prefix(rows);
+        let base = self.workspace(bytes + prefix)?;
+        Ok((base + prefix as u64, base))
+    }
     fn run_qkv(&mut self, op: &PackedAttention) -> Result<()> {
         const D: usize = 1280;
         self.stream.context().bind_to_thread()?;
@@ -730,7 +749,7 @@ impl Cuda {
         // SDPA branch in the same slot. All addresses are 256B aligned.
         self.packed = None;
         let scratch = (4 * m + m.max(rows + 2 * op.max_keys)) * D * 2;
-        let base = self.workspace(scratch)?;
+        let (base, work) = self.projection_workspace(m, scratch)?;
         let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
         if let Some(p) = &mut self.profile {
             p.tag("PackedQkv", [m, D, D]);
@@ -738,7 +757,7 @@ impl Cuda {
         launch!(self, "pack16", len, pq, x, len as u32, 0u32);
         for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
             let w = self.ptr(id, 2 * D * D)?;
-            self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst)?;
+            self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
         }
         let pk = pq + rows as u64 * row_bytes;
         let pv = pk + op.max_keys as u64 * row_bytes;
@@ -796,24 +815,18 @@ impl Cuda {
         let input = self.fp(x, len)?;
         let [w1, w3, w2] = weights.map(|id| self.ptr(id, 2 * D * H));
         let (w1, w3, w2) = (w1?, w3?, w2?);
-        // X / Y alias the first slot. SwiGLU overwrites the gate, after
-        // which the second projection input is no longer used. At 3000
-        // rows all three slots together fit the existing 64 MiB capacity.
-        let slot = (2 * len).next_multiple_of(256);
+        // Temporarily pack X into the distinct FP32 output. Once SwiGLU
+        // consumes up, reuse that slot for the BF16 down projection. Both
+        // hidden slots together fit 64 MiB even for three 1500-row branches.
         let branch = (2 * hidden).next_multiple_of(256);
         self.packed = None;
-        let xy = self.workspace(slot + 2 * branch)?;
-        let gate = xy + slot as u64;
+        let (gate, work) = self.projection_workspace(rows, 2 * branch)?;
         let up = gate + branch as u64;
         if let Some(p) = &mut self.profile {
             p.tag("PackedMLP", [rows, H, D]);
         }
-        launch!(self, "pack16", len, xy, input, len as u32, 0u32);
-        for (n, k, w, src, dst) in [
-            (H, D, w1, xy, gate),
-            (H, D, w3, xy, up),
-            (D, H, w2, gate, xy),
-        ] {
+        launch!(self, "pack16", len, y, input, len as u32, 0u32);
+        for (n, k, w, src, dst) in [(H, D, w1, y, gate), (H, D, w3, y, up), (D, H, w2, gate, up)] {
             if n == D {
                 launch!(
                     self,
@@ -830,9 +843,10 @@ impl Cuda {
                 w,
                 src,
                 dst,
+                work,
             )?;
         }
-        launch!(self, "expand_bf16", len, y, xy, 0u64, len as u32, D as u32);
+        launch!(self, "expand_bf16", len, y, up, 0u64, len as u32, D as u32);
         Ok(())
     }
     fn packed_projection(
@@ -842,7 +856,25 @@ impl Cuda {
         w: u64,
         src: u64,
         dst: u64,
+        work: u64,
     ) -> Result<()> {
+        if Self::projection_prefix(rows) != 0 {
+            if let Some(lt) = self.velocity.as_mut().filter(|v| v.dit(rows, n, k)) {
+                measure!(self, "packed_dit", Call::Blas, unsafe {
+                    lt.run(
+                        &self.stream,
+                        [rows, n, k],
+                        w,
+                        src,
+                        dst,
+                        0,
+                        work,
+                        lt::DIT_WORKSPACE,
+                    )?;
+                });
+                return Ok(());
+            }
+        }
         measure!(self, name, Call::Blas, unsafe {
             cublas::result::gemm_ex(
                 *self.blas.handle(),
@@ -1524,6 +1556,15 @@ impl Backend for Cuda {
     fn reference_schedule(&self) -> bool {
         self.reference && self.mixed && !self.fp16
     }
+    fn packed_mlp_min_rows(&self) -> usize {
+        1
+    }
+    fn packed_mlp_max_rows(&self) -> usize {
+        4500
+    }
+    fn prefer_short_mlp(&self) -> bool {
+        true
+    }
     fn prefer_packed_mlp(&self) -> bool {
         self.sm120
             && self.mixed
@@ -1536,7 +1577,7 @@ impl Backend for Cuda {
             && self.mixed
             && !self.fp16
             && self.bf16_output
-            && (1024..=3000).contains(&rows))
+            && (1..=4500).contains(&rows))
         {
             return Ok(false);
         }
@@ -1694,7 +1735,7 @@ impl Backend for Cuda {
         rows: usize,
         start: usize,
     ) -> Result<bool> {
-        if !self.prefer_packed_attention() || !(1024..=3000).contains(&rows) {
+        if !self.prefer_packed_attention() || !(1..=4500).contains(&rows) {
             return Ok(false);
         }
         ensure!(
@@ -1715,8 +1756,8 @@ impl Backend for Cuda {
             }
             max_keys = max_keys.max(keys);
         }
-        const LIMIT: usize = (64 << 20) / (2 * 1280);
-        if max_keys > LIMIT || 4 * rows + rows.max(branch + 2 * max_keys) > LIMIT {
+        let limit = ((64 << 20) - Self::projection_prefix(rows)) / (2 * 1280);
+        if max_keys > limit || 4 * rows + rows.max(branch + 2 * max_keys) > limit {
             return Ok(false);
         }
         let op = PackedAttention {

@@ -46,7 +46,11 @@ fn packed_mlp() -> Result<()> {
     g.free(src)?;
     g.free(raw)?;
     let [w1, w3, w2] = ids;
-    for m in if profile { [1500, 3000] } else { [1024, 1025] } {
+    for m in if profile {
+        [1500, 3000, 4500, 375, 75, 150, 225, 288, 50, 100]
+    } else {
+        [1024, 1025, 289, 4500, 75, 125, 225, 288, 1, 3001]
+    } {
         let x = input(g, m * D)?;
         let y = g.alloc(m * D * 4)?;
         let ref_y = g.alloc(m * D * 4)?;

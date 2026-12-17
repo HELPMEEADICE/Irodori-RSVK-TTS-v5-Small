@@ -39,7 +39,19 @@ fn packed_qkv() -> Result<()> {
     weights[5] = tensor(g, 1, &mut seed)?;
     // Include both a complete 64-key tail and partially filled final
     // tiles. IRO_CUDA_PREFETCH=1 compares cp.async against joint_k8.
-    for (m, branches, start) in [(1024, 2, 0), (1026, 3, 31), (1500, 1, 0), (3000, 2, 0)] {
+    for (m, branches, start) in [
+        (1, 1, 0),
+        (1024, 2, 0),
+        (1026, 3, 31),
+        (1500, 1, 0),
+        (3000, 2, 0),
+        (291, 3, 0),
+        (225, 3, 0),
+        (50, 1, 0),
+        (288, 3, 0),
+        (3001, 1, 0),
+        (4500, 3, 0),
+    ] {
         let rows = m / branches;
         let len = m * D;
         let x = tensor(g, m, &mut seed)?;
