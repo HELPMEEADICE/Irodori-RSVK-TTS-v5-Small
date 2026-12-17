@@ -103,3 +103,9 @@ daabfed 实现半精度乘法、单精度累加，512bba4 增加模式校验和�
 本条更新前述历史默认策略。用户已授权 CUDA 和 Vulkan 在 BF16 主模型下按能力默认使用 fp16_acc32。保持 model.decoder_math 为 auto 即可。显式要求严格解码请传 --decoder-math fp32。CUDA 混合不可用时优先 TF32，Vulkan 混合不可用时选 FP32。旧配置和 CUDA 环境变量的显式覆盖继续生效。
 
 双端开发包 vae7auto，实卡 RTX 5080 Laptop。格式、Clippy、模型、GPU、双端混合接缝、独立 PATH、API、回收和默认模式 Golden 回放通过。见[选择矩阵](benchmarks/vae7-modes.csv)。此轮只改变选择策略，没有重新计时。
+
+## RF8 默认 CUDA 采样优化（2577e08）
+
+SM120 BF16 打包投影覆盖短句和带参考的三分支 60 秒输入，复用 MLP 缓冲区，长查询使用 matrix_k8。保留双端默认混合解码、严格精度选项和现有 API。双端开发包 rf8final 在 RTX 5080 Laptop 上测得带参考 60 秒 CUDA RF 1520.65 ms，旧 CUDA 1810.43 ms，Vulkan 1885.23 ms。七组暖请求 CUDA 的 RF 与总耗时均低于 Vulkan。冷启动未见稳定改善，见[完整对照](benchmarks/rf8-performance.csv)。
+
+格式、严格 Clippy、模型、双端构建、双端 GPU 算子与接缝、CUDA API 和生产回放通过。CUDA 12 组连续请求双哈希与旧版相同。c9f8fb7 将回收检查从 9 次扩展至 21 次，保留原序列前缀和原回收阈值。详见[数值验收](NUMERICAL_VALIDATION.md)。

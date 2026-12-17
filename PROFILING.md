@@ -246,3 +246,18 @@ C 中 96、192、384、768 通道权重打包均值分别为 6.69、8.52、13.94
 RTX 5080 Laptop SM 12.0，CUDA 13.3，Nsight Systems 2026.1.3。对 vae6final 的 5 秒独立诊断采集 CUDA graph 节点和内核，在 SQLite 中按首次 conv7_input_half 的开始时间截取其后所有 Kernel2 的 demangledName。300 次 cutlass_80_tensorop_s16816gemm_f16_64x64_32x6_tn_align8，1 次 cutlass_80_simt_sgemm_128x32_8x5_tn_align1。前者与 cuBLASLt 运行时数值标志 0x010202 和 64×64、32×6 的计划一致，后者对应下一窗口保留单精度的量化器投影。独立诊断原始文件为 artifacts/vae6/dispatch.sqlite。
 
 60 秒候选 D 的 CUDA 事件报告中，七点卷积 2520 次 Lt 调用，360 次相位输入打包，360 次偏置、Snake 与点卷积乘数打包，360 次点卷积及残差相加。另有 135 次混合投影和 15 次普通单精度矩阵乘法。后端工作区峰值 64 MiB。七点卷积 Lt 调用累计约 152 ms，是主要混合解码热点。事件含冷启动和插桩开销，不用于正式速度比较。
+
+## RF8 图内核取证（2577e08）
+
+Nsight Systems 使用 --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node。单次冷请求采用与正式 long 相同的 60 秒带参考输入。按导出 SQLite 的 CUPTI_ACTIVITY_KIND_KERNEL.graphId > 0 统计，仅计图内节点，排除图外初始化与解码。插桩时长不计入性能表。
+
+| 图内核 | bfa8d44 次数 | 2577e08 次数 |
+|---|---:|---:|
+| joint_k8 / gated_k8 / matrix_k8 | 648 / 228 / 0 | 0 / 0 / 876 |
+| joint_pack / qkv_pack | 648 / 228 | 0 / 876 |
+| packed_swiglu | 228 | 444 |
+| point | 1120 | 256 |
+| row_norm | 469 | 37 |
+| pack16 / expand_bf16 | 1659 / 2221 | 1443 / 925 |
+
+三类 CUTLASS BF16 TensorOp 主投影仍分别调用 1536、432、1140 次，另有 444 次 nvjet_sm120_tst_mma。此次减少了大矩阵投影间的格式转换和逐元素读写。新图中耗时居前的仍是 BF16 矩阵乘与 matrix_k8。不能用两次冷追踪的单核累计时间推断稳态加速比。

@@ -51,7 +51,7 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 ## 精度与优化
 
 - SM120 的 BF16 主模型默认启用参考采样路径，等价于联合启用 `IRO_CUDA_GEMM=bf16text`、`IRO_CUDA_FLASH=k8`、`IRO_CUDA_WELFORD=1`、`IRO_CUDA_GELU=legacy`、`IRO_CUDA_MLP=1`、`IRO_CUDA_JOINT=1`、`IRO_CUDA_ADALN=1` 和共享层的 `IRO_BF16_DT=1`、`IRO_BATCH_CFG=1`、`IRO_CFG_TABLE=1`。设置 `IRO_CUDA_RF=0` 恢复旧的默认采样选择。明确指定任一单项参数时以该项为准，包括设为 0。未指定 GEMM 且无法初始化 cuBLASLt 时回退到原 CUDA 采样路径。
-- 打包 MLP 在 1024 至 3000 行时复用 BF16 输入、门控分支和上投影三块工作区。3000 行需要 51840000 字节，计入既有工作区。先将 SiLU 舍入到 BF16，再将逐元素乘积舍入为 BF16，直接交给下投影。GPU 回放中复用相同地址。RTX 5080 Laptop 上 1500 和 3000 行独立测试分别由 1.0272、1.9982 ms 降至 0.8650、1.5436 ms，预热 5 次，50 次重放后同步取均值，常规执行和重放输出均逐位相同。
+- 打包 MLP 支持 1 至 4500 行。输入临时打包到独立输出的存储区，门控与上投影占用两块工作区，下投影复用上投影位置。4500 行共需 66,240,000 字节。先将 SiLU 舍入到 BF16，再将逐元素乘积舍入为 BF16，直接交给下投影。GPU 回放中复用相同地址。RTX 5080 Laptop 上 1500 和 3000 行独立测试分别由 1.0272、1.9982 ms 降至 0.8650、1.5436 ms，预热 5 次，50 次重放后同步取均值，常规执行和重放输出均逐位相同。
 
 - `IRO_CUDA_FLASH=efficient` 和 `IRO_CUDA_FLASH=k8` 是两个独立的 BF16 注意力对照。前者按 [PyTorch 2.10 Efficient SDPA](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/kernel_forward.h#L1102-L1241) 的顺序先将缩放后 QK 乘 log2(e)，再按 64 键一块更新最大值并对差值取 exp2。分母每 32 列独立归约，四个 lane 先按 xor 1 再按 xor 2 求和。分子在 PV 之前将未归一化的指数值转为 BF16。后者还把 QK 和 PV 的每条 m16n8k16 改成顺序两条 m16n8k8，匹配本机 PyTorch 的 [Tensor Core 指令形状](https://github.com/pytorch/pytorch/blob/v2.10.0/aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm_kernel_utils.h)。两者保持 FP32 累加和输出归一化。各自在 SM80 以上 BF16 执行，显式 FP16 沿用原 FP16 Flash 内核。数值对照须以相同设备、库版本、掩码及有效键顺序为准。
 - `IRO_CUDA_JOINT=1` 在 SM120 的 BF16 K8 路径中直接读取 CFG 分支对应的 Q、K、V 行，同时对 Q、K 执行 RoPE 并按 BF16 打包。各组上下文沿用原拼接顺序。输出经 BF16 舍入后直接写回该分支，不为行切片和拼接分配 FP32 张量。使用已有工作区，需求为 `(查询行数 + 2 × 键行数) × 1280 × 2` 字节。超出 64 MiB 或需要逐层追踪时仍执行展开路径。独立回归见 [joint.rs](tests/joint.rs)。
@@ -94,7 +94,9 @@ cargo test --release -p iro-cuda -- --ignored --nocapture --test-threads=1
 
 ### 分支与调制
 
-在 SM120 参考路径默认开启，可用 `IRO_CUDA_QKV=0` 回退。参考采样可将 1024 至 3000 行的查询、键、值和门控直接投影到 BF16 工作区。每组投影只打包一次输入。四次矩阵乘后按分支复用已读完的输入空间，直接完成 64 维 RMSNorm 和 RoPE，保留两次 BF16 舍入。K8 输出及 sigmoid 各自先舍入，乘积再舍入。64 MiB 无法容纳整组投影和一个分支时自动走展开路径。逐层追踪始终使用展开路径。
+在 SM120 参考路径默认开启，可用 `IRO_CUDA_QKV=0` 回退。参考采样可将 1 至 4500 行的查询、键、值和门控直接投影到 BF16 工作区。每组投影只打包一次输入。四次矩阵乘后按分支复用已读完的输入空间，直接完成 64 维 RMSNorm 和 RoPE，保留两次 BF16 舍入。K8 输出及 sigmoid 各自先舍入，乘积再舍入。64 MiB 无法容纳整组投影和一个分支时自动走展开路径。逐层追踪始终使用展开路径。
+
+QKV 和 MLP 以所有分支的总行数选择投影。288 行及以下单独保留 2 MiB 给 cuBLASLt，维持原有 DiT 分段归约。带门控的 K8 按单个分支的查询行数选择内核，1024 行起用 matrix_k8，其余用 gated_k8。可用 IRO_CUDA_PREFETCH=0、1、2 分别指定 gated_k8、prefetch_k8、matrix_k8。
 
 最初将门控只在乘积后舍入，导致 1026 行测试中 227067 个结果不同，真实 60 秒同噪声重放的 WAV 只达到 13.43 dB。恢复 sigmoid 的单独舍入后，[joint.rs](tests/joint.rs) 的 1026、1500、3000 行独立比较与图重放均逐位相同。60 秒重放的 WAV 与展开追踪逐位相同，二者相对 Python 均为 98.39 dB。
 
