@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Pack pairs along K and transpose 16x16 through shared memory. Each block
+// of 64 rows is contiguous in K-major order. Zero-fill the final block.
+layout(local_size_x=16,local_size_y=8) in;
+shared uint tile[16][17];
+void main() {
+    uint x=gl_LocalInvocationID.x, y0=gl_LocalInvocationID.y;
+    uint k=p[2], base=gl_WorkGroupID.y*16, pair=gl_WorkGroupID.x*16;
+    for(uint i=y0;i<16;i+=8) {
+        uint row=base+i, idx=row*k+2*(pair+x);
+        tile[i][x]=row<p[0] ? bf16(a[idx])|(bf16(a[idx+1])<<16) : 0;
+    }
+    barrier();
+    for(uint j=y0;j<16;j+=8) {
+        uint dst=(base/64*(k/2)+pair+j)*64+base%64+x;
+        y[dst]=uintBitsToFloat(tile[x][j]);
+    }
+}

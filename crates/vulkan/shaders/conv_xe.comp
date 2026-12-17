@@ -1,0 +1,30 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x=16,local_size_y=4) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { float b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+// A lane owns four adjacent time samples and eight output channels.
+// All taps are in range after packing. Preserve channel then tap FMA order.
+void main(){
+    uint M=p[0],N=p[1],d=p[2];
+    uint row=gl_WorkGroupID.y*64+gl_LocalInvocationID.x*4;
+    uint col=gl_WorkGroupID.x*32+gl_LocalInvocationID.y*8;
+    vec4 acc[8];
+    [[unroll]] for(uint i=0;i<8;i++) acc[i]=vec4(0.);
+    for(uint q=0;q<N;q++) {
+        [[unroll]] for(uint j=0;j<7;j++) {
+            uint t=q*p[3]+row+32+j*d-3*d;
+            vec4 x=vec4(a[t],a[t+1],a[t+2],a[t+3]);
+            [[unroll]] for(uint i=0;i<8;i++)
+                acc[i]=fma(x,vec4(b[((col+i)*N+q)*7+j]),acc[i]);
+        }
+    }
+    [[unroll]] for(uint i=0;i<8;i++) {
+        [[unroll]] for(uint r=0;r<4;r++) {
+            if(row+r<M) y[(row+r)*N+col+i]=acc[i][r]+c[col+i];
+        }
+    }
+}

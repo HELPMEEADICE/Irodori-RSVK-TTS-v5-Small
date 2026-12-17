@@ -1,0 +1,19 @@
+#version 450
+// Time-major to channel-major with a 32-sample halo at both ends.
+// The longest dilation needs 27 samples. Pad time to a whole 64-row tile.
+layout(local_size_x=16,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { float a[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float tile[16][17];
+void main() {
+    uint x=gl_LocalInvocationID.x, lane=gl_LocalInvocationID.y;
+    uint base=gl_WorkGroupID.y*16, col=gl_WorkGroupID.x*16;
+    for(uint i=lane;i<16;i+=8) {
+        uint t=base+i-32;
+        tile[i][x]=t<p[0]?a[t*p[1]+col+x]:0.;
+    }
+    barrier();
+    for(uint j=lane;j<16;j+=8)
+        y[(col+j)*p[3]+base+x]=tile[x][j];
+}

@@ -18,12 +18,14 @@ mod residual;
 #[cfg(test)]
 mod tail;
 use super::dispatch::{
-    dit_interval, ENCODER_K16, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1,
-    VAE_RES7,
+    dit_interval, CONV_PACK, CONV_XE, ENCODER_K16, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE,
+    SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
+// Reuse the RF workspace for transposed DACVAE activations, including halos.
+const XE_BYTES: usize = 32 * 1024 * 1024;
 // Every gate dispatch writes complete 32-row tiles. Retain one maximum
 // allocation so that all captured command buffers see the same address.
 const MLP_BYTES: usize = 3000usize.next_multiple_of(32) * 3680 * 2;
@@ -64,6 +66,8 @@ struct Vulkan {
     mma_tail: bool,
     norm64: bool,
     fma_mlp: bool,
+    tiled_rf: bool,
+    xe_conv: bool,
     wide_mlp: bool,
     rf_bias: bool,
     rf_split: bool,
@@ -171,6 +175,8 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
         };
         let queue = dev.get_device_queue(adapter.family, 0);
         let norm64 = adapter.preferred("IRO_VULKAN_NORM64");
+        let xe_conv = adapter.raptor && option("IRO_VULKAN_XE_CONV", true);
+        let tiled_rf = adapter.raptor && option("IRO_VULKAN_TILED_RF", true);
         let fma_mlp = adapter.preferred("IRO_VULKAN_FMA_MLP");
         let wide_mlp = adapter.preferred("IRO_VULKAN_FMA_WIDE");
         let reference_rf = requested_rf
@@ -226,6 +232,8 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
             norm64,
             fma_mlp,
+            tiled_rf,
+            xe_conv,
             wide_mlp,
             rf_bias: std::env::var("IRO_VULKAN_RF_BIAS").as_deref() == Ok("1"),
             rf_split: option("IRO_VULKAN_RF_SPLIT", reference_rf),
@@ -380,6 +388,8 @@ impl Vulkan {
                 VAE7 | VAE_RES7 | VAE_LINEAR | VAE_RES1 | super::dispatch::VAE_PACK
             ) || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
+                || (matches!(i, CONV_PACK | CONV_XE) && !self.xe_conv)
+                || (matches!(i, RF_PACK | RF_TILED) && !self.tiled_rf)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
                 || (matches!(i, ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE)
@@ -502,6 +512,10 @@ impl Vulkan {
                         i,
                         SHUFFLE
                             | NORM64
+                            | CONV_PACK
+                            | CONV_XE
+                            | RF_PACK
+                            | RF_TILED
                             | FMA_MLP
                             | EFFICIENT
                             | JOINT
@@ -532,6 +546,8 @@ impl Vulkan {
                     eprintln!("Vulkan optional pipeline {i} disabled: {error}");
                     match i {
                         EFFICIENT => self.efficient = false,
+                        CONV_PACK | CONV_XE => self.xe_conv = false,
+                        RF_PACK | RF_TILED => self.tiled_rf = false,
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
@@ -616,7 +632,10 @@ impl Vulkan {
         }
     }
     fn packed_buffer(&mut self) -> Result<Option<vk::DescriptorBufferInfo>> {
-        let bytes = if self.prefer_packed_mlp()
+        let bytes = if self.xe_conv {
+            XE_BYTES
+        } else if self.tiled_rf
+            || self.prefer_packed_mlp()
             || self.prefer_joint_attention()
             || self.prefer_packed_attention()
         {
@@ -1153,6 +1172,25 @@ impl Backend for Vulkan {
                 && views[3].range >= (channels * 4) as u64,
             "undersized conv7 buffer"
         );
+        if self.xe_conv && rows > 0 && bytes <= XE_BYTES as u64 {
+            let stride = rows.next_multiple_of(64) + 64;
+            if stride * channels * 4 <= XE_BYTES {
+                if let Some(packed) = self.packed_buffer()? {
+                    let mut conv = Grid::conv7(rows, channels, dilation, true)?;
+                    conv.shader = CONV_XE;
+                    conv.groups[0] = (channels / 32) as u32;
+                    conv.constants[3] = stride as u32;
+                    let pack = Grid {
+                        shader: CONV_PACK,
+                        groups: [(channels / 16) as u32, (stride / 16) as u32, 1],
+                        constants: conv.constants,
+                    };
+                    self.enqueue(pack, [packed, views[1], views[1], views[1]])?;
+                    self.enqueue(conv, [views[0], packed, views[2], views[3]])?;
+                    return Ok(true);
+                }
+            }
+        }
         let wide = self.pipelines[CONV96] != vk::Pipeline::null();
         let mut grid = Grid::conv7(rows, channels, dilation, wide)?;
         let mut views = views;
@@ -1563,6 +1601,14 @@ impl Backend for Vulkan {
                 grid.constants[7] = if rf_split { 192 } else { interval as u32 };
                 grid.shader = SHADERS.len() + usize::from(short);
                 grid.groups = [n.div_ceil(tn) as u32, m.div_ceil(tm) as u32, 1];
+            } else if self.tiled_rf {
+                if let Some((pack, projection)) = grid.tiled_rf() {
+                    if let Some(packed) = self.packed_buffer()? {
+                        self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
+                        buffers[1] = packed;
+                        grid = projection;
+                    }
+                }
             } else if self.fma_mlp && !self.fp16 {
                 grid.specialize_mlp(self.wide_mlp);
             }
@@ -1607,13 +1653,47 @@ fn compare_mma_tiles() -> Result<()> {
         eprintln!("skip compare_mma_tiles: both BF16 cooperative matrix kernels required");
         return Ok(());
     }
-    for (m, n, k) in [
-        (25, 1280, 1280),
-        (50, 1280, 1280),
-        (25, 1280, 3840),
-        (25, 3840, 1280),
-        (127, 768, 768),
-    ] {
+    check_tiles(
+        &mut gpu,
+        &[
+            (25, 1280, 1280),
+            (50, 1280, 1280),
+            (25, 1280, 3840),
+            (25, 3840, 1280),
+            (127, 768, 768),
+        ],
+    )
+}
+
+#[test]
+#[ignore = "scheduled non-MMA Vulkan device required"]
+fn compare_tiled_rf() -> Result<()> {
+    let index = std::env::var("IRO_VULKAN_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut gpu = open_device(index, true)?;
+    if !gpu.tiled_rf {
+        eprintln!("skip compare_tiled_rf: requires tiled RF");
+        return Ok(());
+    }
+
+    check_tiles(
+        &mut gpu,
+        &[
+            (50, 1280, 1280),
+            (100, 3680, 1280),
+            (65, 1280, 3680),
+            (500, 1280, 1280),
+            (1500, 3680, 1280),
+            (3000, 1280, 3680),
+        ],
+    )
+}
+
+#[cfg(test)]
+fn check_tiles(gpu: &mut Vulkan, shapes: &[(usize, usize, usize)]) -> Result<()> {
+    let tiled = gpu.tiled_rf;
+    for &(m, n, k) in shapes {
         let x = gpu.alloc(m * k * 4)?;
         let w = gpu.alloc(n * k * 4)?;
         let b = gpu.alloc(n * 4)?;
@@ -1625,8 +1705,12 @@ fn compare_mma_tiles() -> Result<()> {
         gpu.run(Op::Pack { len: n * k }, packed, w, 0, 0)?;
         for rounded in [false, true] {
             gpu.set_bf16(rounded);
-            let mut run = |small_mma| -> Result<Vec<f32>> {
-                gpu.small_mma = small_mma;
+            let mut run = |optimized| -> Result<Vec<f32>> {
+                if tiled {
+                    gpu.tiled_rf = optimized;
+                } else {
+                    gpu.small_mma = optimized;
+                }
                 gpu.run(
                     Op::Linear {
                         m,
@@ -1667,7 +1751,10 @@ fn compare_mma_tiles() -> Result<()> {
 #[test]
 #[ignore = "scheduled 32-lane shuffle Vulkan GPU required"]
 fn compare_norm64() -> Result<()> {
-    let mut gpu = open_device(0, true)?;
+    let index = std::env::var("IRO_VULKAN_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut gpu = open_device(index, true)?;
     if !gpu.norm64 {
         eprintln!("skip compare_norm64: requires enabled shuffle kernel");
         return Ok(());

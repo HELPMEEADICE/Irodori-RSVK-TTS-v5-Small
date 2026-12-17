@@ -85,20 +85,27 @@ pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
     // Within this command buffer Q/K/V and gate can share an input pack.
     // Never carry contents across replays, or past any write to either
     // allocation. MLP_GATE, for example, reuses the same scratch buffer.
-    let mut pack: Option<(DescriptorBufferInfo, DescriptorBufferInfo, u32)> = None;
+    let mut pack = None;
     while let Some(mut node) = iter.next() {
         if iter.peek().is_some_and(|next| node.can_fuse(next)) {
             let next = iter.next().unwrap();
             node.grid.constants[10] = 1;
             node.buffers[3] = next.buffers[0];
         }
-        if node.grid.shader == crate::dispatch::PACK_ROWS {
+        if matches!(
+            node.grid.shader,
+            crate::dispatch::PACK_ROWS | crate::dispatch::RF_PACK
+        ) {
             let [dst, src, ..] = node.buffers;
-            let rows = node.grid.constants[0];
-            if pack.is_some_and(|(a, b, n)| same(dst, a) && same(src, b) && rows == n) {
+            let layout = (
+                node.grid.shader,
+                node.grid.constants[0],
+                node.grid.constants[2],
+            );
+            if pack.is_some_and(|(a, b, n)| same(dst, a) && same(src, b) && layout == n) {
                 continue;
             }
-            pack = Some((dst, src, rows));
+            pack = Some((dst, src, layout));
         } else if pack.is_some_and(|(a, b, _)| node.writes(a) || node.writes(b)) {
             pack = None;
         }
@@ -190,6 +197,15 @@ mod tests {
             2
         );
         assert_eq!(count(vec![pack(1500), pack(3000)]), 2);
+        let rf = |k| {
+            let mut n = pack(50);
+            n.grid.shader = crate::dispatch::RF_PACK;
+            n.grid.constants[2] = k;
+            n
+        };
+        assert_eq!(fuse(vec![rf(1280), rf(1280)]).len(), 1);
+        assert_eq!(fuse(vec![rf(1280), rf(3680)]).len(), 2);
+        assert_eq!(fuse(vec![rf(1280), map(1, 2, 2), rf(1280)]).len(), 3);
     }
     #[test]
     fn copy_hazards() {

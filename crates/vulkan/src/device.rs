@@ -165,6 +165,15 @@ impl Instance {
                     }
                 }
                 list.push(Adapter {
+                    // Only this non-MMA adapter has passed replay and shape tests.
+                    // These kernels use shared memory, never subgroup shuffles.
+                    raptor: props.vendor_id == 0x8086
+                        && props.device_id == 0xa788
+                        && !mma
+                        && subgroup.subgroup_size == 32
+                        && props.limits.max_compute_shared_memory_size >= 16 * 17 * 4
+                        && props.limits.max_compute_work_group_invocations >= 128
+                        && props.limits.max_storage_buffer_range >= 32 * 1024 * 1024,
                     nvidia32: props.vendor_id == 0x10de && subgroup.subgroup_size == 32,
                     timestamp_bits: queue.timestamp_valid_bits,
                     // Intel RaptorLake-S advertises SHUFFLE but fails a
@@ -202,6 +211,7 @@ impl Instance {
 
 pub(super) struct Adapter {
     pub nvidia32: bool,
+    pub raptor: bool,
     pub timestamp_bits: u32,
     pub shuffle: bool,
     has_budget: bool,

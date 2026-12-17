@@ -10,7 +10,10 @@ fn residual_pair() -> Result<()> {
         eprintln!("skip residual_pair: requires IRO_RESIDUAL7=1");
         return Ok(());
     }
-    let mut g = iro_vulkan::open(0)?;
+    let index = std::env::var("IRO_VULKAN_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut g = iro_vulkan::open(index)?;
     let profile = std::env::var("IRO_VULKAN_PROFILE").as_deref() == Ok("1");
     let mut cases = vec![(2, 96, 9), (63, 192, 1), (65, 384, 3), (257, 96, 3)];
     if profile {

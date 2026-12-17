@@ -36,7 +36,11 @@ pub const VAE_RES7: usize = 34;
 pub const VAE_LINEAR: usize = 35;
 pub const VAE_RES1: usize = 36;
 pub const VAE_PACK: usize = 37;
-pub const SHADERS: [&[u8]; 38] = [
+pub const RF_PACK: usize = 38;
+pub const RF_TILED: usize = 39;
+pub const CONV_PACK: usize = 40;
+pub const CONV_XE: usize = 41;
+pub const SHADERS: [&[u8]; 42] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -75,6 +79,10 @@ pub const SHADERS: [&[u8]; 38] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/vae_linear.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/vae_linear.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/vae_pack.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rf_pack.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rf_tiled.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/conv_pack.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/conv_xe.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -210,8 +218,31 @@ impl Grid {
             self.groups = [n / 96, y as u32, z as u32];
         }
     }
-    // Apply only to a validated packed BF16 matrix product. The shader
-    // specializes both dimensions and uses a two-dimensional dispatch.
+    // Preserve left-to-right FP32 FMA and the original bias/rounding boundary.
+    // Restrict vector loads to complete K tiles and the measured RF shapes.
+    pub fn tiled_rf(&self) -> Option<(Self, Self)> {
+        let [m, n, k, packed, _, _, pre_bias, _, _, fp16, ..] = self.constants;
+        if self.shader != 2
+            || packed != 1
+            || fp16 != 0
+            || pre_bias != 0
+            || !(16..=3000).contains(&m)
+            || !matches!((n, k), (1280, 1280) | (3680, 1280) | (1280, 3680))
+        {
+            return None;
+        }
+        let pack = Self {
+            shader: RF_PACK,
+            groups: [k / 32, m.div_ceil(64) * 4, 1],
+            constants: self.constants,
+        };
+        let projection = Self {
+            shader: RF_TILED,
+            groups: [n / 32, m.div_ceil(64), 1],
+            constants: self.constants,
+        };
+        Some((pack, projection))
+    }
     pub fn specialize_mlp(&mut self, wide: bool) {
         if let [m, 3680, 1280, 1, ..] = self.constants {
             let rows = m.div_ceil(64);
@@ -643,6 +674,26 @@ fn mlp_shape_guards() {
         }
         Grid::for_op(op, bytes).unwrap()
     };
+    for m in [16, 50, 64, 65, 3000] {
+        let mut g = grid(m, 3680, 1280, true);
+        let (pack, linear) = g.tiled_rf().unwrap();
+        let tiles = m.div_ceil(64) as u32;
+        assert_eq!(pack.groups, [40, tiles * 4, 1]);
+        assert_eq!(linear.groups, [115, tiles, 1]);
+        for flag in [6, 9] {
+            g.constants[flag] = 1;
+            assert!(g.tiled_rf().is_none());
+            g.constants[flag] = 0;
+        }
+    }
+    for g in [
+        grid(15, 1280, 1280, true),
+        grid(3001, 1280, 3680, true),
+        grid(50, 1280, 1280, false),
+        grid(50, 1280, 1296, true),
+    ] {
+        assert!(g.tiled_rf().is_none());
+    }
     for m in [2, 63, 64, 65, 128, 129, 1500, 3000] {
         for (wide, columns) in [(false, 58), (true, 29)] {
             let mut g = grid(m, 3680, 1280, true);
