@@ -72,15 +72,13 @@ NVIDIA 且子组宽度为 32 时默认选择 `IRO_VULKAN_FMA_MLP`、`IRO_VULKAN_
 
 本机 RTX 5080 Laptop 的 BF16 参考调度默认启用这两项优化。设置 `IRO_VULKAN_MLP=0` 和 `IRO_VULKAN_PROJECT=0` 可分别关闭。在没有对应管线或工作区分配失败时回退到原有 GPU 算子。
 
-`IRO_VULKAN_MLP=1` 在 BF16 参考调度和 MMA 尾块都可用时，对 1024–3000 行采用两次调度。首个着色器同时计算 w1、w3，保留两次投影、SiLU 及门控乘积的 BF16 舍入。第二个着色器直接读取打包的门控乘积。仅初次使用时从设备页分配固定地址工作区，按最大行数向上补齐到 3008 行，共 22,138,880 字节。该工作区计入 Vulkan 页和 `vk_workspace packed_bytes`，未计入共享层应用池。
+BF16 参考设备默认开启 `IRO_VULKAN_CTA=1`，四个子组共享输入和权重面板，投影和回投使用 128×128，门控使用 128×64 双投影。`IRO_VULKAN_CTA=0` 选择原单子组内核。`IRO_VULKAN_GATE_CTA=0` 单独关闭宽门控。`IRO_VULKAN_MLP_PACK=1` 默认配合 CTA，将输入按 BF16 打包到输出的前半段。w1、w3、SiLU 和门控乘积保留原舍入顺序。门控、回投与 1280 方阵投影共用初次分配的 22138880 B 工作区，计入 Vulkan 页和 vk_workspace，未计入共享层应用池。
 
-`IRO_VULKAN_PROJECT=1` 在 BF16 参考调度下对 1024–3000 行无偏置 1280→1280 的投影先打包一次，再由协作矩阵直接读取。工作区 7,700,480 字节；同时启用 MLP 时复用同一工作区，两个开关都关闭时无此额外开销。使用 `cargo test --offline --release -p iro-vulkan --lib packed_projection -- --ignored --nocapture` 校验输出与重放。
+`IRO_VULKAN_MLP_SHORT=0` 关闭 289–1023 行的打包门控与投影。更短的几种尺寸保留分段求和与中间舍入。宽门控和回投均可用时，3001–4500 行分两段，从后向前写回。宽投影在具备完整 MLP 工作区时也覆盖到 4500 行。`IRO_VULKAN_PROJECT=0` 和 `IRO_VULKAN_MLP=0` 分别关闭打包方阵投影和门控。单独开启投影时工作区 7700480 B。
 
-运行 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 检查 1024、1500、3000 行的逐位输出与重放，并在 fence 同步后交替计时。
+`IRO_VULKAN_PAD=0` 可恢复 K8 注意力的原始共享内存行距。默认仅在参考设备且共享内存至少 44288 B 时将 Q/K/V 行距从 32 字调整为 36 字。分数仍用 64 字，掩码和在线 softmax 的计算顺序不变。
 
-`IRO_VULKAN_MLP_SHORT=1` 将打包门控投影扩展至 289–1023 行。更短的几种尺寸需要保留分段求和与中间舍入。短投影仍按首次调用分配同样大小的工作区。设置该变量后，上述测试额外检查较短尺寸，并改为每组预热三次、同步计时九次图重放。
-
-设置 `IRO_VULKAN_MLP_PACK=1` 可试验在门控投影前将输入按 BF16 打包到输出缓冲的前半段，最后一次投影覆盖整个输出，不新增工作区。沿用上述测试验证读写顺序。
+用 `cargo test --offline --release -p iro-vulkan --test packed_mlp -- --ignored --nocapture` 和 `cargo test --offline --release -p iro-vulkan --lib packed_projection -- --ignored --nocapture` 串行验证原始输出和图重放。两项都在 fence 同步后交替计时。
 
 ## 解码残差工作区复用
 

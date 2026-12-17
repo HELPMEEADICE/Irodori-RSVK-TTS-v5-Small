@@ -105,7 +105,11 @@ impl Replay {
             if std::env::var_os("IRO_VULKAN_GRAPH_STATS").is_some() {
                 let whole = plan::critical(&nodes, false);
                 let partial = plan::critical(&nodes, true);
-                eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers, critical whole={whole} ranges={partial}");
+                let switches = nodes
+                    .windows(2)
+                    .filter(|pair| pair[0].grid.shader != pair[1].grid.shader)
+                    .count();
+                eprintln!("Vulkan graph {original} operations, {count} dispatches, {barriers} internal barriers, critical whole={whole} ranges={partial}, pipeline switches={switches}");
             }
             dev.end_command_buffer(result.cmd)?;
             result.barriers = barriers;
