@@ -141,6 +141,36 @@ fn packed_mlp() -> Result<()> {
             g.download(y, &mut actual)?;
             assert!(actual == expected, "AdaLN + MLP m={m}");
             g.graph_abort();
+
+            // Both temporaries are fully overwritten. Compare the fused
+            // residual and its next normalization to the eager recording.
+            g.graph_begin();
+            assert!(g.packed_adaln(ref_y, x, table, m, 3)?);
+            assert!(g.packed_mlp(y, ref_y, ids, m)?);
+            g.run(
+                Op::Modulate {
+                    rows: m,
+                    index: 3,
+                    gated: true,
+                },
+                ref_y,
+                x,
+                table,
+                y,
+            )?;
+            assert!(g.packed_adaln(y, ref_y, table, m, 6)?);
+            g.graph_end()?;
+            g.download(ref_y, &mut intermediate)?;
+            g.download(y, &mut expected)?;
+            actual.fill(0);
+            g.upload(ref_y, &actual)?;
+            g.upload(y, &actual)?;
+            assert!(g.graph_replay()?);
+            g.download(ref_y, &mut actual)?;
+            assert!(actual == intermediate, "packed residual m={m}");
+            g.download(y, &mut actual)?;
+            assert!(actual == expected, "post-residual AdaLN m={m}");
+            g.graph_abort();
             g.free(table)?;
         }
         for id in [x, y, ref_y, gate, up, h] {

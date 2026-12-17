@@ -151,6 +151,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack16",
+        "packed_residual",
         "packed_swiglu",
         "expand_bf16",
         "bias_round",
@@ -374,7 +375,48 @@ impl PackedAttention {
                 .any(|&(k, v, _)| k == id || v == id)
     }
 }
+struct Residual {
+    out: Id,
+    x: Id,
+    table: Id,
+    index: usize,
+}
+
 impl Recording {
+    // Only consume a branch whose storage is replaced by the next AdaLN.
+    fn residual(&self, after: usize, m: PackedMlp) -> Option<Residual> {
+        let (span, Fused::AdaLn(next)) = self.groups.get(after)? else {
+            return None;
+        };
+        let &[(
+            Op::Modulate {
+                rows,
+                index,
+                gated: true,
+            },
+            out,
+            x,
+            table,
+            branch,
+        )] = span.as_slice()
+        else {
+            return None;
+        };
+        if (branch, rows) != (m.out, m.rows)
+            || next.out != branch
+            || next.rows < rows
+            || [x, table, next.x, next.table].contains(&branch)
+        {
+            return None;
+        }
+        Some(Residual {
+            out,
+            x,
+            table,
+            index,
+        })
+    }
+
     // Replay may expose every buffer to download. Stop at the first read,
     // partial write or opaque operation, including across fused groups.
     fn overwritten(&self, after: usize, id: Id, rows: usize) -> bool {
@@ -400,6 +442,33 @@ impl Recording {
         false
     }
 }
+#[test]
+fn adaln_discard_requires_full_overwrite_before_any_read() {
+    let mut graph = Recording::default();
+    let ada = PackedAdaLn {
+        discard: false,
+        out: 3,
+        x: 1,
+        table: 2,
+        rows: 10,
+        index: 0,
+    };
+    graph.groups.push((vec![], Fused::AdaLn(ada)));
+    assert!(graph.overwritten(0, 3, 10));
+    assert!(!graph.overwritten(0, 3, 11));
+    assert!(!graph.overwritten(0, 1, 10));
+    assert!(!graph.overwritten(1, 3, 10));
+    let copy = Op::Copy {
+        src: 0,
+        dst: 0,
+        len: 1280,
+    };
+    graph.groups[0].0.push((copy, 4, 3, 0, 0));
+    assert!(!graph.overwritten(0, 3, 10));
+    graph.groups[0].0[0] = (copy, 3, 4, 0, 0);
+    assert!(!graph.overwritten(0, 3, 10));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecoderTf32 {
     Off,
@@ -847,7 +916,12 @@ impl Cuda {
         }
         Ok(())
     }
-    fn run_mlp(&mut self, op: PackedMlp, ada: Option<PackedAdaLn>) -> Result<()> {
+    fn run_mlp(
+        &mut self,
+        op: PackedMlp,
+        ada: Option<PackedAdaLn>,
+        residual: Option<Residual>,
+    ) -> Result<()> {
         const D: usize = 1280;
         const H: usize = 3680;
         let PackedMlp {
@@ -903,7 +977,14 @@ impl Cuda {
                 work,
             )?;
         }
-        launch!(self, "expand_bf16", len, y, up, 0u64, len as u32, D as u32);
+        if let Some(r) = residual {
+            let dst = self.fp(r.out, len)?;
+            let x = self.fp(r.x, len)?;
+            let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
+            launch!(self, "packed_residual", len, dst, x, gate, up, len as u32);
+        } else {
+            launch!(self, "expand_bf16", len, y, up, 0u64, len as u32, D as u32);
+        }
         Ok(())
     }
     fn packed_projection(
@@ -1644,7 +1725,7 @@ impl Backend for Cuda {
             weights,
             rows,
         };
-        self.run_mlp(op, None)?;
+        self.run_mlp(op, None, None)?;
         if let Some(record) = &mut self.recording {
             record
                 .groups
@@ -1956,9 +2037,12 @@ impl Backend for Cuda {
             return Ok(());
         }
         let submitted = (|| {
+            let mut consumed = false;
             let mut groups = cmds.groups.iter().enumerate().peekable();
             while let Some((i, (span, op))) = groups.next() {
-                self.capture(span)?;
+                if !std::mem::take(&mut consumed) {
+                    self.capture(span)?;
+                }
                 // Adjacent projections can receive AdaLN's rounded bits directly.
                 // Keep the ordinary float output live for all later readers.
                 // MLP borrows its output for packing, so it must not clobber
@@ -1981,7 +2065,9 @@ impl Backend for Cuda {
                                 if (m.x, m.rows) == (a.out, a.rows)
                                     && ![a.x, a.table].contains(&m.out) =>
                             {
-                                self.run_mlp(*m, Some(a))?;
+                                let residual = cmds.residual(i + 2, *m);
+                                consumed = residual.is_some();
+                                self.run_mlp(*m, Some(a), residual)?;
                                 groups.next();
                                 continue;
                             }
@@ -1993,7 +2079,7 @@ impl Backend for Cuda {
                     Fused::Masked(op) => self.run_masked(*op)?,
                     Fused::Qkv(qkv) => self.run_qkv(qkv, None)?,
                     Fused::AdaLn(ada) => self.run_adaln(*ada, 0)?,
-                    Fused::Mlp(mlp) => self.run_mlp(*mlp, None)?,
+                    Fused::Mlp(mlp) => self.run_mlp(*mlp, None, None)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
                 }
             }
