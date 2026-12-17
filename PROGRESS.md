@@ -81,3 +81,11 @@ RTX 5080 Laptop，CUDA BF16，codec_math=tf32，decoder_tf32_scope=all，48 kHz�
 - [逐请求数据](benchmarks/vulkan-short.csv)及[性能口径](PERFORMANCE.md)。1–5 秒变长连续请求相对 59b6697 分别加速 1.33、1.27、1.65、1.29、1.31 倍。60 秒 1966.28 ms，相对同轮 1d1d013 加速 1.52 倍，未达 2 倍。长句热态 RF 没有变快，严格解码降低约 11%。对照 CUDA 显式指定 --decoder-math fp32，未影响 CUDA 自动 TF32 默认值。
 - fmt、严格 Clippy、模型检查、双端 Release、GPU 与接缝通过。Vulkan 的生产双哈希 14 组、回收对照 9 组、基础与扩展 Golden 15 项、长句、三句和自动时长通过，已对照抽听。[误差及边界](NUMERICAL_VALIDATION.md)保留 BF16 标签接近阈值的情况。双端 ZIP 75 项校验、独立 PATH 合成、两端 API 各 16 个协议任务、请求矩阵与 IPC 退出通过。
 - 仍需攻克短句 RF 固定开销和长句矩阵吞吐。短图按整缓冲分析已接近依赖所允许的最少屏障，需要减少中间结果和依赖本身。优先研究共享同一输入的多投影调度、门控和输出打包合并。双缓冲、K16 重排及四次展开的筛选见[试验记录](OPTIMIZATION.md)。没有取得 SM、缓存或有效带宽硬件计数，不宣称达到上限。
+
+## 可选 Vulkan VAE 混合精度（2026-12-17）
+
+daabfed 实现半精度乘法、单精度累加，512bba4 增加模式校验和脚本支持。双端包 vae5final，原始记录在 artifacts/vae5。Vulkan 默认仍为严格 FP32。显式启用 --backend vulkan --dtype bf16 --decoder-math fp16_acc32，仅在验证过的参考调度设备上可用。
+
+- RTX 5080 Laptop 60 秒 long，解码 602.78 → 250.90 ms，同机 CUDA TF32 为 363.98 ms。整段 1942.00 → 1601.62 ms，CUDA 为 1506.17 ms。1–2 秒端到端未测得收益。主要差距仍在 RF。见[分档数据](benchmarks/vae5-performance.csv)。
+- 格式、Clippy、模型检查、双端构建、GPU、严格与实验模式接缝、Golden、三句、生产回放、试听及复用通过。严格模式 14 组输出与 b92c32e 双哈希相同。双端 ZIP 75 项校验、默认模式独立 PATH 冒烟、混合模式 API 16 项协议任务、请求矩阵和 IPC 通过。见[逐层误差](benchmarks/vae5-layers.csv)和[生产音频](benchmarks/vae5-audio.csv)。
+- 保留严格模式用于对照。尚未验证其他显卡、其他驱动或 FP32 主模型的混合解码，不自动推广。
