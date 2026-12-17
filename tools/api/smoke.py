@@ -60,6 +60,12 @@ try:
         subprocess.run([sys.executable, "-B", Path(__file__).with_name(script),
                         "--url", url, *options], check=True)
     run("check.py", "--repeat", str(args.repeat), "--warmup", str(args.warmup))
+    snapshot = client.get(url + "/monitor", timeout=3).json()
+    assert snapshot["history"][-1]["id"] == snapshot["jobs_finished"]
+    assert snapshot["history"][-1]["samples"] == snapshot["last"]["samples"]
+    cursor = {"session": snapshot["session"], "since": snapshot["jobs_finished"]}
+    assert client.get(url + "/monitor", params=cursor, timeout=3).json()["history"] == []
+    assert client.post(url + "/monitor", timeout=3).status_code == 405
     if args.matrix:
         run("cases.py", "--source", args.source, "--out", args.out or "golden/api-" + args.backend)
 finally:

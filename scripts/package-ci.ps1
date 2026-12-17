@@ -6,6 +6,8 @@ if (!$target) { throw 'Missing BUILD_TARGET' }
 $arch = if ($target.StartsWith('aarch64-')) { 'arm64' } else { 'x86_64' }
 $os = if ($IsWindows) { 'windows' } else { 'linux' }
 $exe = if ($IsWindows) { 'irodori.exe' } else { 'irodori' }
+$monitor = if ($IsWindows) { 'irodori-monitor.exe' } else { 'irodori-monitor' }
+cargo build --locked --release --target $target --target-dir target -p irodori-monitor
 $variants = if ($IsWindows -and $arch -eq 'arm64') { 'vulkan' } else { 'vulkan','cuda','both' }
 $out = New-Item -ItemType Directory -Path dist/ci
 foreach ($backend in $variants) {
@@ -14,6 +16,7 @@ foreach ($backend in $variants) {
     cargo build --locked --release --target $target --target-dir target --no-default-features --features $features
     $name = "irodori-$backend-$os-$arch"
     $dir = New-Item -ItemType Directory -Path "target/$name-$([guid]::NewGuid())"
+    Copy-Item -LiteralPath "target/$target/release/$monitor" -Destination $dir
     Copy-Item -LiteralPath "target/$target/release/$exe",'README.md','LICENSE','config.yaml','models-lock.json','ARCHITECTURE.md','PERFORMANCE.md' -Destination $dir
     $licenses = New-Item -ItemType Directory "$dir/licenses"
     Copy-Item -LiteralPath 'licenses/Irodori-MIT.txt','licenses/dacvae.txt' -Destination $licenses
@@ -59,6 +62,6 @@ exec ./irodori serve --backend BACKEND "$@"
                 throw "Checksum mismatch for $relative"
             }
         }
-        if ($arch -eq 'x86_64') { & "$verify/$exe" --help | Out-Null }
+        if ($arch -eq 'x86_64') { & "$verify/$exe" --help | Out-Null; & "$verify/$monitor" --help | Out-Null }
     } finally { Pop-Location }
 }

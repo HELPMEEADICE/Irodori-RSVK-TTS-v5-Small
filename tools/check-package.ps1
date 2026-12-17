@@ -99,6 +99,7 @@ $root = (Get-Item -LiteralPath $Package).FullName
 $exe = Join-Path $root 'irodori.exe'
 $pending = [Collections.Generic.Queue[string]]::new()
 $pending.Enqueue('irodori.exe')
+$pending.Enqueue('irodori-monitor.exe')
 $checked = @{}
 $errorsFound = [Collections.Generic.List[string]]::new()
 
