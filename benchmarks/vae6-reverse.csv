@@ -1,0 +1,3 @@
+seconds,backend,codec_math,decoder_tf32_scope,runs,setup_ms,cold_decode_ms,cold_total_ms,prepare_ms,rf_ms,decode_ms,total_ms,rtf,pool_peak_mib,decode_scratch_mib,cuda_pool_peak_mib,driver_max_mib,rss_peak_mib,decode_vs_tf32,total_vs_tf32
+60,cuda,tf32,all,10,407.667,487.955,4400.348,0.8203,1804.5525,365.4524,2170.3205,0.036172,2654.98,435.95,2720.0,3998.75,3724.82,1.0,1.0
+60,cuda,fp16_acc32,off,10,435.484,342.041,4372.234,1.2338,1845.1841,271.3428,2118.6474,0.0353108,2649.63,430.6,2720.0,3998.75,3826.34,1.34683,1.02439

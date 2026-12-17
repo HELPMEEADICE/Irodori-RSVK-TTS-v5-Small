@@ -89,3 +89,11 @@ daabfed 实现半精度乘法、单精度累加，512bba4 增加模式校验和�
 - RTX 5080 Laptop 60 秒 long，解码 602.78 → 250.90 ms，同机 CUDA TF32 为 363.98 ms。整段 1942.00 → 1601.62 ms，CUDA 为 1506.17 ms。1–2 秒端到端未测得收益。主要差距仍在 RF。见[分档数据](benchmarks/vae5-performance.csv)。
 - 格式、Clippy、模型检查、双端构建、GPU、严格与实验模式接缝、Golden、三句、生产回放、试听及复用通过。严格模式 14 组输出与 b92c32e 双哈希相同。双端 ZIP 75 项校验、默认模式独立 PATH 冒烟、混合模式 API 16 项协议任务、请求矩阵和 IPC 通过。见[逐层误差](benchmarks/vae5-layers.csv)和[生产音频](benchmarks/vae5-audio.csv)。
 - 保留严格模式用于对照。尚未验证其他显卡、其他驱动或 FP32 主模型的混合解码，不自动推广。
+
+## 可选 CUDA VAE 混合解码（2026-12-17）
+
+462881c 实现 SM 12.0 的固定 cuBLASLt HMMA 算法、卷积打包与激活融合，943c70a 扩展验证工具。运行参数 --backend cuda --dtype bf16 --decoder-math fp16_acc32，TF32 范围 off。默认 CUDA auto 仍按能力选择 TF32，Vulkan auto 仍为严格 FP32。双端开发包 vae6final，原始数据在 artifacts/vae6 和 golden/vae6-*，未发布。
+
+- RTX 5080 Laptop 带参考 60 秒同噪声，对 TF32 两轮解码加速 1.32–1.35 倍，总耗时下降 1.1%–2.4%。Vulkan 混合解码仍更快。见[分档记录](benchmarks/vae6-performance.csv)和[倒序复测](benchmarks/vae6-reverse.csv)。
+- 格式、Clippy、模型检查、双端 Release、GPU、双端接缝、Golden、三句、续写、生产回放、回收、API 和抽听完成。见[逐层记录](benchmarks/vae6-layers.csv)和[音频对照](benchmarks/vae6-audio.csv)。后续优先考察七点卷积读写及带参考的 RF 耗时。
+- 额外带参考的 60 秒跨端检查在 RF 阶段超出 0.10 警戒线，两端严格模式也存在。固定同一潜变量后两端混合解码 SNR 68.27 dB。详见 NUMERICAL_VALIDATION.md。
