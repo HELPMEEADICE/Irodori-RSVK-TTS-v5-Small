@@ -45,7 +45,7 @@ foreach ($backend in $variants) {
 set -eu
 cd "$(dirname "$0")"
 export LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-exec ./irodori serve --backend BACKEND "$@"
+exec ./irodori-monitor --launch -- --backend BACKEND "$@"
 '@.Replace('BACKEND', $mode) | Set-Content "$dir/start-$mode.sh"
             chmod +x "$dir/start-$mode.sh"
         }

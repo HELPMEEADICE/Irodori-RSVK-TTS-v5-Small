@@ -8,11 +8,17 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+mod ipc;
 mod ui;
 
 #[derive(Parser)]
 #[command(about = "Read-only Irodori inference monitor")]
 struct Options {
+    /// Start the sibling service with inherited pipes. Pass serve arguments after --.
+    #[arg(long, conflicts_with = "url")]
+    launch: bool,
+    #[arg(last = true, requires = "launch")]
+    serve_args: Vec<std::ffi::OsString>,
     #[arg(long, default_value = "http://127.0.0.1:9880")]
     url: String,
     #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(250..=60000))]
@@ -85,6 +91,7 @@ enum Input {
     Key(Event),
     Data(Result<Value, String>),
     Stop,
+    Exited,
 }
 fn run(term: &mut ratatui::DefaultTerminal, opt: Options) -> io::Result<()> {
     let (send, recv) = mpsc::channel();
@@ -97,23 +104,31 @@ fn run(term: &mut ratatui::DefaultTerminal, opt: Options) -> io::Result<()> {
         }
         let _ = keys.send(Input::Stop);
     });
+    let mut service = if opt.launch {
+        Some(ipc::Service::start(&opt.serve_args, send.clone())?)
+    } else {
+        None
+    };
     let (request, urls) = mpsc::sync_channel::<String>(1);
-    thread::spawn(move || {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(3)))
-            .build()
-            .into();
-        for url in urls {
-            if send
-                .send(Input::Data(fetch(&agent, &url).map_err(|e| e.to_string())))
-                .is_err()
-            {
-                break;
+    if !opt.launch {
+        let send = send.clone();
+        thread::spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .proxy(None)
+                .max_redirects(0)
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build()
+                .into();
+            for url in urls {
+                if send
+                    .send(Input::Data(fetch(&agent, &url).map_err(|e| e.to_string())))
+                    .is_err()
+                {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
     let mut a = App {
         zh: opt.lang == "zh",
         ..Default::default()
@@ -134,14 +149,23 @@ fn run(term: &mut ratatui::DefaultTerminal, opt: Options) -> io::Result<()> {
                 Ok(x) => x,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(_) => {
-                    let url = format!(
-                        "{}/monitor?session={}&since={}",
-                        opt.url.trim_end_matches('/'),
-                        n(&a.data["session"]),
-                        n(&a.data["jobs_finished"])
-                    );
-                    if request.send(url).is_err() {
-                        break;
+                    if let Some(child) = &mut service {
+                        if let Err(e) =
+                            child.poll(n(&a.data["session"]), n(&a.data["jobs_finished"]))
+                            && e.kind() != io::ErrorKind::BrokenPipe
+                        {
+                            return Err(e);
+                        }
+                    } else {
+                        let url = format!(
+                            "{}/monitor?session={}&since={}",
+                            opt.url.trim_end_matches('/'),
+                            n(&a.data["session"]),
+                            n(&a.data["jobs_finished"])
+                        );
+                        if request.send(url).is_err() {
+                            break;
+                        }
                     }
                     busy = true;
                     continue;
@@ -150,6 +174,18 @@ fn run(term: &mut ratatui::DefaultTerminal, opt: Options) -> io::Result<()> {
         };
         match msg {
             Input::Stop => break,
+            Input::Exited => {
+                if !service.as_mut().unwrap().restart()? {
+                    break;
+                }
+                service = Some(ipc::Service::start(&opt.serve_args, send.clone())?);
+                a = App {
+                    zh: a.zh,
+                    ..Default::default()
+                };
+                busy = false;
+                next = Instant::now();
+            }
             Input::Data(result) => {
                 busy = false;
                 if a.paused {

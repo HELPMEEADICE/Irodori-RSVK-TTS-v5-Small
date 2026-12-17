@@ -90,7 +90,11 @@ pub(super) fn draw(frame: &mut Frame, a: &App, o: &Options) {
             "  ◈ IRODORI ".fg(MINT).bold(),
             " /  TTS MONITOR     ".fg(DIM),
             format!("● {status}    ").fg(color).bold(),
-            o.url.as_str().fg(DIM),
+            if o.launch {
+                format!("IPC  {}", d["listen"].as_str().unwrap_or("…")).fg(DIM)
+            } else {
+                o.url.clone().fg(DIM)
+            },
         ]),
         head,
     );
@@ -105,7 +109,13 @@ pub(super) fn draw(frame: &mut Frame, a: &App, o: &Options) {
     if a.help || d.is_null() || !a.error.is_empty() {
         let inside = panel(frame, main, "IRODORI", MINT);
         let msg = if a.help {
-            a.tr("1–3   Switch view\n↑ ↓   Browse history   ·   Home   Latest\nP     Pause polling    ·   R      Refresh\nEsc   Close help       ·   Q      Quit monitor\n\nSpeed = audio duration / inference time\nHistory time is relative to service start.\nQueue chart shows the last 60 polls.","1–3   切换页面\n↑ ↓   浏览历史    Home 返回最新\nP     暂停轮询    R    刷新\nEsc   关闭帮助    Q    退出监控\n\n倍率 = 音频时长 / 推理时间\n历史时间从服务启动起算。队列图显示最近 60 次采样。").to_string()
+            a.tr("1–3   Switch view\n↑ ↓   Browse history   ·   Home   Latest\nP     Pause polling    ·   R      Refresh\nEsc   Close help       ·   Q      Quit\n\nSpeed = audio duration / inference time\nHistory time is relative to service start.\nQueue chart shows the last 60 polls.","1–3   切换页面\n↑ ↓   浏览历史    Home 返回最新\nP     暂停轮询    R    刷新\nEsc   关闭帮助    Q    退出\n\n倍率 = 音频时长 / 推理时间\n历史时间从服务启动起算。队列图显示最近 60 次采样。").to_string()
+        } else if o.launch && a.error.is_empty() {
+            a.tr(
+                "Starting local service…   Q stops both processes",
+                "正在启动本地服务…   Q 同时退出服务和监控",
+            )
+            .to_owned()
         } else {
             format!(
                 "{}\n\n{}",
