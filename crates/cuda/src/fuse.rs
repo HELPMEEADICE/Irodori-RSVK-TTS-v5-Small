@@ -4,7 +4,7 @@ use super::{Command, Op};
 
 /// Guaranteed number of consecutive f32 values overwritten at offset zero.
 /// Unknown or partial writes are conservative barriers.
-fn written(op: Op) -> usize {
+pub(super) fn written(op: Op) -> usize {
     match op {
         Op::Modulate { rows, .. } => rows * 1280,
         Op::Linear { m, n, .. } => m * n,

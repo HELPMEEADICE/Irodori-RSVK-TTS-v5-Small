@@ -250,7 +250,7 @@ KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows, u
             affine(v.x,inv,s.x,t.x), affine(v.y,inv,s.y,t.y),
             affine(v.z,inv,s.z,t.z), affine(v.w,inv,s.w,t.w));
         if(packed) packed[320*row+col]=b;
-        y[320*row+col]=make_float4(unpack_value(b.x,0),unpack_value(b.y,0),
+        if(y) y[320*row+col]=make_float4(unpack_value(b.x,0),unpack_value(b.y,0),
                                    unpack_value(b.z,0),unpack_value(b.w,0));
     }
 }

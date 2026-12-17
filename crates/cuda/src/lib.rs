@@ -309,6 +309,7 @@ struct PackedMlp {
 
 #[derive(Clone, Copy)]
 struct PackedAdaLn {
+    discard: bool,
     out: Id,
     x: Id,
     table: Id,
@@ -362,6 +363,42 @@ struct Recording {
     // can read any live input and owns the scratch until its final write.
     groups: Vec<(Vec<Command>, Fused)>,
     commands: Vec<Command>,
+}
+impl PackedAttention {
+    fn reads_context_or_weight(&self, id: Id) -> bool {
+        self.weights.contains(&id)
+            || self
+                .branches
+                .iter()
+                .flatten()
+                .any(|&(k, v, _)| k == id || v == id)
+    }
+}
+impl Recording {
+    // Replay may expose every buffer to download. Stop at the first read,
+    // partial write or opaque operation, including across fused groups.
+    fn overwritten(&self, after: usize, id: Id, rows: usize) -> bool {
+        for (span, op) in &self.groups[after..] {
+            for &(cmd, dst, a, b, c) in span {
+                if [a, b, c].contains(&id) {
+                    return false;
+                }
+                if dst == id {
+                    return fuse::written(cmd) >= rows * 1280;
+                }
+            }
+            let (dst, n) = match op {
+                Fused::AdaLn(a) if ![a.x, a.table].contains(&id) => (a.out, a.rows),
+                Fused::Mlp(m) if m.x != id && !m.weights.contains(&id) => (m.out, m.rows),
+                Fused::Qkv(q) if q.x != id && !q.reads_context_or_weight(id) => (q.out, q.rows),
+                _ => return false,
+            };
+            if dst == id {
+                return n >= rows;
+            }
+        }
+        false
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DecoderTf32 {
@@ -533,6 +570,7 @@ impl Cuda {
     fn run_adaln(&mut self, op: PackedAdaLn, packed: u64) -> Result<()> {
         self.stream.context().bind_to_thread()?;
         let PackedAdaLn {
+            discard,
             out,
             x,
             table,
@@ -542,7 +580,7 @@ impl Cuda {
         ensure!(index < 72 && index.is_multiple_of(3), "invalid AdaLN index");
         ensure!(out != x && out != table, "overlapping AdaLN buffers");
         let len = size(&[rows, 1280])?;
-        let y = self.fp(out, len)?;
+        let y = if discard { 0 } else { self.fp(out, len)? };
         let a = self.fp(x, len)?;
         let w = self.fp(table, 72 * 1280)? + (index * 1280 * 4) as u64;
         if self.packed.is_some_and(|(id, _)| id == out) {
@@ -1629,6 +1667,7 @@ impl Backend for Cuda {
             return Ok(false);
         }
         let op = PackedAdaLn {
+            discard: false,
             out,
             x,
             table,
@@ -1917,18 +1956,24 @@ impl Backend for Cuda {
             return Ok(());
         }
         let submitted = (|| {
-            let mut groups = cmds.groups.iter().peekable();
-            while let Some((span, op)) = groups.next() {
+            let mut groups = cmds.groups.iter().enumerate().peekable();
+            while let Some((i, (span, op))) = groups.next() {
                 self.capture(span)?;
                 // Adjacent projections can receive AdaLN's rounded bits directly.
                 // Keep the ordinary float output live for all later readers.
                 // MLP borrows its output for packing, so it must not clobber
                 // either AdaLN input while other warps are still reading it.
-                if let (Fused::AdaLn(a), Some((between, next))) = (op, groups.peek()) {
+                if let (Fused::AdaLn(a), Some((_, (between, next)))) = (op, groups.peek()) {
                     if between.is_empty() {
+                        let mut a = *a;
+                        a.discard = match next {
+                            Fused::Qkv(q) => !q.reads_context_or_weight(a.out),
+                            Fused::Mlp(m) => !m.weights.contains(&a.out),
+                            _ => false,
+                        } && cmds.overwritten(i + 2, a.out, a.rows);
                         match next {
                             Fused::Qkv(q) if (q.x, q.rows) == (a.out, a.rows) => {
-                                self.run_qkv(q, Some(*a))?;
+                                self.run_qkv(q, Some(a))?;
                                 groups.next();
                                 continue;
                             }
@@ -1936,7 +1981,7 @@ impl Backend for Cuda {
                                 if (m.x, m.rows) == (a.out, a.rows)
                                     && ![a.x, a.table].contains(&m.out) =>
                             {
-                                self.run_mlp(*m, Some(*a))?;
+                                self.run_mlp(*m, Some(a))?;
                                 groups.next();
                                 continue;
                             }
