@@ -112,7 +112,13 @@ fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
         (3680, 1280, 97..=128) if short => {
             (CUBLASLT_MATMUL_TILE_128x64, CUBLASLT_MATMUL_STAGES_32x6, 0)
         }
-        (1280, 1280 | 3680, 161..=256) => {
+        // Just over 128 rows, two 128-wide tiles leave much of the
+        // second tile idle. Keep the same 32-deep split boundaries.
+        (3680, 1280, 129..=192) => (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6, 0),
+        (1280, 1280 | 3680, 161..=192) => {
+            (CUBLASLT_MATMUL_TILE_64x64, CUBLASLT_MATMUL_STAGES_32x6, 3)
+        }
+        (1280, 1280 | 3680, 193..=256) => {
             (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_32x4, 3)
         }
         (1280, 1280 | 3680, 257..=288) | (3680, 1280, 65..=96) => {
@@ -120,7 +126,7 @@ fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
         }
         (1280, 3680, 97..=128) => (CUBLASLT_MATMUL_TILE_256x64, CUBLASLT_MATMUL_STAGES_32x4, 6),
         (1280, 3680, 129..=160) => (CUBLASLT_MATMUL_TILE_256x64, CUBLASLT_MATMUL_STAGES_32x4, 4),
-        (3680, 1280, 129..=256) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, 0),
+        (3680, 1280, 193..=256) => (CUBLASLT_MATMUL_TILE_128x128, CUBLASLT_MATMUL_STAGES_64x3, 0),
         _ => return None,
     };
     Some(Config {
