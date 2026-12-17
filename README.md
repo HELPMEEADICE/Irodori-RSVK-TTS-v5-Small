@@ -68,13 +68,15 @@ Invoke-RestMethod http://127.0.0.1:9880/healthz
 | 路径 | 用途 |
 | --- | --- |
 | GET /healthz、/stats、/devices | 队列、最近一次推理、显存统计、可用设备 |
-| POST /v1/irodori/synthesize、/ | text、seed、seconds、num_steps、reference_audio、voice_caption、style_caption 等，返回 48 kHz 单声道 WAV 或 PCM |
+| POST /v1/irodori/synthesize、GET 或 POST / | text、seed、seconds、num_steps、reference_audio、voice_caption、style_caption 等，返回 48 kHz 单声道 WAV、PCM、FLAC、Ogg Vorbis 或 MP3 |
 | POST /v1/audio/speech | input 模式直接输出，兼容 text 模式的音频 ID 或 24 kHz NDJSON |
-| GET /v1/voices、POST /change_refer | 读 voices 子目录的 voice.json 及设置默认参考 |
+| GET /v1/voices、GET 或 POST /change_refer | 读 voices 子目录的 voice.json 及设置默认参考 |
 | WS /api-ws/v1/realtime | session.update、input_text_buffer.append、session.finish、response.cancel |
-| POST /control | 本机可发 `{"command":"exit"}` |
+| GET 或 POST /control | 本机可发 `{"command":"exit"}` 或 `{"command":"restart"}` |
 
-流式模式按文本短语依次完成 40 步推理，再发送该段。原生接口使用 `stream:true`，可设 `response_format:"pcm"`。多段 WAV 只发送一次头，读取到 EOF。WebSocket 客户端需响应 ping。取消在单段推理完成后检查。当前不提供原项目所有音频封装、LoRA、离线声纹文件或多候选输出。HTTP 变速采用原生 WSOLA，与 FFmpeg atempo 的采样点有差异。服务启动时映射权重，首次使用各模块时按需上传，model.warmup 可启用预热。
+非流式请求可用 `response_format` 或 `media_type` 选择 `wav`、`pcm`、`flac`、`ogg`、`mp3`。speech 的 text 模式仅支持 WAV，使用 `GET /v1/audio/{id}` 下载 24 kHz 音频。预设按请求刷新，配置项 `voices.default_voice` 选择默认名称，`audio.format` 和 `audio.speed` 设置输出默认值。显式 `style_caption` 优先于 emotion_text、emotion、emo_text、instructions、instruct。常见中文情绪短语转为日语，未识别的整句原样传递。
+
+流式模式按文本短语依次完成 40 步推理，再发送该段。原生接口使用 `stream:true`，可设 `response_format:"pcm"`。多段 WAV 只发送一次头，读取到 EOF。WebSocket 客户端需响应 ping。取消在单段推理完成后检查。当前不提供 LoRA、离线声纹文件或多候选输出。HTTP 变速采用原生 WSOLA，与 FFmpeg atempo 的采样点有差异。服务启动时映射权重，首次使用各模块时按需上传，model.warmup 可启用预热。
 
 ## 从源码构建
 
@@ -96,4 +98,3 @@ cargo build --locked --release --no-default-features --features cuda
 ## 许可证与模型
 
 本项目源码以 [GNU GPL v3.0](LICENSE) 发布。原始模型权重不包含在仓库或发行 ZIP 中，其使用与分发需遵循各自上游条款：[Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) 和 [Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)。上游许可证文本保留在 [licenses](licenses/)；第三方依赖亦有各自的许可条款。
-

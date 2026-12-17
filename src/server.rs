@@ -59,7 +59,10 @@ struct State {
     clients: AtomicUsize,
     info: Mutex<Value>,
     devices: Value,
-    voices: BTreeMap<String, Value>,
+    voice_dir: String,
+    default_voice: String,
+    audio: Value,
+    restart: AtomicBool,
     default_ref: Mutex<Option<Reference>>,
     files: Mutex<VecDeque<Download>>,
 }
@@ -149,7 +152,16 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         clients: AtomicUsize::new(0),
         info: Mutex::new(e.info()),
         devices: devices(),
-        voices: voices(cfg["voices"]["directory"].as_str().unwrap_or("voices")),
+        voice_dir: cfg["voices"]["directory"]
+            .as_str()
+            .unwrap_or("voices")
+            .into(),
+        default_voice: cfg["voices"]["default_voice"]
+            .as_str()
+            .unwrap_or("default")
+            .into(),
+        audio: cfg["audio"].clone(),
+        restart: AtomicBool::new(false),
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
     });
@@ -191,6 +203,12 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(2);
     while state.clients.load(SeqCst) > 0 && Instant::now() < until {
         thread::sleep(Duration::from_millis(20));
+    }
+    if state.restart.load(SeqCst) {
+        drop(e);
+        std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .spawn()?;
     }
     Ok(())
 }
@@ -379,7 +397,9 @@ fn voices(dir: &str) -> BTreeMap<String, Value> {
                     }
                 }
             }
-            map.insert(name, profile);
+            if !name.is_empty() && refs(&profile, true).is_ok() {
+                map.insert(name, profile);
+            }
         }
     }
     map
@@ -400,6 +420,12 @@ fn speed(body: &Value) -> Result<f64> {
 }
 fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<Request> {
     if route == SPEECH {
+        for key in ["model", "language_type", "voice"] {
+            ensure!(
+                body.get(key).is_none_or(Value::is_string),
+                "Invalid voice or language"
+            );
+        }
         let model = body["model"].as_str().unwrap_or(MODEL).to_ascii_lowercase();
         ensure!(matches!(model.as_str(), MODEL | LEGACY), "Invalid model");
     }
@@ -407,20 +433,25 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
         !flag(&body["lora_id"]) && !flag(&body["lora_adapter"]),
         "LoRA unavailable"
     );
+    crate::emotion::apply(&mut body)?;
     let mut references = refs(&body, local)?;
-    let name = body["voice"].as_str().or_else(|| {
-        if references.is_none() {
-            body["speaker"].as_str()
-        } else {
-            None
-        }
-    });
+    let name = body["voice"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if references.is_none() {
+                body["speaker"].as_str()
+            } else {
+                None
+            }
+        });
     let use_default = route != NATIVE && references.is_none() && !flag(&body["voice_caption"]);
     if name.is_some() || use_default {
-        let name = name.unwrap_or("default");
-        let profile = state.voices.get(name).context("Invalid voice")?;
+        let name = name.unwrap_or(&state.default_voice);
+        let profiles = voices(&state.voice_dir);
+        let profile = profiles.get(name).context("Invalid voice")?;
         if references.is_none() && !flag(&body["voice_caption"]) {
-            if name == "default" {
+            if name == state.default_voice {
                 references = state.default_ref.lock().unwrap().clone();
             }
             if references.is_none() {
@@ -444,8 +475,10 @@ fn options(state: &State, mut body: Value, route: &str, local: bool) -> Result<R
     ] {
         map.remove(key);
     }
-    if let Some(s) = map.remove("input") {
-        map.insert("text".into(), s);
+    if route == SPEECH {
+        if let Some(s) = map.remove("input") {
+            map.insert("text".into(), s);
+        }
     }
     for key in ["seed", "num_steps", "steps"] {
         if map.get(key).is_some_and(Value::is_null) {
@@ -586,7 +619,13 @@ fn legacy_wav(pcm: &[u8]) -> Vec<u8> {
     wav.extend_from_slice(pcm);
     wav
 }
-fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Output> {
+fn synthesize(state: &State, mut body: Value, route: &str, local: bool) -> Result<Output> {
+    if body.get("speed").is_none()
+        && body.get("speed_factor").is_none()
+        && !state.audio["speed"].is_null()
+    {
+        body["speed"] = state.audio["speed"].clone();
+    }
     let speed = speed(&body)?;
     let legacy = route == SPEECH && body.get("input").is_none();
     let streaming = ["stream", "stream_mode", "streaming_mode"]
@@ -594,12 +633,17 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
         .any(|k| flag(&body[*k]));
     let fmt = body["response_format"]
         .as_str()
+        .filter(|s| !s.is_empty())
         .or(body["media_type"].as_str())
+        .or_else(|| state.audio["format"].as_str().filter(|_| !legacy))
         .unwrap_or("wav")
         .to_ascii_lowercase();
     ensure!(
-        fmt == "wav" || (!legacy && fmt == "pcm"),
-        "Expected WAV or PCM format"
+        fmt == "wav"
+            || (!legacy
+                && (fmt == "pcm"
+                    || (!streaming && matches!(fmt.as_str(), "flac" | "ogg" | "mp3")))),
+        "Invalid format for this request"
     );
     let framed = body["stream_format"] == "framed";
     let cut = body["cut_punc"].as_str().unwrap_or_default().to_owned();
@@ -654,6 +698,7 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
         total += stats["total_ms"].as_f64().unwrap_or_default();
         queue += stats["queue_s"].as_f64().unwrap_or_default();
     }
+    let encoding = Instant::now();
     let samples = audio::tempo(samples, speed)?;
     let rate = if legacy { 24000 } else { 48000 };
     stats["speed"] = json!(speed);
@@ -667,14 +712,20 @@ fn synthesize(state: &State, body: Value, route: &str, local: bool) -> Result<Ou
         let wav = legacy_wav(&pcm);
         message(json!({"output":{"audio":{"id":state.store(wav)}}}))
     } else {
-        let mut bytes = audio::wav(&samples)?;
-        if fmt == "pcm" {
-            bytes.drain(..44);
-            data(bytes, "audio/pcm")
+        if !matches!(fmt.as_str(), "wav" | "pcm") {
+            let (bytes, mime) = crate::compressed::encode(&samples, &fmt)?;
+            data(bytes, mime)
         } else {
-            data(bytes, "audio/wav")
+            let mut bytes = audio::wav(&samples)?;
+            if fmt == "pcm" {
+                bytes.drain(..44);
+                data(bytes, "audio/pcm")
+            } else {
+                data(bytes, "audio/wav")
+            }
         }
     };
+    stats["encoding_s"] = json!(encoding.elapsed().as_secs_f64());
     Ok(Output::Single(
         response
             .with_header(header("X-Sample-Rate", rate))
@@ -686,13 +737,17 @@ fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output>
     let response = match route {
         "/healthz" | "/health" | "/stats" => message(state.health()),
         "/devices" => message(state.devices.clone()),
-        "/v1/voices" => message(json!({"data":state.voices.keys().map(|name|
+        "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
             json!({"voice":name,"speaker_name":name,"supported_models":[MODEL,LEGACY]})).collect::<Vec<_>>()})),
         "/lora/list" => message(json!({"active_lora_id":null,"active_speaker":null,"loras":{}})),
         "/lora/switch" | "/lora/unload" => bail!("LoRA unavailable"),
         "/control" => {
             ensure!(local, "Local control only");
-            ensure!(body["command"] == "exit", "Expected exit");
+            match body["command"].as_str() {
+                Some("restart") => state.restart.store(true, SeqCst),
+                Some("exit") => (),
+                _ => bail!("Expected restart or exit"),
+            }
             state.stop.store(true, SeqCst);
             message(Value::Null)
         }
@@ -725,6 +780,18 @@ fn handle(mut http: Http, state: &State) -> Result<()> {
         h.field.equiv("Sec-Fetch-Site") && h.value.as_str().eq_ignore_ascii_case("cross-site")
     }) {
         http.respond(message(json!({"detail":"Cross-site request denied"})).with_status_code(403))?;
+        return Ok(());
+    }
+    use tiny_http::Method::{Get, Post};
+    let allowed = match route_name.as_str() {
+        SPEECH | NATIVE => http.method() == &Post,
+        "/" | "/change_refer" | "/control" => matches!(http.method(), Get | Post),
+        "/healthz" | "/v1/voices" => http.method() == &Get,
+        p if p.starts_with("/v1/audio/") => http.method() == &Get,
+        _ => true,
+    };
+    if !allowed {
+        http.respond(message(json!({"detail":"Method Not Allowed"})).with_status_code(405))?;
         return Ok(());
     }
     if route_name == "/api-ws/v1/realtime" {

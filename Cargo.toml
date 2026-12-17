@@ -25,6 +25,9 @@ tungstenite="0.29"
 base64="0.22"
 serde_yaml="0.9"
 ctrlc="3"
+shine-rs = { version = "0.1.6", default-features = false }
+vorbis-enc = { version = "0.1.2", default-features = false }
+flacenc = { version = "0.5.1", default-features = false }
 [features]
 default=["cuda","vulkan"]
 cuda=["dep:iro-cuda"]
