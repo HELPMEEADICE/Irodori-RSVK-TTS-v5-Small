@@ -899,17 +899,22 @@ impl Cuda {
         for (j, branches) in op.branches.chunks(op.batch).enumerate() {
             let shift = (j * op.batch * rows) as u64 * row_bytes;
             let mut keys = [0u32; 3];
-            for (n, ctx) in keys.iter_mut().zip(branches) {
-                *n = (rows + ctx.iter().map(|t| t.2).sum::<usize>()) as u32;
+            // Match ContextSpans in flash.cu. Unused entries have zero length.
+            let mut spans = [[[0u64; 3]; 5]; 3];
+            for (z, ctx) in branches.iter().enumerate() {
+                keys[z] = rows as u32;
+                for (slot, &(k, v, n)) in spans[z].iter_mut().zip(ctx) {
+                    let len = n * D;
+                    *slot = [self.fp(k, len)?, self.fp(v, len)?, (len / 2) as u64];
+                    keys[z] += n as u32;
+                }
             }
+            let max_keys = *keys.iter().max().unwrap() as usize;
             if let Some(p) = &mut self.profile {
-                p.tag(
-                    "PackedAttention",
-                    [rows, *keys.iter().max().unwrap() as usize, 20 * op.batch],
-                );
+                p.tag("PackedAttention", [rows, max_keys, 20 * op.batch]);
             }
             let cfg = LaunchConfig {
-                grid_dim: (pairs.div_ceil(256) as u32, 1, op.batch as u32),
+                grid_dim: ((max_keys * D / 2).div_ceil(256) as u32, 1, op.batch as u32),
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
@@ -928,6 +933,7 @@ impl Cuda {
                     .arg(&10000f32)
                     .arg(&(op.start as f32))
                     .arg(&((op.max_keys * D / 2) as u32))
+                    .arg(&spans)
                     .launch(cfg)?;
             });
             if op.batch == 1 {
@@ -936,17 +942,13 @@ impl Cuda {
                     [pq, pk, pv],
                     rows,
                     keys[0] as usize,
-                    &branches[0],
+                    &[],
                     Some(g0 + shift),
                 )?;
                 continue;
             }
             // The batch contains every branch. Reserve equal K/V strides but
             // never append padding to the logical sequence.
-            for (z, ctx) in branches.iter().enumerate() {
-                let offset = z as u64 * kv_bytes;
-                self.pack_context(pk + offset, pv + offset, rows, ctx)?;
-            }
             let cfg = LaunchConfig {
                 grid_dim: (rows.div_ceil(64) as u32, 20, op.batch as u32),
                 block_dim: (128, 1, 1),
@@ -1942,6 +1944,9 @@ impl Backend for Cuda {
         let branch = rows / branches.len();
         let mut max_keys = branch;
         for ctx in branches {
+            if ctx.len() > 5 {
+                return Ok(false);
+            }
             let mut keys = branch;
             for &(k, v, n) in ctx {
                 ensure!(n > 0 && k != out && v != out, "invalid QKV context");

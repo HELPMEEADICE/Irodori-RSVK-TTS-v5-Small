@@ -55,12 +55,34 @@ __device__ __forceinline__ float2 qkv_norm(ushort2 a,float2 w) {
     float inv=rsqrtf(sum*(1.f/64)+1e-5f);
     return make_float2(round_mixed(0,x*inv*w.x),round_mixed(0,y*inv*w.y));
 }
+// By-value launch data, three branches with up to five condition spans.
+struct ContextSpans {
+    struct Span { const float2 *key, *value; unsigned long long pairs; };
+    Span branch[3][5];
+};
 extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
         const ushort2 *src_q,const ushort2 *src_k,const unsigned *src_v,
-        const float2 *qw,const float2 *kw,int length,float theta,float start,int kv_pairs) {
+        const float2 *qw,const float2 *kw,int length,float theta,float start,int kv_pairs,
+        const __grid_constant__ ContextSpans ctx) {
     // length is a whole number of heads (one full warp per 64 channels).
     int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=length) return;
+    if(i>=length) {
+        int j=i-length;
+        #pragma unroll
+        for(int t=0;t<5;t++) {
+            const auto &span=ctx.branch[blockIdx.z][t];
+            int n=(int)span.pairs;
+            if(j<n) {
+                int dst=blockIdx.z*kv_pairs+i;
+                float2 a=span.key[j], b=span.value[j];
+                k[dst]=pair_bits<false>(a.x,a.y);
+                v[dst]=pair_bits<false>(b.x,b.y);
+                return;
+            }
+            j-=n;
+        }
+        return;
+    }
     // RoPE restarts at the same position for each CFG branch. Keep i local
     // and offset only the storage, leaving space after K/V for context.
     int src=blockIdx.z*length+i, dst=blockIdx.z*kv_pairs+i;

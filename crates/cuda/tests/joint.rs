@@ -66,6 +66,11 @@ fn packed_qkv() -> Result<()> {
         if branches == 3 {
             ctx[1].push((tensor(g, 9, &mut seed)?, tensor(g, 9, &mut seed)?, 9));
         }
+        if m == 768 {
+            for n in [1, 2, 7, 17, 37] {
+                ctx[2].push((tensor(g, n, &mut seed)?, tensor(g, n, &mut seed)?, n));
+            }
+        }
         let mut alloc = || g.alloc(len * 4);
         let [y, v, gate, q, k, buf, tmp] = [
             alloc()?,
@@ -167,6 +172,7 @@ fn packed_qkv() -> Result<()> {
         assert!(g.packed_attention(x, x, weights, &ctx, m, start).is_err());
         assert!(g.packed_attention(y, x, weights, &[], m, start).is_err());
         assert!(!g.packed_attention(y, x, weights, &[vec![(v, k, 40_000)]], m, start)?);
+        assert!(!g.packed_attention(y, x, weights, &[vec![(v, k, 1); 6]], m, start)?);
         for id in [x, y, v, gate, q, k, buf, tmp] {
             g.free(id)?;
         }
