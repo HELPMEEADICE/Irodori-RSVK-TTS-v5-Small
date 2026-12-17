@@ -48,6 +48,21 @@ $meta.references.bf16
 
 每次合成前后均重新核对 EXE，若在批次中被替换，对应案例记为失败。`flags` 只记录启动时已设置的相关开关，`IRO_INJECT_DIR` 只显示是否存在。`suite.py` 继承环境，正式验收宜使用无注入、无追踪筛选、无强制关图的独立会话。`references` 按样例记录参考清单、原始噪声和 WAV 的 SHA256，以及捕获时的 PyTorch 版本、精度和两项 TF32 设置。命中缓存时，当前环境变量不能证明当初捕获的实际调度。旧批次仍可汇总，缺少 `run.json` 时另查当次执行日志与保留的二进制。
 
+### Vulkan BF16 主模型的实验解码验证
+
+仅在开发验证进程中设置 `IRO_GOLDEN_VULKAN_FP16=1`。验证脚本只给 Vulkan BF16 合成命令添加 `--decoder-math fp16_acc32`，追踪和生产回放均要求报告 `codec=fp32`、`codec_math=fp16_acc32`、`decoder_tf32_scope=off`。FP32 主模型、CUDA 和 Python 参考捕获保持原配置。混合套件以 run.json 的 case_codec_math 为逐项请求记录。未设置该变量时 Vulkan 默认仍按严格 FP32 验收。
+
+~~~powershell
+$env:IRO_GOLDEN_VULKAN_FP16 = '1'
+try {
+    ./tools/golden/compare-suite.ps1 -Reference $ref -Exe $exe -Backend vulkan -Cases bf16 -ReuseOnly -Replay
+} finally {
+    Remove-Item Env:IRO_GOLDEN_VULKAN_FP16
+}
+~~~
+
+`bf16_cases.py`、`candidates.py` 和 `long.py` 也识别该变量。可在同批次用 `--variant strict:IRO_GOLDEN_VULKAN_FP16=0` 和 `--variant half:IRO_GOLDEN_VULKAN_FP16=1` 显式覆盖环境值，单候选脚本需分批运行。新旧构建逐位复测用 `replay.py` 时，按原批次设置该变量。比较不同数学模式时分别执行带追踪和生产回放的数值回归，另行检查接缝和实际试听。
+
 ## 回归阈值
 
 所有必需文件都必须存在，元素数量相同、非空且无 NaN 或 Inf。全部词元 ID 和初始噪声必须逐字节一致。脚本检查每个分支的编码层、首步每个注意力与 Transformer 块、40 步速度和 41 个状态、最终 latent、编解码各级以及 FP32 音频与 PCM16 WAV。

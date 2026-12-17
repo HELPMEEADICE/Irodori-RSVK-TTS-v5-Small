@@ -143,7 +143,7 @@ def replay(args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("IRO_")}
     env.update(flags)
     suite.write(out / "run.json", dict(label=label, flags=flags, backend=args.backend,
-                requested_codec_math=suite.requested_math(env, args.backend),
+                requested_codec_math=suite.requested_math(env, args.backend, "bf16"),
                 exe_sha256=suite.digest(args.exe), manifest_sha256=suite.digest(ref / "manifest.json")))
     common = ["--text", TEXT, "--noise", ref / "noise.f32", "--seconds", "60"]
     wav = out / "replay.wav"
@@ -227,7 +227,7 @@ def main():
         return 0
     if not args.out or not args.backend:
         p.error("replay requires --backend and --out")
-    variants = args.variant or [("default", {})]
+    variants = args.variant or [candidates.variant("default")]
     if len(variants) == 1:
         args.variant = variants[0]
         return replay(args)

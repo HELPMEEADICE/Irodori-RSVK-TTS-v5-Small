@@ -7,12 +7,15 @@ param(
     [Parameter(Mandatory=$true)][string]$Out,
     [string]$Exe='target/release/irodori.exe',
     [ValidateSet('cuda','vulkan')][string[]]$Backend=@('cuda','vulkan'),
+    [ValidateSet('fp32','tf32','fp16_acc32')][string]$DecoderMath,
     [int[]]$Seconds=@(31,32,33,34,35,36,40,60,31)
 )
 $ErrorActionPreference='Stop'
 if(Test-Path -LiteralPath $Out){throw 'Choose a new directory'}
 if(!$Seconds.Count){throw 'No requests'}
 New-Item -ItemType Directory -Path $Out | Out-Null
+$mathArgs=@()
+if($DecoderMath){$mathArgs=@('--decoder-math',$DecoderMath.ToLowerInvariant())}
 $previous=$env:IRO_POOL_TRIM
 try {
     foreach($engine in $Backend){
@@ -20,7 +23,7 @@ try {
         foreach($trim in 0,1){
             $env:IRO_POOL_TRIM="$trim"
             $path=Join-Path $Out "$engine-$trim.jsonl"
-            & $Exe benchmark --backend $engine --mixed --seconds ($Seconds -join ',') --seed 42 --warmup 0 --runs $Seconds.Count --budget-mib 6144 --verify-hashes > $path
+            & $Exe benchmark --backend $engine --mixed --seconds ($Seconds -join ',') --seed 42 --warmup 0 --runs $Seconds.Count --budget-mib 6144 --verify-hashes @mathArgs > $path
             if($LASTEXITCODE){throw "Replay failed for $engine with trim=$trim"}
             $logs[$trim]=@(Get-Content -LiteralPath $path | ConvertFrom-Json | Where-Object last)
             if($logs[$trim].Count -ne $Seconds.Count){throw "Incomplete $path"}
@@ -30,6 +33,7 @@ try {
             $a=$logs[0][$i]
             $b=$logs[1][$i]
             foreach($sample in $a,$b){
+                if($DecoderMath -and $sample.codec_math -ne $DecoderMath){throw 'Unexpected decoder mode'}
                 if($sample.last.steps -ne 40 -or $sample.last.samples -ne $Seconds[$i]*48000 -or
                     $sample.last.seed -ne 42+$i -or $sample.dtype -ne 'bf16' -or $sample.codec -ne 'fp32' -or
                     $sample.fp32_sha256 -notmatch '^[0-9a-f]{64}$' -or $sample.wav_sha256 -notmatch '^[0-9a-f]{64}$'){

@@ -28,6 +28,9 @@ def variant(raw):
                 key in {"IRO_INJECT_DIR", "IRO_TRACE_FILTER", "IRO_TRACE_STEP", "IRO_NO_GRAPH"}):
             raise argparse.ArgumentTypeError(f"invalid or duplicate flag {part}")
         flags[key] = value
+    # The Golden-only decoder option is recorded alongside the explicit flags.
+    if suite.VK_FP16_FLAG in os.environ:
+        flags.setdefault(suite.VK_FP16_FLAG, os.environ[suite.VK_FP16_FLAG])
     return label, flags
 
 
@@ -51,12 +54,13 @@ def validate(root, case):
 
 
 def synth(args, backend, common, env, work, name, extra):
+    mode = suite.requested_math(env, backend, "bf16")
     cmd = [args.exe, "synthesize", "--backend", backend, "--models", args.models, "--dtype", "bf16",
-           "--steps", "40", "--seed", "42", "--no-trim", *common, *extra]
+           "--steps", "40", "--seed", "42", "--no-trim", *suite.decoder_args(mode), *common, *extra]
     with (work / f"{name}.json").open("wb") as out, (work / f"{name}.log").open("wb") as err:
         subprocess.run(cmd, env=env, stdout=out, stderr=err, check=True)
     stats = json.loads((work / f"{name}.json").read_text("utf8"))
-    suite.codec_math(stats, suite.requested_math(env, backend))
+    suite.codec_math(stats, mode)
     if (stats["backend"], stats["dtype"], stats["codec"], stats["sample_rate"],
         stats["last"]["steps"], stats["last"]["seed"]) != (backend, "bf16", "fp32", 48000, 40, 42):
         raise ValueError("backend, dtype, codec, sample rate, steps or seed mismatch")
@@ -74,7 +78,7 @@ def fixed(args, backend, env, ref, spec, work):
     synth(args, backend, common, env, work, "stats",
           ["--output", work / "audio.wav", "--trace", work, "--tile", "0"])
     errors = suite.compare("bf16", ref, work, replay=True, backend=backend,
-                           expected_math=suite.requested_math(env, backend))
+                           expected_math=suite.requested_math(env, backend, "bf16"))
     pairs = json.loads((work / "report.json").read_text("utf8"))["pairs"]
     replay = pairs["replay.wav"]
     x, y = audio.read(ref / "audio.wav"), audio.read(work / "replay.wav")
@@ -128,7 +132,7 @@ def main():
     p.add_argument("--keep-traces", action="store_true", help="retain all temporary tensors including decoder")
     p.add_argument("--plan", action="store_true", help="verify caches and candidate options on CPU only")
     args = p.parse_args()
-    variants = args.variant or [("default", {})]
+    variants = args.variant or [variant("default")]
     if len(set(label.lower() for label, _ in variants)) != len(variants):
         p.error("variant names must be unique")
     cases = ["short", "passage", "duration"]

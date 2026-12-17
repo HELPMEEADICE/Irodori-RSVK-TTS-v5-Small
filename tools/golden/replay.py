@@ -56,12 +56,12 @@ def jobs(args):
                 raise ValueError(f"{key}: prior report, replay or cache mismatch")
             stats = read(old / "replay-stats.json")
             math_mode = suite.codec_math(stats, report.get("codec_math"))
-            if not args.check_existing and suite.requested_math(os.environ, backend) not in ("auto", math_mode):
+            if not args.check_existing and suite.requested_math(os.environ, backend, case) not in ("auto", math_mode):
                 raise ValueError(f"{key}: decoder math must match the baseline ({math_mode})")
             scope = stats.get("decoder_tf32_scope", flags.get("IRO_CUDA_TF32_OPS", "all")) if math_mode == "tf32" else "off"
             if not args.check_existing and math_mode == "tf32" and os.environ.get("IRO_CUDA_TF32_OPS", scope) != scope:
                 raise ValueError(f"{key}: TF32 scope must match the baseline ({scope})")
-            yield key, [*command, "--backend", backend], expected, noise, math_mode, scope
+            yield key, [*command, "--backend", backend, *suite.decoder_args(math_mode)], expected, noise, math_mode, scope
 
 
 def check(path, row):

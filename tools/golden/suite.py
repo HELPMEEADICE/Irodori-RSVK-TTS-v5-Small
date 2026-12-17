@@ -50,8 +50,17 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def requested_math(env, backend):
+VK_FP16_FLAG = "IRO_GOLDEN_VULKAN_FP16"
+
+
+def requested_math(env, backend, dtype=None):
     if backend == "vulkan":
+        if dtype == "bf16":
+            flag = env.get(VK_FP16_FLAG, "0")
+            if flag not in ("0", "1"):
+                raise ValueError(f"{VK_FP16_FLAG} must be 0 or 1")
+            if flag == "1":
+                return "fp16_acc32"
         return "fp32"
     flag = env.get("IRO_CUDA_TF32")
     if flag is None:
@@ -59,6 +68,10 @@ def requested_math(env, backend):
     if flag not in ("0", "1"):
         raise ValueError("IRO_CUDA_TF32 must be 0 or 1")
     return "tf32" if flag == "1" else "fp32"
+
+
+def decoder_args(mode):
+    return ["--decoder-math", mode] if mode == "fp16_acc32" else []
 
 
 def codec_math(stats, expected=None):
@@ -70,13 +83,15 @@ def codec_math(stats, expected=None):
     if "decoder_tf32_supported" in stats and (type(supported) is not bool or "codec_math" not in stats):
         raise ValueError("expected decoder_tf32_supported bool and explicit codec_math")
     scope = stats.get("decoder_tf32_scope")
-    if scope is not None and (not scope or (scope == "off") != (actual == "fp32")):
+    if actual == "fp16_acc32" and (backend != "vulkan" or stats.get("dtype") != "bf16" or scope != "off"):
+        raise ValueError("fp16_acc32 requires Vulkan BF16 with TF32 off")
+    if scope is not None and (not scope or (scope == "off") != (actual != "tf32")):
         raise ValueError("inconsistent decoder TF32 scope")
     if expected == "auto":
         # Before capability reporting, the binary selected strict FP32
         # unless TF32 was requested. Use its recorded effective policy.
         expected = actual if supported is None else ("tf32" if backend == "cuda" and supported else "fp32")
-    if (stats["codec"] != "fp32" or actual not in ("tf32", "fp32")
+    if (stats["codec"] != "fp32" or actual not in ("tf32", "fp32", "fp16_acc32")
             or actual == "tf32" and (backend != "cuda" or supported is False)
             or expected is not None and actual != expected):
         raise ValueError(f"unexpected codec storage/math {stats['codec']}/{actual}, expected fp32/{expected}")
@@ -87,7 +102,7 @@ def run_metadata(args, backends, jobs):
     # Keep local paths and unrelated environment variables out of run.json.
     # Only record project switches named in the runtime source, not user secrets.
     root = HERE.parents[1]
-    keys = {"CUDA_VISIBLE_DEVICES", "CUDA_MODULE_LOADING", "CUDA_FORCE_PTX_JIT",
+    keys = {VK_FP16_FLAG, "CUDA_VISIBLE_DEVICES", "CUDA_MODULE_LOADING", "CUDA_FORCE_PTX_JIT",
             "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE", "IRODORI_SDPA_CUDNN",
             "IRODORI_SDPA_BUCKETS", "IRODORI_ATTENTION_BACKEND"}
     for directory in ("src", "crates/cuda/src", "crates/vulkan/src"):
@@ -107,7 +122,9 @@ def run_metadata(args, backends, jobs):
     return dict(started_utc=datetime.now(timezone.utc).isoformat(), exe_sha256=digest(args.exe),
                 suite_sha256=digest(HERE / "suite.py"), backends=backends, cases=list(references),
                 steps=STEPS, seed=SEED, replay=args.replay, limits=LIMITS, flags=flags,
-                requested_codec_math={b: requested_math(os.environ, b) for b in backends},
+                requested_codec_math={b: requested_math(os.environ, b, "bf16" if args.cases == ["bf16"] else "fp32")
+                                      for b in backends},
+                case_codec_math={f"{b}-{c}": requested_math(os.environ, b, c) for b in backends for c in args.cases},
                 host=dict(system=platform.system(), version=platform.version(), machine=platform.machine(),
                           python=platform.python_version()), references=references)
 
@@ -344,14 +361,16 @@ def main():
             dst = directory / key
             if not args.plan:
                 dst.mkdir()
-            cmd = [*rust, "--backend", backend]
+            # Only the bf16 case uses a BF16 main model in the base suite.
+            mode = requested_math(os.environ, backend, case)
+            cmd = [*rust, "--backend", backend, *decoder_args(mode)]
             try:
                 synth([*cmd, "--tile", 0, "--trace", dst, "--output", dst / "audio.wav"], dst / "stats.json")
                 if args.replay:
                     synth([*cmd, "--output", dst / "replay.wav"], dst / "replay-stats.json")
                 if not args.plan:
                     results[key] = compare(case, ref, dst, args.replay, backend,
-                                           expected_math=metadata["requested_codec_math"][backend])
+                                           expected_math=metadata["case_codec_math"][key])
                 run([sys.executable, "-B", HERE / "audio.py", ref / "audio.wav", dst / "audio.wav",
                      "--report", dst / "spectral.json"], args.plan, dst / "spectral.log")
             except (subprocess.CalledProcessError, ValueError, OSError) as e:

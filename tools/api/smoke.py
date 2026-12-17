@@ -12,7 +12,7 @@ import requests
 p = argparse.ArgumentParser()
 p.add_argument("--exe", type=Path, default=Path("dist/irodori-both/irodori.exe"))
 p.add_argument("--backend", choices=["cuda", "vulkan"], required=True)
-p.add_argument("--decoder-math", choices=["auto", "fp32", "tf32"])
+p.add_argument("--decoder-math", choices=["auto", "fp32", "tf32", "fp16_acc32"])
 p.add_argument("--matrix", action="store_true")
 p.add_argument("--repeat", type=int, default=3)
 p.add_argument("--warmup", type=int, default=1)
@@ -51,6 +51,8 @@ try:
             if expected == "auto":
                 expected = "tf32" if args.backend == "cuda" and health.get("decoder_tf32_supported") else "fp32"
             assert health.get("codec_math", "fp32") == expected
+            if expected == "fp16_acc32":
+                assert args.backend == "vulkan" and health["decoder_tf32_scope"] == "off"
             print("decoder math", expected)
             break
         except requests.ConnectionError:

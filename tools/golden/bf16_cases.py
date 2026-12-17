@@ -96,7 +96,7 @@ def replay(args):
     env.update(flags)
     backends = ("cuda", "vulkan") if args.backend == "both" else (args.backend,)
     suite.write(args.out / "run.json", dict(candidate=name, flags=flags,
-                requested_codec_math={b: suite.requested_math(env, b) for b in backends},
+                requested_codec_math={b: suite.requested_math(env, b, "bf16") for b in backends},
                 exe_sha256=suite.digest(args.exe), limits=suite.LIMITS["bf16"]))
     summary = {}
     for case in args.cases:
@@ -105,7 +105,8 @@ def replay(args):
             key = f"{backend}-{case}"
             dst = args.out / key
             dst.mkdir()
-            cmd = [*rust, "--backend", backend]
+            mode = suite.requested_math(env, backend, "bf16")
+            cmd = [*rust, "--backend", backend, *suite.decoder_args(mode)]
             try:
                 for trace in (True, False):
                     stem, wav = ("stats", "audio.wav") if trace else ("replay-stats", "replay.wav")
@@ -115,7 +116,7 @@ def replay(args):
                         subprocess.run([*cmd, *params, "--output", dst / wav], env=runenv,
                                        check=True, stdout=out, stderr=log)
                 summary[key] = suite.compare(case, ref, dst, replay=True, backend=backend,
-                                             dtype="bf16", keys=keys(case), expected_math=suite.requested_math(env, backend))
+                                             dtype="bf16", keys=keys(case), expected_math=mode)
                 x, y = audio.read(ref / "audio.wav"), audio.read(dst / "replay.wav")
                 if len(x) != len(y):
                     raise ValueError("unaligned audio")
@@ -137,7 +138,7 @@ def main():
     p.add_argument("--cases", choices=CASES, nargs="+", default=CASES)
     p.add_argument("--backend", choices=("cuda", "vulkan", "both"), default="both")
     p.add_argument("--exe", type=Path, default=Path("target/release/irodori.exe"))
-    p.add_argument("--variant", type=candidates.variant, default=("default", {}))
+    p.add_argument("--variant", type=candidates.variant, default="default")
     p.add_argument("--out", type=Path)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true", help="list selected checkpoints and commands without a GPU")
@@ -156,7 +157,9 @@ def main():
             _, cmd, py = prepare(args, case)
             print(case, len(keys(case)), "pairs plus two WAVs", suite.LIMITS["bf16"])
             suite.run([sys.executable, "-B", HERE / "capture.py", *py], plan=True)
-            suite.run(cmd, plan=True)
+            for backend in (("cuda", "vulkan") if args.backend == "both" else (args.backend,)):
+                mode = suite.requested_math(args.variant[1], backend, "bf16")
+                suite.run([*cmd, "--backend", backend, *suite.decoder_args(mode)], plan=True)
         return 0
     if args.capture:
         capture(args)

@@ -123,11 +123,13 @@ def main():
             try:
                 run = read(path / "run.json") if (path / "run.json").exists() else plan
                 flags = dict(run.get("variants", [])).get(variant, run.get("flags", {}))
-                expected = suite.requested_math(flags, backend)
+                dtype = run.get("references", {}).get(case, {}).get("dtype", "bf16")
+                expected = suite.requested_math(flags, backend, dtype)
                 recorded = run.get("requested_codec_math", expected)
                 if isinstance(recorded, dict):
                     recorded = recorded[backend]
-                if recorded not in ("auto", "tf32", "fp32") or expected not in ("auto", recorded):
+                recorded = run.get("case_codec_math", {}).get(f"{backend}-{case}", recorded)
+                if recorded not in ("auto", "tf32", "fp32", "fp16_acc32") or expected not in ("auto", recorded):
                     raise ValueError("recorded decoder math and flags disagree")
                 row.update(details(path, case, backend, prior, recorded))
             except (KeyError, ValueError, TypeError, StopIteration, OSError) as exc:
