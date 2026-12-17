@@ -1,7 +1,7 @@
 param(
     [ValidateSet('cuda','vulkan','python')] [string]$Backend,
     [string]$Reference,
-    [ValidateSet('long','mixed','standard','reference','variable')] [string]$Case='mixed',
+    [ValidateSet('long','short','mixed','standard','reference','variable')] [string]$Case='mixed',
     [string]$Exe='target/release/irodori.exe',
     [string]$Out='artifacts',
     [string]$Voice,
@@ -23,6 +23,14 @@ if ($Case -eq 'long') {
     $seconds='60'
     $argumentsList+=@('--text',(Get-Content "$PSScriptRoot/long.txt" -Encoding UTF8 -Raw).Trim())
 }
+if ($Case -eq 'short') {
+    # Warm the changing shapes and the mobile GPU clocks for four full cycles.
+    # Aggregate individual records by seconds, never the combined median.
+    $seconds='1,2,3,4,5'
+    if (!$PSBoundParameters.ContainsKey('Warmup')) { $Warmup=20 }
+    if (!$PSBoundParameters.ContainsKey('Runs')) { $Runs=25 }
+    $argumentsList+='--mixed'
+}
 if ($Case -eq 'mixed'){
     $seconds='1,20,5,45,10,30,60,3,17,7'
     if (!$PSBoundParameters.ContainsKey('Runs')) { $Runs=100 }
@@ -40,7 +48,7 @@ if ($Case -eq 'reference'){
     else{$argumentsList+=@('--reference-audio',$Voice)}
 }
 New-Item -ItemType Directory -Force $Out | Out-Null
-foreach($flag in 'IRO_CUDA_EVENTS','IRO_VULKAN_TIMESTAMPS','IRO_STAGE_PROFILE','IRO_NO_GRAPH','IRO_INJECT_DIR',
+foreach($flag in 'IRO_CUDA_EVENTS','IRO_VULKAN_TIMESTAMPS','IRO_VULKAN_GRAPH_STATS','IRO_STAGE_PROFILE','IRO_NO_GRAPH','IRO_INJECT_DIR',
                  'IRO_CUDA_TF32_OPS','IRO_CUDA_TF32_FIXED','IRO_TF32_WINDOW','IRO_TRIM_STAGE2'){
     if(Test-Path "Env:$flag"){throw "Unset diagnostic option $flag for a production benchmark"}
 }
