@@ -5,13 +5,13 @@
 // bias nor skip. Each output column corresponds to one channel/tap.
 layout(constant_id=0) const bool upsample=false;
 layout(local_size_x=16,local_size_y=8) in;
-layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
 layout(set=0,binding=2,std430) readonly buffer B { vec4 w[]; };
-layout(set=0,binding=3,std430) readonly buffer C { float skip[]; };
+layout(set=0,binding=3,std430) readonly buffer C { vec2 skip[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 shared float X[16][65];
-shared float W[16][97];
+shared float W[16][96];
 void main(){
     uint m=p[0],n=p[1];
     uint width=upsample?p[2]:n;
@@ -29,12 +29,13 @@ void main(){
                 [[unroll]] for(uint u=0;u<4;u++) X[j+u][z]=v[u];
             }
             vec4 v=w[(p[3]+(col+z)*width+q+j)/4];
-            [[unroll]] for(uint u=0;u<4;u++) W[j+u][z]=v[u];
+            [[unroll]] for(uint u=0;u<4;u++) W[j+u][z^(j*2)]=v[u];
         }
         barrier();
         [[unroll]] for(uint t=0;t<16;t++){
-            vec4 u=vec4(W[t][tx],W[t][tx+16],W[t][tx+32],W[t][tx+48]);
-            vec2 v=vec2(W[t][tx+64],W[t][tx+80]);
+            uint c=(tx*2)^((t&~3u)*2);
+            vec4 u=vec4(W[t][c],W[t][c+1],W[t][c+32],W[t][c+33]);
+            vec2 v=vec2(W[t][c+64],W[t][c+65]);
             [[unroll]] for(uint r=0;r<8;r++) {
                 float s=X[t][ty+8*r];
                 a[r]=fma(vec4(s),u,a[r]);
@@ -43,15 +44,19 @@ void main(){
         }
         barrier();
     }
-    [[unroll]] for(uint j=0;j<6;j++){
-        uint channel=col+tx+16*j;
-        float bias=upsample?0.:w[(p[4]+channel)/4][channel%4];
+    [[unroll]] for(uint j=0;j<3;j++){
+        uint channel=col+2*tx+32*j;
+        vec2 bias=vec2(0.);
+        if(!upsample){
+            uint i=p[4]+channel;
+            bias=vec2(w[i/4][i%4],w[(i+1)/4][(i+1)%4]);
+        }
         [[unroll]] for(uint r=0;r<8;r++){
             uint t=row+ty+8*r;
             if(t<m){
                 uint k=((upsample?0u:p[6])+t)*n+channel;
-                precise float z=(j<4?a[r][j]:b[r][j-4])+bias;
-                y[k]=upsample?z:z+skip[k];
+                precise vec2 z=(j==0?a[r].xy:(j==1?a[r].zw:b[r]))+bias;
+                y[k/2]=upsample?z:z+skip[k/2];
             }
         }
     }
