@@ -7,13 +7,15 @@
 layout(local_size_x=16,local_size_y=8) in;
 layout(constant_id=0) const uint mode=0;
 const bool residual=mode!=0;
-layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
 layout(set=0,binding=2,std430) readonly buffer B { vec4 w[]; };
 layout(set=0,binding=3,std430) readonly buffer C { float bias[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 shared float X[4][119];
-shared float W[28][97];
+// Each half warp owns three 32-channel stripes in pairs. A pair can
+// be loaded from shared memory and written to output as a single vec2.
+shared float W[28][96];
 void main(){
     uint m=p[0],n=p[1],d=p[2];
     uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
@@ -44,6 +46,9 @@ void main(){
             if(i>=96*7) break;
             uint offset=i/7, k=(i%7)*4;
             vec4 v=w[((col+offset)*n+q)*7/4+i%7];
+            // Permute pairs within each stripe so the seven adjacent
+            // weight vectors of one channel target different banks.
+            offset^=k;
             W[k][offset]=v.x;
             W[k+1][offset]=v.y;
             W[k+2][offset]=v.z;
@@ -51,8 +56,9 @@ void main(){
         }
         barrier();
         [[unroll]] for(uint i=0;i<28;i++){
-            vec4 u=vec4(W[i][tx],W[i][tx+16],W[i][tx+32],W[i][tx+48]);
-            vec2 v=vec2(W[i][tx+64],W[i][tx+80]);
+            uint c=(tx*2)^(i&~3u);
+            vec4 u=vec4(W[i][c],W[i][c+1],W[i][c+32],W[i][c+33]);
+            vec2 v=vec2(W[i][c+64],W[i][c+65]);
             [[unroll]] for(uint r=0;r<8;r++) {
                 float s=X[i/7][ty+8*r+(i%7)*d];
                 a[r]=fma(vec4(s),u,a[r]);
@@ -61,14 +67,17 @@ void main(){
         }
         barrier();
     }
-    [[unroll]] for(uint j=0;j<6;j++) {
-        uint channel=col+tx+16*j;
-        float c=bias[p[4]+channel];
+    [[unroll]] for(uint j=0;j<3;j++) {
+        uint channel=col+2*tx+32*j;
+        vec2 c=vec2(bias[p[4]+channel],bias[p[4]+channel+1]);
         [[unroll]] for(uint r=0;r<8;r++) {
             uint t=row+ty+8*r;
-            float value=(j<4?a[r][j]:b[r][j-4])+c;
-            if(residual) value=snake(value,bias[p[5]+channel],mode==2);
-            if(t<m)y[t*n+channel]=value;
+            vec2 value=(j==0?a[r].xy:(j==1?a[r].zw:b[r]))+c;
+            if(residual) {
+                value.x=snake(value.x,bias[p[5]+channel],mode==2);
+                value.y=snake(value.y,bias[p[5]+channel+1],mode==2);
+            }
+            if(t<m)y[(t*n+channel)/2]=value;
         }
     }
 }
