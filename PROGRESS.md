@@ -65,3 +65,11 @@ RTX 5080 Laptop，CUDA BF16，codec_math=tf32，decoder_tf32_scope=all，48 kHz�
 ## tui 单窗口启动（2026-12-17）
 
 9afbd55 的 start 脚本通过 irodori-monitor --launch -- --backend 启动服务。子进程 serve --monitor-ipc 从标准输入读取逐行 JSON 游标，从标准输出返回状态。管道 EOF 请求正常退出，退出码 75 请求监控重启子进程。Windows 使用 CREATE_NO_WINDOW，stderr 由监控单独读取。实测三个 Windows 脚本带自定义端口及模型目录，完成 HTTP 合成、IPC 状态更新和 Q 退出，auto 另测本地重启。Linux 脚本已更新，尚未实机测试。
+
+## Vulkan 采样优化（2026-12-17）
+
+从 1d1d013 恢复。21331d0 采用四子组协作矩阵和 K8 注意力共享内存补齐。d07c154 将三路引导的 MLP 分成两段，在已有工作区内覆盖 4500 行。1f9c583 增加图管线统计。RTX 5080 Laptop，long 60 秒，40 步，BF16，codec_math=fp32，decoder_tf32_scope=off，3+10 次中位从 2989.32 降至 2038.79 ms，严格 CUDA 1843.82 ms。外部同噪声带参考的长句 4085.42 → 2543.95 ms。详见[性能表](PERFORMANCE.md)和[分层结果](NUMERICAL_VALIDATION.md)。
+
+双端 32 项原阈值回归、40 组接缝、三句时长、14 组 Vulkan 生产哈希通过。短句未证明稳定改善。当前优先复查小矩阵分段归约、图中间复制和严格 FP32 残差卷积。仅在已验证的 PCI 设备启用宽管线，其他厂商与系统仍需实测。新采样未改变 CUDA 的 TF32 默认行为。所有改动仅本地提交。
+
+收尾验证使用 1f9c583 的推理源码。格式检查、工作区严格 Clippy、CheckModels、双端构建及实卡测试通过。check-reuse 两端各 9 次，CUDA / Vulkan 最终累计淘汰 3 / 51，两种波形哈希均与禁用回收时相同。九项解码模式、双端 API 各 16 项协议任务、15 项请求矩阵和 IPC 退出通过。Windows 双端 ZIP 校验 75 个条目及 SHA256，独立 PATH 冒烟通过。打包重新链接后的 EXE 哈希不同于性能测量时的冻结程序，双端冒烟 WAV 均与冻结程序模式测试的对应输出一致。此次未重发单后端安装包。

@@ -29,7 +29,9 @@ try {
              "benchmarks/phase2-cu-mlp.csv","benchmarks/phase2-vk-rf.csv",
              "benchmarks/phase2-numeric.csv","benchmarks/phase2-python-ieee.csv",
              "benchmarks/phase2-telemetry.csv","benchmarks/phase2-long.csv",
-             "benchmarks/phase2-validation.csv")
+             "benchmarks/phase2-validation.csv","benchmarks/vulkan-cta.csv",
+             "benchmarks/vulkan-cta-hashes.csv","benchmarks/vulkan-cta-numerics.csv",
+             "benchmarks/vulkan-cta-passage.csv")
     foreach($report in 'acceptance','sensors','memory','regression','http','age','reuse','release','release-http',
                         'release-sensors','release-numerics','release-regression','experiments','cubin',
                         'encoder','shortlt','alternating','tf32-aba','tf32-sensors','tf32-numerics',
