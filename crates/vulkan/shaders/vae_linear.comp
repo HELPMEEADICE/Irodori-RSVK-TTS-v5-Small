@@ -1,0 +1,69 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// Pointwise, im2col and transposed-convolution projections. Only the
+// cooperative matrix operands are narrowed. Keep all global tensors FP32.
+layout(local_size_x=128) in;
+layout(constant_id=0) const uint mode=0;
+const bool skip=mode==1;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
+layout(set=0,binding=2,std430) readonly buffer B { vec4 w[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float c[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared uvec2 X[64*9], W[64*9];
+shared float S[4*512];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+uvec2 pack4(vec4 v){ return uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw)); }
+void main(){
+    uint m=p[0],n=p[1],k=skip?n:p[2];
+    uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
+    uint col=gl_WorkGroupID.x*64;
+    if(row>=m) return;
+    uint sg=gl_SubgroupID, lane=gl_SubgroupInvocationID;
+    uint rm=(sg/2)*32,cn=(sg%2)*32;
+    uint j=gl_LocalInvocationIndex/8,v=gl_LocalInvocationIndex%8;
+    ACC acc[4];
+    [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
+    for(uint q=0;q<k;q+=32){
+        [[unroll]] for(uint i=0;i<4;i++){
+            uint r=j+i*16;
+            X[r*9+v]=row+r<m?pack4(x[((row+r)*k+q)/4+v]):uvec2(0);
+            W[r*9+v]=col+r<n?pack4(w[(p[3]+(col+r)*k+q)/4+v]):uvec2(0);
+        }
+        barrier();
+        [[unroll]] for(uint h=0;h<8;h+=4){
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> a,b;
+            coopMatLoad(a,X,rm*9+h,9,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b,X,(rm+16)*9+h,9,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint i=0;i<2;i++){
+                coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> f;
+                coopMatLoad(f,W,(cn+i*16)*9+h,9,gl_CooperativeMatrixLayoutColumnMajor);
+                acc[i]=coopMatMulAdd(a,f,acc[i]);
+                acc[i+2]=coopMatMulAdd(b,f,acc[i+2]);
+            }
+        }
+        barrier();
+    }
+    if(col+cn>=n) return;
+    uint base=sg*512, ch=col+cn+lane;
+    uint bi=p[4]+ch;
+    float bias=skip?w[bi/4][bi%4]:(p[4]!=0?c[ch]:0.);
+    [[unroll]] for(uint i=0;i<2;i++){
+        coopMatStore(acc[2*i],S,base,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*i+1],S,base+16,32,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        [[unroll]] for(uint t=0;t<16;t++){
+            uint r=row+rm+16*i+t;
+            if(r<m){
+                uint idx=(p[6]+r)*n+ch;
+                precise float z=S[base+t*32+lane]+bias;
+                y[idx]=skip?z+c[idx]:z;
+            }
+        }
+        subgroupBarrier();
+    }
+}

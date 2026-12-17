@@ -18,7 +18,8 @@ struct Opt {
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
     /// Decoder math. Auto selects TF32 on supported CUDA GPUs, FP32 elsewhere.
-    #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32"])]
+    /// Experimental fp16_acc32 is limited to validated Vulkan BF16 devices.
+    #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32", "fp16_acc32"])]
     decoder_math: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
     budget_mib: usize,
@@ -162,13 +163,13 @@ fn main() -> Result<()> {
             _ => anyhow::bail!("IRO_CUDA_TF32 must be 0 or 1"),
         },
     };
-    let enabled = match requested {
-        "auto" => e.supports_decoder_tf32(),
-        "tf32" => true,
-        "fp32" => false,
+    match requested {
+        "auto" => e.set_decoder_tf32(e.supports_decoder_tf32())?,
+        "tf32" => e.set_decoder_tf32(true)?,
+        "fp32" => e.set_decoder_tf32(false)?,
+        "fp16_acc32" => e.enable_fp16_decoder()?,
         _ => anyhow::bail!("invalid model.decoder_math"),
-    };
-    e.set_decoder_tf32(enabled)?;
+    }
     let decoder = e.decoder_math();
     eprintln!(
         "setup {:.2} ms (weights loaded on demand), decoder math {decoder}",

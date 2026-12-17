@@ -59,15 +59,23 @@ pub unsafe fn available(instance: &Instance, gpu: vk::PhysicalDevice) -> bool {
     {
         return false;
     }
+    has_shape(instance, gpu, vk::ComponentTypeKHR::from_raw(1000141000))
+}
+
+pub unsafe fn has_shape(
+    instance: &Instance,
+    gpu: vk::PhysicalDevice,
+    operand: vk::ComponentTypeKHR,
+) -> bool {
     let ext = ash::khr::cooperative_matrix::Instance::new(&instance.entry, &instance.raw);
     let Ok(props) = ext.get_physical_device_cooperative_matrix_properties(gpu) else {
         return false;
     };
-    let bf = vk::ComponentTypeKHR::from_raw(1000141000);
+
     props.iter().any(|p| {
         p.scope == vk::ScopeKHR::SUBGROUP
-            && p.a_type == bf
-            && p.b_type == bf
+            && p.a_type == operand
+            && p.b_type == operand
             && p.c_type == vk::ComponentTypeKHR::FLOAT32
             && p.result_type == vk::ComponentTypeKHR::FLOAT32
             && p.m_size == 16

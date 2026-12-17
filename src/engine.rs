@@ -198,6 +198,9 @@ impl Engine {
     pub fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
         self.d.configure_decoder(enabled)
     }
+    pub fn enable_fp16_decoder(&mut self) -> Result<()> {
+        self.d.configure_fp16_decoder()
+    }
     pub fn backend_name(&self) -> &str {
         &self.backend
     }

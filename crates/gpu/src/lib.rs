@@ -315,6 +315,10 @@ pub trait Backend {
     fn supports_decoder_tf32(&self) -> bool {
         false
     }
+    fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
+        anyhow::ensure!(!enabled, "FP16 VAE unavailable on this backend");
+        Ok(())
+    }
     fn set_decoder_tf32_scope(&mut self, _scope: &'static str) -> Result<()> {
         anyhow::bail!("TF32 decoder is not supported on this backend")
     }

@@ -31,7 +31,12 @@ pub const ENCODER_K16: usize = 29;
 pub const SHORT_PROJ: usize = 30;
 pub const SHORT_GATE: usize = 31;
 pub const SHORT_DOWN: usize = 32;
-pub const SHADERS: [&[u8]; 33] = [
+pub const VAE7: usize = 33;
+pub const VAE_RES7: usize = 34;
+pub const VAE_LINEAR: usize = 35;
+pub const VAE_RES1: usize = 36;
+pub const VAE_PACK: usize = 37;
+pub const SHADERS: [&[u8]; 38] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -65,6 +70,11 @@ pub const SHADERS: [&[u8]; 33] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/vae7.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/vae7.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/vae_linear.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/vae_linear.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/vae_pack.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -159,6 +169,31 @@ impl Grid {
         self.constants[1] = padded as u32;
         self.constants[11] = spans.len() as u32;
         true
+    }
+    pub fn specialize_vae_linear(&mut self) -> bool {
+        let [_, n, k, mixed, ..] = self.constants;
+        // Keep quantizer and waveform projections on the strict path.
+        if self.shader == UP96
+            || (self.shader == 2
+                && mixed == 0
+                && ((n, k) == (1536, 7168) || (n == k && matches!(n, 96 | 192 | 384 | 768))))
+        {
+            self.vae(VAE_LINEAR);
+            return true;
+        }
+        false
+    }
+    pub fn vae(&mut self, shader: usize) {
+        let [m, n, ..] = self.constants;
+        let [y, z] = split(m.div_ceil(64) as usize);
+        debug_assert!(n.is_multiple_of(96));
+        let tile = if matches!(shader, VAE7 | VAE_RES7) {
+            96
+        } else {
+            64
+        };
+        self.groups = [n.div_ceil(tile), y as u32, z as u32];
+        self.shader = shader;
     }
     pub fn specialize_upsample(&mut self) {
         let [m, n, k, mixed, bias, ..] = self.constants;
@@ -507,6 +542,32 @@ fn prefix_rows() {
         )
         .unwrap();
         assert_eq!(g.specialize_prefix().then_some(g.constants[7]), expected);
+    }
+}
+#[test]
+fn vae_projection_shapes() {
+    for (n, k, bf16, expected) in [
+        (1024, 32, false, false),
+        (1, 672, false, false),
+        (96, 96, true, false),
+        (1536, 7168, false, true),
+        (192, 192, false, true),
+        (96, 96, false, true),
+        (3072, 384, false, true),
+        (384, 192, false, true),
+        (128, 128, false, false),
+    ] {
+        let m = 65;
+        let mut grid = Grid::for_op(
+            Op::Linear { m, n, k, bf16 },
+            [m * n * 4, m * k * 4, n * k * 4, 0],
+        )
+        .unwrap();
+        grid.specialize_upsample();
+        assert_eq!(grid.specialize_vae_linear(), expected);
+        if expected {
+            assert_eq!(grid.groups, [n.div_ceil(64) as u32, 2, 1]);
+        }
     }
 }
 #[test]

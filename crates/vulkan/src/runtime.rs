@@ -17,7 +17,10 @@ mod profile;
 mod residual;
 #[cfg(test)]
 mod tail;
-use super::dispatch::{dit_interval, ENCODER_K16, SHORT_DOWN, SHORT_GATE, SHORT_PROJ};
+use super::dispatch::{
+    dit_interval, ENCODER_K16, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1,
+    VAE_RES7,
+};
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
@@ -69,6 +72,8 @@ struct Vulkan {
     legacy_gelu: bool,
     dit_split: bool,
     gemv_pair: bool,
+    vae: bool,
+    vae_weights: Option<Id>,
     group_modulations: bool,
     joint_limit: usize,
     efficient: bool,
@@ -228,6 +233,8 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
             legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
+            vae: false,
+            vae_weights: None,
             group_modulations: option("IRO_VULKAN_GROUP_MOD", true),
             // An explicit opt-in preserves the original unrestricted diagnostic.
             joint_limit: if option("IRO_VULKAN_JOINT", false) {
@@ -368,7 +375,10 @@ impl Vulkan {
                     eprintln!("Vulkan BF16 SDPA unavailable, using FP32 attention");
                 }
             }
-            if (i == SHUFFLE && !self.adapter.shuffle)
+            if matches!(
+                i,
+                VAE7 | VAE_RES7 | VAE_LINEAR | VAE_RES1 | super::dispatch::VAE_PACK
+            ) || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
                 || (i == FMA_MLP && !self.fma_mlp)
                 || (i == EFFICIENT && !self.efficient)
@@ -545,6 +555,58 @@ impl Vulkan {
         Ok(())
     }
 
+    fn pack_vae7(
+        &mut self,
+        w: vk::DescriptorBufferInfo,
+        n: usize,
+        tiled: bool,
+    ) -> Result<vk::DescriptorBufferInfo> {
+        // RF has finished. Leave the residual parameter header untouched.
+        // Tiled residuals can occupy the rest of the same page.
+        let bytes = (n * n * 7 * 2) as u64;
+        let align = self
+            .adapter
+            .props
+            .limits
+            .min_storage_buffer_offset_alignment
+            .max(16);
+        let offset = if n <= 384 {
+            ((n + 4) * n * 4) as u64
+        } else {
+            0
+        }
+        .next_multiple_of(align);
+        let shared = self
+            .mlp_scratch
+            .filter(|_| !tiled && self.capture.is_none())
+            .map(|id| self.arena.view(id))
+            .transpose()?;
+        let mut packed = if let Some(mut v) = shared.filter(|v| v.range >= offset + bytes) {
+            v.offset += offset;
+            v
+        } else {
+            let id = if let Some(id) = self.vae_weights {
+                id
+            } else {
+                let id = self.alloc(768 * 768 * 7 * 2)?;
+                self.vae_weights = Some(id);
+                id
+            };
+            self.arena.view(id)?
+        };
+        packed.range = bytes;
+        let mut constants = [0; 12];
+        constants[0] = n as u32;
+        self.enqueue(
+            Grid {
+                shader: super::dispatch::VAE_PACK,
+                groups: [(n / 16) as u32, (n / 32) as u32, 1],
+                constants,
+            },
+            [packed, w, w, w],
+        )?;
+        Ok(packed)
+    }
     fn gemv_mode(&self, n: usize, k: usize) -> u32 {
         match (self.gemv_pair, n, k) {
             (true, 3840, 1280) => 1,
@@ -936,6 +998,42 @@ impl Backend for Vulkan {
         }
         Ok(true)
     }
+    fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.pipelines[VAE_RES1] == vk::Pipeline::null() {
+            ensure!(
+                self.reference_schedule()
+                    && unsafe {
+                        super::coop::has_shape(
+                            &self._instance,
+                            self.adapter.gpu,
+                            vk::ComponentTypeKHR::FLOAT16,
+                        )
+                    },
+                "Vulkan VAE requires validated BF16 preset and FP16 16x16x16 cooperative matrices"
+            );
+            for (id, mode) in [
+                (super::dispatch::VAE_PACK, 0),
+                (VAE7, 0),
+                (
+                    VAE_RES7,
+                    if option("IRO_VULKAN_SNAKE", false) {
+                        2
+                    } else {
+                        1
+                    },
+                ),
+                (VAE_LINEAR, 0),
+                (VAE_RES1, 1),
+            ] {
+                ensure!(!SHADERS[id].is_empty(), "FP16 decoder shaders unavailable");
+                if self.pipelines[id] == vk::Pipeline::null() {
+                    self.pipelines[id] = unsafe { self.create_pipeline(SHADERS[id], mode)? };
+                }
+            }
+        }
+        self.vae = enabled;
+        Ok(())
+    }
     fn group_modulations(&self) -> bool {
         self.reference_schedule() && self.group_modulations
     }
@@ -1053,7 +1151,13 @@ impl Backend for Vulkan {
             "undersized conv7 buffer"
         );
         let wide = self.pipelines[CONV96] != vk::Pipeline::null();
-        self.enqueue(Grid::conv7(rows, channels, dilation, wide)?, views)?;
+        let mut grid = Grid::conv7(rows, channels, dilation, wide)?;
+        let mut views = views;
+        if self.vae {
+            views[2] = self.pack_vae7(views[2], channels, false)?;
+            grid.vae(VAE7);
+        }
+        self.enqueue(grid, views)?;
         Ok(true)
     }
     fn residual7(
@@ -1279,6 +1383,9 @@ impl Backend for Vulkan {
         grid.constants[9] = self.fp16 as u32;
         if self.reference_schedule() && self.pipelines[UP96] != vk::Pipeline::null() {
             grid.specialize_upsample();
+        }
+        if self.vae && grid.specialize_vae_linear() {
+            return self.enqueue(grid, buffers);
         }
         if self.pipelines[LAYER768] != vk::Pipeline::null()
             && self.round_linear

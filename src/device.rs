@@ -155,8 +155,14 @@ pub(crate) struct ScheduleCache {
     pub table: T,
     pub packed: T,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecoderMath {
+    Fp32,
+    Tf32,
+    Fp16Acc32,
+}
 pub struct Device {
-    decoder_tf32: bool,
+    decoder: DecoderMath,
     decoder_scope: &'static str,
     pub(crate) early_release: bool,
     stages: Option<RefCell<BTreeMap<&'static str, (usize, f64)>>>,
@@ -221,7 +227,7 @@ impl Device {
             }
         }
         Ok(Self {
-            decoder_tf32: false,
+            decoder: DecoderMath::Fp32,
             decoder_scope: "off",
             early_release: std::env::var("IRO_EARLY_RELEASE")
                 .map_or_else(|_| bf && backend.reference_schedule(), |v| v == "1"),
@@ -317,7 +323,23 @@ impl Device {
         } else {
             "off"
         };
-        self.decoder_tf32 = tf32;
+        self.decoder = if tf32 {
+            DecoderMath::Tf32
+        } else {
+            DecoderMath::Fp32
+        };
+        Ok(())
+    }
+    pub fn configure_fp16_decoder(&mut self) -> Result<()> {
+        ensure!(
+            self.dtype() == "bf16",
+            "FP16 decoder requires BF16 main model"
+        );
+        let mut pool = self.pool.borrow_mut();
+        pool.backend.set_decoder_fp16(true)?;
+        pool.backend.set_decoder_fp16(false)?;
+        self.decoder_scope = "off";
+        self.decoder = DecoderMath::Fp16Acc32;
         Ok(())
     }
     pub fn decoder_scope(&self) -> &'static str {
@@ -327,28 +349,38 @@ impl Device {
         self.pool.borrow().backend.supports_decoder_tf32()
     }
     pub fn decoder_math(&self) -> &'static str {
-        if self.decoder_tf32 {
-            "tf32"
-        } else {
-            "fp32"
+        match self.decoder {
+            DecoderMath::Fp32 => "fp32",
+            DecoderMath::Tf32 => "tf32",
+            DecoderMath::Fp16Acc32 => "fp16_acc32",
         }
     }
     pub(crate) fn with_decoder_math<R>(&self, decode: impl FnOnce() -> Result<R>) -> Result<R> {
-        if !self.decoder_tf32 {
+        if self.decoder == DecoderMath::Fp32 {
             return decode();
         }
-        // No outstanding RefMut while decoding. Restore before propagating
-        // errors so that a failed HTTP request cannot change the next RF.
-        self.pool.borrow_mut().backend.set_decoder_tf32(true)?;
+        let enable = |enabled| {
+            let mut p = self.pool.borrow_mut();
+            match self.decoder {
+                DecoderMath::Fp16Acc32 => p.backend.set_decoder_fp16(enabled),
+                DecoderMath::Tf32 => p.backend.set_decoder_tf32(enabled),
+                DecoderMath::Fp32 => Ok(()),
+            }
+        };
+        // Restore before propagating an error to the next HTTP request.
+        enable(true)?;
         let result = decode();
-        self.pool.borrow_mut().backend.set_decoder_tf32(false)?;
+        enable(false)?;
         result
     }
     pub fn compact_tail(&self, step: usize) -> bool {
         step >= 1024
             && match std::env::var("IRO_COMPACT_TAIL") {
                 Ok(value) => value == "1",
-                Err(_) => self.decoder_tf32 || self.pool.borrow().backend.prefer_compact_tail(),
+                Err(_) => {
+                    self.decoder == DecoderMath::Tf32
+                        || self.pool.borrow().backend.prefer_compact_tail()
+                }
             }
     }
     pub fn fused_residual(&self) -> bool {

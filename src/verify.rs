@@ -64,7 +64,7 @@ fn decode_seams() -> Result<()> {
     // A device/IO error still aborts immediately.
     let mut failures = Vec::new();
     for bf16 in [false, true] {
-        decode_seams_for(bf16, &mut failures)?;
+        decode_seams_for(bf16, false, &mut failures)?;
     }
     ensure!(
         failures.is_empty(),
@@ -110,12 +110,31 @@ fn tf32_smaller_tiles() -> Result<()> {
     Ok(())
 }
 
-fn decode_seams_for(bf16: bool, failures: &mut Vec<(bool, usize)>) -> Result<()> {
+#[test]
+#[ignore = "requires validated Vulkan device and models"]
+fn vulkan_fp16_seams() -> Result<()> {
+    if std::env::var("BACKEND").as_deref() != Ok("vulkan")
+        || std::env::var("IRO_TEST_VAE").as_deref() != Ok("1")
+    {
+        return Ok(());
+    }
+    let mut failures = vec![];
+    decode_seams_for(true, true, &mut failures)?;
+    ensure!(
+        failures.is_empty(),
+        "FP16 decoder tile deviation {failures:?}"
+    );
+    Ok(())
+}
+fn decode_seams_for(bf16: bool, fp16: bool, failures: &mut Vec<(bool, usize)>) -> Result<()> {
     use std::path::PathBuf;
     let root = PathBuf::from(std::env::var("IRODORI_MODELS")?);
     let name = std::env::var("BACKEND")?;
     let mut d = device::Device::open(backend(&name, 0)?, &root, bf16, 6144, None)?;
     d.configure_decoder(name == "cuda" && std::env::var("IRO_CUDA_TF32").as_deref() == Ok("1"))?;
+    if fp16 {
+        d.configure_fp16_decoder()?;
+    }
     eprintln!("seams bf16={bf16} decoder_math={}", d.decoder_math());
     for frames in [103, 106, 119, 120, 121, 207, 208, 209, 449, 1500] {
         let z = d.normal(frames, 32, 531, 0)?;

@@ -168,6 +168,11 @@ impl Vulkan {
                 (p, w)
             }
         };
+        let w1 = if self.vae {
+            self.pack_vae7(w1, channels, out == temp)?
+        } else {
+            w1
+        };
         for start in (0..rows).step_by(width) {
             let count = (rows - start).min(width);
             let mut first = Grid::conv7(count, channels, dilation, true)?;
@@ -179,6 +184,10 @@ impl Vulkan {
             second.shader = RES1;
             second.constants[3..5].copy_from_slice(&matrix);
             second.constants[6] = start as u32;
+            if self.vae {
+                first.vae(super::VAE_RES7);
+                second.vae(super::VAE_RES1);
+            }
             self.enqueue(first, [tmp, x, w1, params])?;
             self.enqueue(second, [y, tmp, pointwise, x])?;
         }

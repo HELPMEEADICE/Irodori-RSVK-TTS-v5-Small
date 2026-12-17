@@ -1,0 +1,24 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Transpose [out, in, tap] into FP16 [out/32, in/16, tap, 32, 16].
+// Each invocation reads the original seven contiguous vec4s only once.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { uvec2 y[]; };
+layout(set=0,binding=1,std430) readonly buffer Input { vec4 w[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+void main(){
+    uint lane=gl_LocalInvocationIndex, n=p[0];
+    uint oc=gl_WorkGroupID.y*32+lane/4, q=gl_WorkGroupID.x*16+(lane%4)*4;
+    uint start=(oc*n+q)*7/4;
+    uint tile=gl_WorkGroupID.y*(n/16)+gl_WorkGroupID.x;
+    vec4 weights[7];
+    [[unroll]] for(uint i=0;i<7;i++) weights[i]=w[start+i];
+    [[unroll]] for(uint k=0;k<7;k++){
+        uvec2 pair;
+        [[unroll]] for(uint j=0;j<2;j++){
+            uint a=14*j+k,b=a+7;
+            pair[j]=packHalf2x16(vec2(weights[a/4][a%4],weights[b/4][b%4]));
+        }
+        y[(tile*7+k)*128+lane]=pair;
+    }
+}

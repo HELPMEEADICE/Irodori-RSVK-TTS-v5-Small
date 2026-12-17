@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "snake.glsl"
+
+// Optional decoder-only mixed precision convolution. Six subgroups cover
+// 64 adjacent frames and 96 output channels. Weights are packed once per convolution.
+layout(local_size_x=192) in;
+layout(constant_id=0) const uint mode=0;
+const bool residual=mode!=0;
+layout(set=0,binding=0,std430) writeonly buffer Out { float y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 x[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uvec4 w[]; };
+layout(set=0,binding=3,std430) readonly buffer C { float bias[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+
+// One time strip includes both halos at dilation 9. Taps reuse that strip
+// at different offsets rather than materializing seven copies of the input.
+shared uvec2 X[118*4];
+shared uvec4 W[3*7*64];
+shared float S[6*512];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+void main(){
+    uint m=p[0],n=p[1],d=p[2];
+    uint row=(gl_WorkGroupID.y+gl_NumWorkGroups.y*gl_WorkGroupID.z)*64;
+    uint col=gl_WorkGroupID.x*96;
+    if(row>=m) return;
+    uint tid=gl_LocalInvocationIndex,sg=gl_SubgroupID,lane=gl_SubgroupInvocationID;
+    uint panel=sg/2;
+    ACC acc[4];
+    [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
+    for(uint q=0;q<n;q+=16){
+        uint j=tid%4;
+        for(uint t=tid/4;t<64+6*d;t+=48){
+            uint time=(residual?p[6]:0u)+row+t-3*d;
+            bool inside=time<(residual?p[7]:m);
+            vec4 v=inside?x[(time*n+q)/4+j]:vec4(0.);
+            if(residual && inside){
+                [[unroll]] for(uint i=0;i<4;i++){
+                    v[i]=snake(v[i],bias[p[3]+q+4*j+i],mode==2);
+                }
+            }
+            X[t*4+j]=uvec2(packHalf2x16(v.xy),packHalf2x16(v.zw));
+        }
+        uint tile=(gl_WorkGroupID.x*3+tid/64)*(n/16)+q/16;
+        [[unroll]] for(uint k=0;k<7;k++) W[k*192+tid]=w[(tile*7+k)*64+tid%64];
+        barrier();
+        [[unroll]] for(uint k=0;k<7;k++){
+            coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x0,x1;
+            uint first=(sg%2*32+k*d)*4;
+            coopMatLoad(x0,X,first,4,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x1,X,first+64,4,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint i=0;i<2;i++){
+                coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> weight;
+                coopMatLoad(weight,W,(k*96+panel*32+16*i)*2,2,gl_CooperativeMatrixLayoutColumnMajor);
+                acc[i]=coopMatMulAdd(x0,weight,acc[i]);
+                acc[i+2]=coopMatMulAdd(x1,weight,acc[i+2]);
+            }
+        }
+        barrier();
+    }
+    uint base=sg*512,channel=col+panel*32+lane;
+    [[unroll]] for(uint h=0;h<2;h++){
+        coopMatStore(acc[2*h],S,base,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*h+1],S,base+16,32,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        [[unroll]] for(uint i=0;i<16;i++){
+            uint t=row+sg%2*32+h*16+i;
+            float value=S[base+32*i+lane]+bias[p[4]+channel];
+            if(residual) value=snake(value,bias[p[5]+channel],mode==2);
+            if(t<m) y[t*n+channel]=value;
+        }
+        subgroupBarrier();
+    }
+}
