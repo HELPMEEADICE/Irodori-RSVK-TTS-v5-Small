@@ -86,6 +86,8 @@ enum Action {
     Serve {
         #[arg(long)]
         bind: Option<String>,
+        #[arg(long, hide = true)]
+        monitor_ipc: bool,
     },
 }
 fn main() -> Result<()> {
@@ -263,7 +265,7 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Action::Serve { bind } => {
+        Action::Serve { bind, monitor_ipc } => {
             let bind = bind.unwrap_or_else(|| {
                 format!(
                     "{}:{}",
@@ -281,7 +283,9 @@ fn main() -> Result<()> {
                     None,
                 )?;
             }
-            serve(e, &bind, &cfg)?
+            if serve(e, &bind, &cfg, monitor_ipc)? {
+                std::process::exit(75);
+            }
         }
     }
     Ok(())

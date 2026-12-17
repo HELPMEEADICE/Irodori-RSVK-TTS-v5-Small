@@ -48,6 +48,47 @@ struct Download {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+struct Record {
+    id: u64,
+    at_ms: u64,
+    ok: bool,
+    samples: u64,
+    total_ms: f64,
+    sample_ms: f64,
+    decode_ms: f64,
+    reference_hit: bool,
+}
+
+struct Snapshot {
+    info: Value,
+    finished: u64,
+    failed: u64,
+    history: VecDeque<Record>,
+}
+
+impl Snapshot {
+    fn finish(&mut self, info: Value, ok: bool, at_ms: u64) {
+        self.finished += 1;
+        self.failed += u64::from(!ok);
+        let last = if ok { &info["last"] } else { &Value::Null };
+        if self.history.len() == 256 {
+            self.history.pop_front();
+        }
+        self.history.push_back(Record {
+            id: self.finished,
+            at_ms,
+            ok,
+            samples: last["samples"].as_u64().unwrap_or_default(),
+            total_ms: last["total_ms"].as_f64().unwrap_or_default(),
+            sample_ms: last["sample_ms"].as_f64().unwrap_or_default(),
+            decode_ms: last["decode_ms"].as_f64().unwrap_or_default(),
+            reference_hit: last["reference_hit"].as_bool().unwrap_or_default(),
+        });
+        self.info = info;
+    }
+}
+
 struct State {
     timeout: Duration,
     defaults: Value,
@@ -55,9 +96,10 @@ struct State {
     stop: AtomicBool,
     running: AtomicBool,
     pending: AtomicUsize,
-    completed: AtomicUsize,
+    started: Instant,
+    session: u64,
     clients: AtomicUsize,
-    info: Mutex<Value>,
+    info: Mutex<Snapshot>,
     devices: Value,
     voice_dir: String,
     default_voice: String,
@@ -93,13 +135,16 @@ impl State {
     }
 
     fn health(&self) -> Value {
-        let mut info = self.info.lock().unwrap().clone();
+        let snapshot = self.info.lock().unwrap();
+        let mut info = snapshot.info.clone();
+        let finished = snapshot.finished;
+        drop(snapshot);
         // Expose both native stats and the original healthz fields.
         info["info"] = info.clone();
         info["model"] = json!(MODEL);
         info["default_voice"] = Value::Null;
         info["pending"] = json!(self.pending.load(SeqCst));
-        info["jobs_finished"] = json!(self.completed.load(SeqCst));
+        info["jobs_finished"] = json!(finished);
         info["inference_busy"] = json!(self.running.load(SeqCst));
         info["capabilities"] =
             json!({"continuous_text_to_audio":true,"streaming_granularity":"phrase"});
@@ -129,7 +174,7 @@ impl State {
     }
 }
 
-pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
+pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> {
     let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
     let limit = cfg["server"]["max_queue_size"]
         .as_u64()
@@ -148,9 +193,15 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         stop: AtomicBool::new(false),
         running: AtomicBool::new(false),
         pending: AtomicUsize::new(0),
-        completed: AtomicUsize::new(0),
+        started: Instant::now(),
+        session: rand::random(),
         clients: AtomicUsize::new(0),
-        info: Mutex::new(e.info()),
+        info: Mutex::new(Snapshot {
+            info: e.info(),
+            finished: 0,
+            failed: 0,
+            history: VecDeque::with_capacity(256),
+        }),
         devices: devices(),
         voice_dir: cfg["voices"]["directory"]
             .as_str()
@@ -165,8 +216,20 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
     });
-    let ctrl = state.clone();
-    ctrlc::set_handler(move || ctrl.stop.store(true, SeqCst))?;
+    if ipc {
+        let shared = state.clone();
+        let address = server.server_addr().to_string();
+        thread::Builder::new()
+            .name("irodori-ipc".into())
+            .spawn(move || {
+                let _ = monitor_pipe(&shared, &address);
+                // The owning monitor closed its stdin pipe, including on terminal loss.
+                shared.stop.store(true, SeqCst);
+            })?;
+    } else {
+        let ctrl = state.clone();
+        ctrlc::set_handler(move || ctrl.stop.store(true, SeqCst))?;
+    }
     eprintln!("HTTP listening on http://{}", server.server_addr());
     let accept_state = state.clone();
     let accept = thread::spawn(move || {
@@ -191,8 +254,12 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
             stats["queue_s"] = json!(waiting.as_secs_f64());
             Clip { samples, stats }
         });
-        *state.info.lock().unwrap() = e.info();
-        state.completed.fetch_add(1, SeqCst);
+        let info = e.info();
+        state.info.lock().unwrap().finish(
+            info,
+            result.is_ok(),
+            state.started.elapsed().as_millis() as u64,
+        );
         state.pending.fetch_sub(1, SeqCst);
         state.running.store(false, SeqCst);
         let _ = job.reply.send(result);
@@ -205,12 +272,15 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     if state.restart.load(SeqCst) {
+        if ipc {
+            return Ok(true);
+        }
         drop(e);
         std::process::Command::new(std::env::current_exe()?)
             .args(std::env::args_os().skip(1))
             .spawn()?;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn listen(server: Server, state: &Arc<State>) -> Result<()> {
@@ -735,6 +805,7 @@ fn synthesize(state: &State, mut body: Value, route: &str, local: bool) -> Resul
 
 fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output> {
     let response = match route {
+        "/monitor" => message(monitor_snapshot(state, &body)),
         "/healthz" | "/health" | "/stats" => message(state.health()),
         "/devices" => message(state.devices.clone()),
         "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
@@ -786,7 +857,7 @@ fn handle(mut http: Http, state: &State) -> Result<()> {
     let allowed = match route_name.as_str() {
         SPEECH | NATIVE => http.method() == &Post,
         "/" | "/change_refer" | "/control" => matches!(http.method(), Get | Post),
-        "/healthz" | "/v1/voices" => http.method() == &Get,
+        "/healthz" | "/monitor" | "/v1/voices" => http.method() == &Get,
         p if p.starts_with("/v1/audio/") => http.method() == &Get,
         _ => true,
     };
@@ -884,4 +955,55 @@ mod tests {
             assert!(refs(&json!({k:"audio.wav"}), false).is_err());
         }
     }
+}
+
+#[test]
+fn bounded_monitor_history() {
+    let mut s = Snapshot {
+        info: Value::Null,
+        finished: 0,
+        failed: 0,
+        history: VecDeque::new(),
+    };
+    for i in 0..257 {
+        s.finish(json!({"last":{"samples":48000}}), i != 256, i);
+    }
+    assert_eq!((s.history.len(), s.history[0].id, s.failed), (256, 2, 1));
+    assert_eq!(s.history[254].samples, 48000);
+    assert_eq!(s.history[255].samples, 0);
+}
+
+fn monitor_snapshot(state: &State, body: &Value) -> Value {
+    let since = if body["session"].as_u64() == Some(state.session) {
+        body["since"].as_u64().unwrap_or_default()
+    } else {
+        0
+    };
+    let s = state.info.lock().unwrap();
+    let mut data = s.info.clone();
+    let rows: Vec<_> = s.history.iter().filter(|r| r.id > since).copied().collect();
+    let (finished, failed) = (s.finished, s.failed);
+    drop(s);
+    data["session"] = json!(state.session);
+    data["uptime_ms"] = json!(state.started.elapsed().as_millis());
+    data["jobs_finished"] = json!(finished);
+    data["failed"] = json!(failed);
+    data["history"] = json!(rows);
+    data["pending"] = json!(state.pending.load(SeqCst));
+    data["inference_busy"] = json!(state.running.load(SeqCst));
+    data
+}
+
+// One JSON cursor per line, one snapshot per reply. No HTTP routing or control commands.
+fn monitor_pipe(state: &State, address: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lines() {
+        let cursor: Value = serde_json::from_str(&line?)?;
+        let mut snapshot = monitor_snapshot(state, &cursor);
+        snapshot["listen"] = json!(address);
+        serde_json::to_writer(&mut out, &snapshot)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+    Ok(())
 }

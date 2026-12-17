@@ -1,10 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if exist "irodori.exe" (
-  irodori.exe serve --backend cuda %*
+if exist "irodori-monitor.exe" (
+  irodori-monitor.exe --launch -- --backend cuda %*
 ) else (
   cd ..
-  target\release\irodori.exe serve --backend cuda %*
+  target\release\irodori-monitor.exe --launch -- --backend cuda %*
 )
 if errorlevel 1 pause

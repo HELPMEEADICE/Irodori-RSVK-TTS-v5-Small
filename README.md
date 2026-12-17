@@ -26,7 +26,7 @@ Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 
 | Windows | cuda、vulkan、both | vulkan |
 | Linux | cuda、vulkan、both | cuda、vulkan、both（CUDA 使用 SBSA） |
 
-包名如 `irodori-both-linux-arm64.7z`。各包请分别解压，按下文准备模型。Linux 解压后执行 `chmod +x irodori start-*.sh`，再运行对应的 `./start-cuda.sh`、`./start-vulkan.sh` 或合并版的 `./start-auto.sh`。直接调用 Linux CUDA 命令行时请用 `LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./irodori devices` 加载随包库。
+包名如 `irodori-both-linux-arm64.7z`。各包请分别解压，按下文准备模型。Linux 解压后执行 `chmod +x irodori irodori-monitor start-*.sh`，再运行对应的 `./start-cuda.sh`、`./start-vulkan.sh` 或合并版的 `./start-auto.sh`。直接调用 Linux CUDA 命令行时请用 `LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./irodori devices` 加载随包库。
 
 **Rust and CUDA checks** 在推送、拉取请求和手动运行时执行格式、Cargo 和 Clippy 检查。含 CUDA 的目标使用 NVRTC 编译内核。ARM64 由 x86_64 主机交叉编译。CI 校验解压后的文件摘要，在 x86_64 上另测 `--help`，实卡推理仍需单独验收。
 
@@ -42,7 +42,7 @@ Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 
 .\irodori.exe serve --backend auto
 ~~~
 
-双击 start-auto.cmd、start-cuda.cmd 或 start-vulkan.cmd 启动本地服务。单后端包只带对应启动器。按 Ctrl+C 退出。启动器会切到程序目录。命令行的相对路径以当前工作目录为准。参考声音请使用有权使用的录音。
+双击 start-auto.cmd、start-cuda.cmd 或 start-vulkan.cmd 即可在单个窗口启动监控和本地服务。单后端包只带对应启动器。按 Q 或 Ctrl+C 同时关闭监控及其启动的服务。启动器会切到程序目录。命令行的相对路径以当前工作目录为准。参考声音请使用有权使用的录音。
 
 ### 原始模型目录
 
@@ -78,9 +78,25 @@ Invoke-WebRequest http://127.0.0.1:9880/v1/irodori/synthesize -Method Post -Cont
 Invoke-RestMethod http://127.0.0.1:9880/healthz
 ~~~
 
+### 只读终端监控
+
+启动脚本默认运行 irodori-monitor，使用系统匿名管道连接同目录的 irodori 子进程。状态栏显示 IPC 和实际监听地址。原有 HTTP、WebSocket 合成接口保持可用。脚本参数会透传给 serve，例如 `start-auto.cmd --bind 127.0.0.1:9881`。服务收到本地重启请求时由监控重新拉起。关闭窗口后管道断开，服务在当前推理结束后退出。`irodori serve` 仍可独立运行。已有独立服务时直接运行监控程序即可使用 HTTP 连接，默认连接本机 9880 端口，不经过代理。建议使用 100×28 或更大的窗口，最低 76×22。
+
+~~~powershell
+# 单窗口启动（中文）
+.\irodori-monitor.exe --lang zh --launch -- --backend auto
+# 仅连接已有服务
+.\irodori-monitor.exe --url http://127.0.0.1:9880 --interval 3000
+~~~
+
+Linux 使用 `./irodori-monitor`，源码可单独运行 `cargo run --release -p irodori-monitor -- --lang zh`。默认英文，中文模式保留部分技术字段的英文名。按 1/2/3 切换总览、历史、设备，↑/↓ 浏览记录，Home 返回最新，P 暂停轮询，R 刷新，? 帮助，Q 在连接已有服务时只退出监控，启动脚本模式下同时关闭子进程。默认间隔 1000 毫秒，空闲至少 2 秒，断线自动退避。只读取已有统计快照，显存数据随任务结束更新。
+
+速度图按任务绘制，队列图最多显示最近 60 次采样。历史时间从服务启动起算，最多保留 256 个推理任务，分句可能产生多个任务。倍率按 48 kHz 原始样本时长除以推理耗时计算，不含排队、封装及网络时间。P50/P95 只统计窗口内成功任务。CUDA 的驱动用量及总量来自设备查询，Vulkan 为堆用量估计及预算，不能与应用池相加。
+
 | 路径 | 用途 |
 | --- | --- |
 | GET /healthz、/stats、/devices | 队列、最近一次推理、显存统计、可用设备 |
+| GET /monitor | 只读状态和任务历史。传入上次返回的 session 和 since=上次 jobs_finished 可增量读取，服务重启后返回当前窗口 |
 | POST /v1/irodori/synthesize、GET 或 POST / | text、seed、seconds、num_steps、reference_audio、voice_caption、style_caption 等，返回 48 kHz 单声道 WAV、PCM、FLAC、Ogg Vorbis 或 MP3 |
 | POST /v1/audio/speech | input 模式直接输出，兼容 text 模式的音频 ID 或 24 kHz NDJSON |
 | GET /v1/voices、GET 或 POST /change_refer | 读 voices 子目录的 voice.json 及设置默认参考 |

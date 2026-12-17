@@ -7,7 +7,7 @@ Push-Location "$PSScriptRoot/.."
 try {
     $features=if ($Backend -eq 'both') {'cuda,vulkan'} else {$Backend}
     $backends=$features.Split(',')
-    $packages=@('-p','irodori','-p','iro-weights','-p','iro-gpu')
+    $packages=@('-p','irodori','-p','irodori-monitor','-p','iro-weights','-p','iro-gpu')
     foreach ($b in $backends){$packages+=@('-p',"iro-$b")}
     cargo test --release --locked --no-default-features --features $features @packages
     if ($LASTEXITCODE -ne 0){throw 'Unit test failed'}

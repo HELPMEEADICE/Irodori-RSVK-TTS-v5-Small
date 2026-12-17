@@ -15,7 +15,7 @@ try {
         $env:IRO_CUDA_EMBED_PTX='1'
         if (!$env:CUDA_PATH) { throw 'Set CUDA_PATH to the local CUDA 13.3 Toolkit.' }
     }
-    cargo build --release --locked --target-dir target --no-default-features --features $features
+    cargo build --release --locked --target-dir target -p irodori -p irodori-monitor --no-default-features --features $features
     if ($LASTEXITCODE -ne 0) {throw "cargo build failed with $LASTEXITCODE"}
     $dest=if($ReleaseId){"dist/$ReleaseId/irodori-$Backend"}else{"dist/irodori-$Backend"}
     New-Item -ItemType Directory -Force $dest,"$dest/licenses","$dest/voices" | Out-Null
@@ -42,7 +42,7 @@ try {
         New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
         Copy-Item -LiteralPath $item -Destination "$dest/$item"
     }
-    Copy-Item -LiteralPath target/release/irodori.exe -Destination $dest
+    Copy-Item -LiteralPath target/release/irodori.exe,target/release/irodori-monitor.exe -Destination $dest
     if(!(Test-Path "$dest/config.yaml")){ Copy-Item -LiteralPath config.yaml -Destination $dest }
     Copy-Item -Path licenses/*.txt -Destination "$dest/licenses/"
     if ($Backend -ne 'vulkan') {
@@ -61,7 +61,7 @@ try {
     if($Zip) {
         # Package only program files and notices, never voices or model data.
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $entries=$files+@("irodori.exe","config.yaml","licenses/Irodori-MIT.txt","licenses/dacvae.txt")
+        $entries=$files+@("irodori.exe","irodori-monitor.exe","config.yaml","licenses/Irodori-MIT.txt","licenses/dacvae.txt")
         if ($Backend -ne 'vulkan') {
             $entries+=@("cublas64_13.dll","cublasLt64_13.dll","licenses/CUDA-LICENSE.txt","licenses/CUDA-EULA.txt")
         }
