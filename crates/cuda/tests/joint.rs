@@ -147,7 +147,7 @@ fn packed_qkv() -> Result<()> {
         g.download(y, &mut got)?;
         assert!(got == expected, "packed QKV graph M={m}");
         g.graph_abort();
-        if matches!(m, 288 | 4500) {
+        if matches!(m, 50 | 288 | 768 | 4500) {
             let table = tensor(g, 72, &mut seed)?;
             g.graph_begin();
             assert!(g.packed_adaln(buf, x, table, m, 66)?);
@@ -166,6 +166,36 @@ fn packed_qkv() -> Result<()> {
             assert!(got == intermediate, "AdaLN before QKV M={m}");
             g.download(y, &mut got)?;
             assert!(got == expected, "AdaLN + QKV M={m}");
+            g.graph_abort();
+            // Exercise a full layer transition. The projection reads y,
+            // then the gated residual reuses the same output buffer.
+            g.graph_begin();
+            assert!(g.packed_adaln(buf, x, table, m, 0)?);
+            assert!(g.packed_attention(y, buf, weights, &ctx, m, start)?);
+            g.run(linear, tmp, y, weights[0], 0)?;
+            g.run(
+                Modulate {
+                    rows: m,
+                    index: 0,
+                    gated: true,
+                },
+                y,
+                x,
+                table,
+                tmp,
+            )?;
+            assert!(g.packed_adaln(buf, y, table, m, 3)?);
+            g.graph_end()?;
+            g.download(tmp, &mut intermediate)?;
+            g.download(y, &mut expected)?;
+            got.fill(0);
+            g.upload(tmp, &got)?;
+            g.upload(y, &got)?;
+            assert!(g.graph_replay()?);
+            g.download(tmp, &mut got)?;
+            assert!(got == intermediate, "packed attention projection M={m}");
+            g.download(y, &mut got)?;
+            assert!(got == expected, "attention residual M={m}");
             g.graph_abort();
             g.free(table)?;
         }
