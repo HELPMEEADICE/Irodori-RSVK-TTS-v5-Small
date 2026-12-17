@@ -175,6 +175,7 @@ pub struct Device {
     pub trace: Option<PathBuf>,
     inject: Option<PathBuf>,
     trace_filter: Option<Vec<String>>,
+    trace_hashes: bool,
 }
 impl Device {
     #[cfg(test)]
@@ -247,6 +248,7 @@ impl Device {
             bf,
             trace,
             inject,
+            trace_hashes: std::env::var("IRO_TRACE_HASHES").as_deref() == Ok("1"),
             trace_filter: std::env::var("IRO_TRACE_FILTER")
                 .ok()
                 .map(|s| s.split(',').map(|s| s.trim().to_owned()).collect()),
@@ -526,7 +528,20 @@ impl Device {
                 .as_ref()
                 .is_none_or(|v| v.iter().any(|key| key == name))
             {
-                std::fs::write(dir.join(&file), bytemuck::cast_slice(&self.read(t)?))?;
+                let data = self.read(t)?;
+                let bytes = bytemuck::cast_slice(&data);
+                // The next decoder tile will overwrite the same .f32 file.
+                // Record every occurrence in execution order before injection.
+                if self.trace_hashes {
+                    use sha2::{Digest, Sha256};
+                    eprintln!(
+                        "trace_sha256 {name} {} {} {:x}",
+                        t.rows,
+                        t.d,
+                        Sha256::digest(bytes)
+                    );
+                }
+                std::fs::write(dir.join(&file), bytes)?;
             }
             // Preserve the computed value on disk before replacing the live activation.
             if let Some(src) = &self.inject {
