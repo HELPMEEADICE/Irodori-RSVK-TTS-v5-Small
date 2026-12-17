@@ -1,5 +1,6 @@
 """Test one private native server, with no inherited Python/CUDA toolkit PATH."""
 import argparse
+import json
 import os
 from pathlib import Path
 import socket
@@ -73,3 +74,14 @@ finally:
         client.post(url + "/control", json={"command": "exit"}, timeout=10).raise_for_status()
         assert proc.wait(timeout=30) == 0
 print("Server shutdown OK")
+
+# Two snapshots on the inherited pipes, then EOF must stop the owned service.
+ipc_cmd = cmd + ["--monitor-ipc"]
+ipc_cmd[ipc_cmd.index("--bind") + 1] = "127.0.0.1:0"
+ipc = subprocess.run(ipc_cmd, cwd=exe.parent, env=env, input=b"{}\n{}\n",
+                     stdout=subprocess.PIPE, timeout=60, check=True)
+first, second = map(json.loads, ipc.stdout.splitlines())
+assert first["session"] == second["session"]
+assert first["listen"].startswith("127.0.0.1:") and not first["listen"].endswith(":0")
+assert first["backend"] == args.backend and second["history"] == []
+print("IPC snapshots and EOF shutdown OK")

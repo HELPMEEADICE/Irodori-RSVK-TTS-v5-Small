@@ -61,3 +61,7 @@ Windows x64 三种包冻结在 `9109bdc`。双端 [60 秒复测](benchmarks/phas
 57cf3d4 的服务及监控程序已在 Windows x64 双端 release 包验证。新增 GET /monitor，独立进程不加载模型。格式、工作区 Clippy、CheckModels、双端实卡便携包合成、双端 API smoke（各 16 个任务）和 ZIP 71 项 SHA256 通过。伪终端 116×34 验证总览、历史、设备、暂停及退出。未验证其他平台发行包。
 
 RTX 5080 Laptop，CUDA BF16，codec_math=tf32，decoder_tf32_scope=all，48 kHz，40 步，Hello world，固定 2 秒，seed 42，不剪尾。回环 HTTP 串行完整读取 WAV，预热 4 次后依次关闭监控 40 次、开启默认轮询 80 次、关闭 40 次，三组端到端中位耗时 208.39 / 208.41 / 209.55 ms。监控工作集空闲 7.10 MiB、活跃 7.23 MiB。单次短测只能排查明显退化，未测旧版服务对照及 Vulkan 轮询开销。
+
+## tui 单窗口启动（2026-12-17）
+
+9afbd55 的 start 脚本通过 irodori-monitor --launch -- --backend 启动服务。子进程 serve --monitor-ipc 从标准输入读取逐行 JSON 游标，从标准输出返回状态。管道 EOF 请求正常退出，退出码 75 请求监控重启子进程。Windows 使用 CREATE_NO_WINDOW，stderr 由监控单独读取。实测三个 Windows 脚本带自定义端口及模型目录，完成 HTTP 合成、IPC 状态更新和 Q 退出，auto 另测本地重启。Linux 脚本已更新，尚未实机测试。
