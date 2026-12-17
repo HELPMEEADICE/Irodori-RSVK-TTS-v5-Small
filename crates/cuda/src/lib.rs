@@ -2075,6 +2075,9 @@ impl Backend for Cuda {
         self.packed = None;
         self.graph = None;
     }
+    fn prefer_first_step_capture(&self) -> bool {
+        self.enable_graphs && self.reference_schedule()
+    }
     fn graph_begin(&mut self) {
         self.packed = None;
         self.graph = None;

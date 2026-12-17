@@ -1001,6 +1001,10 @@ fn injection_checks() {
     assert!(validate_injection(&f32::NAN.to_le_bytes(), 1).is_err());
 }
 impl Device {
+    pub(crate) fn warm_capture(&self) -> bool {
+        self.cache.borrow().contains_key("out_proj.weight")
+            && self.pool.borrow().backend.prefer_first_step_capture()
+    }
     pub fn graph_begin(&self) {
         self.pool.borrow_mut().backend.graph_begin()
     }

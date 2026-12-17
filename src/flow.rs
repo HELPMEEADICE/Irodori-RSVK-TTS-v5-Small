@@ -621,6 +621,13 @@ impl Device {
         } else {
             None
         };
+        // Lazy weight uploads cancel recording on cold start. On warm
+        // requests the first step can already seed the first branch graph.
+        let capture_first = graph
+            && noise.rows <= 256
+            && self.warm_capture()
+            && s.num_steps > 1
+            && s.branches(c, ts[0] as f64, 0) == s.branches(c, ts[1] as f64, 1);
         let mut recorded = None;
         for (step, pair) in ts.windows(2).enumerate() {
             let detail = trace_step == Some(step);
@@ -652,7 +659,8 @@ impl Device {
             if graph && recorded.as_ref() == Some(&branches) && self.replay()? {
                 continue;
             }
-            let capture = graph && step > 0 && recorded.as_ref() != Some(&branches);
+            let capture =
+                graph && (step > 0 || capture_first) && recorded.as_ref() != Some(&branches);
             if capture {
                 self.graph_begin()
             }

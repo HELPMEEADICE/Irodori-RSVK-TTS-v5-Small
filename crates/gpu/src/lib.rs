@@ -152,6 +152,10 @@ pub trait Backend {
     fn driver_memory(&self) -> Option<(usize, usize)> {
         None
     }
+    /// The backend can record a warm sampling step before the first replay.
+    fn prefer_first_step_capture(&self) -> bool {
+        false
+    }
     fn graph_begin(&mut self) {}
     fn graph_abort(&mut self);
     fn graph_end(&mut self) -> Result<()> {
