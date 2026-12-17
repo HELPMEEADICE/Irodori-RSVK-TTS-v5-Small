@@ -48,6 +48,9 @@ fn packed_qkv() -> Result<()> {
         (3000, 2, 0),
         (291, 3, 0),
         (225, 3, 0),
+        (50, 2, 13),
+        (768, 3, 7),
+        (771, 3, 7),
         (50, 1, 0),
         (288, 3, 0),
         (3001, 1, 0),
@@ -59,6 +62,9 @@ fn packed_qkv() -> Result<()> {
         let mut ctx = vec![Vec::new(); branches];
         for n in [110, 3] {
             ctx[0].push((tensor(g, n, &mut seed)?, tensor(g, n, &mut seed)?, n));
+        }
+        if branches == 3 {
+            ctx[1].push((tensor(g, 9, &mut seed)?, tensor(g, 9, &mut seed)?, 9));
         }
         let mut alloc = || g.alloc(len * 4);
         let [y, v, gate, q, k, buf, tmp] = [

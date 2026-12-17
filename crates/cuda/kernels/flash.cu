@@ -57,20 +57,23 @@ __device__ __forceinline__ float2 qkv_norm(ushort2 a,float2 w) {
 }
 extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
         const ushort2 *src_q,const ushort2 *src_k,const unsigned *src_v,
-        const float2 *qw,const float2 *kw,int length,float theta,float start) {
+        const float2 *qw,const float2 *kw,int length,float theta,float start,int kv_pairs) {
     // length is a whole number of heads (one full warp per 64 channels).
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=length) return;
-    float2 a=qkv_norm(src_q[i],qw[i%640]), b=qkv_norm(src_k[i],kw[i%640]);
+    // RoPE restarts at the same position for each CFG branch. Keep i local
+    // and offset only the storage, leaving space after K/V for context.
+    int src=blockIdx.z*length+i, dst=blockIdx.z*kv_pairs+i;
+    float2 a=qkv_norm(src_q[src],qw[i%640]), b=qkv_norm(src_k[src],kw[i%640]);
     if(i/32%20<10) {
         float angle=(start+i/640)*powf(theta,-(i%32)/32.f);
         float c=cosf(angle), s=sinf(angle);
         a=make_float2(a.x*c-a.y*s,a.x*s+a.y*c);
         b=make_float2(b.x*c-b.y*s,b.x*s+b.y*c);
     }
-    q[i]=pair_bits<false>(a.x,a.y);
-    k[i]=pair_bits<false>(b.x,b.y);
-    v[i]=src_v[i];
+    q[src]=pair_bits<false>(a.x,a.y);
+    k[dst]=pair_bits<false>(b.x,b.y);
+    v[dst]=src_v[src];
 }
 template<bool Half>
 __device__ __forceinline__ void mma(float *d,const unsigned *a,unsigned b0,unsigned b1) {
@@ -356,6 +359,15 @@ extern "C" __global__ void __launch_bounds__(128) gated_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) cfg_gated_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int capacity,const unsigned short *gate,int n0,int n1,int n2) {
+    int z=blockIdx.z, query=z*rows*1280, kv=z*capacity*1280;
+    // Padding belongs to the allocation only. Each CTA sees the original
+    // branch length, including its original softmax tail mask.
+    int keys=z==0?n0:(z==1?n1:n2);
+    flash<false,false,true,true>(y+query,q+query,k+kv,v+kv,rows,keys,20,0,gate+query);
 }
 extern "C" __global__ void __launch_bounds__(128) prefetch_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,

@@ -197,6 +197,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "joint_k8",
             "qkv_pack",
             "gated_k8",
+            "cfg_gated_k8",
             "prefetch_k8",
             "matrix_k8",
         ] {
@@ -338,6 +339,7 @@ struct PackedAttention {
     rows: usize,
     start: usize,
     max_keys: usize,
+    batch: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -777,14 +779,12 @@ impl Cuda {
         );
         self.branch_attention(y, [pq, pk, pv], op.rows, op.keys, &op.ctx, None)
     }
-    fn branch_attention(
+    fn pack_context(
         &mut self,
-        y: u64,
-        [pq, pk, pv]: [u64; 3],
+        pk: u64,
+        pv: u64,
         rows: usize,
-        keys: usize,
         ctx: &[(Id, Id, usize)],
-        gate: Option<u64>,
     ) -> Result<()> {
         const D: usize = 1280;
         let mut dst = (rows * D * 2) as u64;
@@ -804,6 +804,18 @@ impl Cuda {
             );
             dst += (len * 2) as u64;
         }
+        Ok(())
+    }
+    fn branch_attention(
+        &mut self,
+        y: u64,
+        [pq, pk, pv]: [u64; 3],
+        rows: usize,
+        keys: usize,
+        ctx: &[(Id, Id, usize)],
+        gate: Option<u64>,
+    ) -> Result<()> {
+        self.pack_context(pk, pv, rows, ctx)?;
         let cfg = LaunchConfig {
             grid_dim: (rows.div_ceil(64) as u32, 20, 1),
             block_dim: (128, 1, 1),
@@ -861,10 +873,10 @@ impl Cuda {
         let kw = self.fp(kw, D)?;
         let slot = (len * 2) as u64;
         let row_bytes = (D * 2) as u64;
-        // One shared X for four GEMMs, followed by a single compact
-        // SDPA branch in the same slot. All addresses are 256B aligned.
+        // One shared X for four GEMMs, followed by one or more compact
+        // SDPA branches in the same slot. All addresses are 256B aligned.
         self.packed = None;
-        let scratch = (4 * m + m.max(rows + 2 * op.max_keys)) * D * 2;
+        let scratch = (4 * m + m.max(op.batch * (rows + 2 * op.max_keys))) * D * 2;
         let (base, work) = self.projection_workspace(m, scratch)?;
         let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
         if let Some(ada) = ada {
@@ -880,39 +892,81 @@ impl Cuda {
             let w = self.ptr(id, 2 * D * D)?;
             self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
         }
-        let pk = pq + rows as u64 * row_bytes;
-        let pv = pk + op.max_keys as u64 * row_bytes;
-        for (j, ctx) in op.branches.iter().enumerate() {
-            let shift = (j * rows) as u64 * row_bytes;
-            let pairs = rows * D / 2;
-            let keys = rows + ctx.iter().map(|t| t.2).sum::<usize>();
-            if let Some(p) = &mut self.profile {
-                p.tag("PackedAttention", [rows, keys, 20]);
+        let pk = pq + (op.batch * rows) as u64 * row_bytes;
+        let kv_bytes = op.max_keys as u64 * row_bytes;
+        let pv = pk + op.batch as u64 * kv_bytes;
+        let pairs = rows * D / 2;
+        for (j, branches) in op.branches.chunks(op.batch).enumerate() {
+            let shift = (j * op.batch * rows) as u64 * row_bytes;
+            let mut keys = [0u32; 3];
+            for (n, ctx) in keys.iter_mut().zip(branches) {
+                *n = (rows + ctx.iter().map(|t| t.2).sum::<usize>()) as u32;
             }
-            launch!(
-                self,
-                "qkv_pack",
-                pairs,
-                pq,
-                pk,
-                pv,
-                q0 + shift,
-                k0 + shift,
-                v0 + shift,
-                qw,
-                kw,
-                pairs as u32,
-                10000f32,
-                op.start as f32
-            );
-            self.branch_attention(
-                y + 2 * shift,
-                [pq, pk, pv],
-                rows,
-                keys,
-                ctx,
-                Some(g0 + shift),
-            )?;
+            if let Some(p) = &mut self.profile {
+                p.tag(
+                    "PackedAttention",
+                    [rows, *keys.iter().max().unwrap() as usize, 20 * op.batch],
+                );
+            }
+            let cfg = LaunchConfig {
+                grid_dim: (pairs.div_ceil(256) as u32, 1, op.batch as u32),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "qkv_pack", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["qkv_pack"])
+                    .arg(&pq)
+                    .arg(&pk)
+                    .arg(&pv)
+                    .arg(&(q0 + shift))
+                    .arg(&(k0 + shift))
+                    .arg(&(v0 + shift))
+                    .arg(&qw)
+                    .arg(&kw)
+                    .arg(&(pairs as u32))
+                    .arg(&10000f32)
+                    .arg(&(op.start as f32))
+                    .arg(&((op.max_keys * D / 2) as u32))
+                    .launch(cfg)?;
+            });
+            if op.batch == 1 {
+                self.branch_attention(
+                    y + 2 * shift,
+                    [pq, pk, pv],
+                    rows,
+                    keys[0] as usize,
+                    &branches[0],
+                    Some(g0 + shift),
+                )?;
+                continue;
+            }
+            // The batch contains every branch. Reserve equal K/V strides but
+            // never append padding to the logical sequence.
+            for (z, ctx) in branches.iter().enumerate() {
+                let offset = z as u64 * kv_bytes;
+                self.pack_context(pk + offset, pv + offset, rows, ctx)?;
+            }
+            let cfg = LaunchConfig {
+                grid_dim: (rows.div_ceil(64) as u32, 20, op.batch as u32),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "cfg_gated_k8", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["cfg_gated_k8"])
+                    .arg(&y)
+                    .arg(&pq)
+                    .arg(&pk)
+                    .arg(&pv)
+                    .arg(&(rows as u32))
+                    .arg(&(op.max_keys as u32))
+                    .arg(&g0)
+                    .arg(&keys[0])
+                    .arg(&keys[1])
+                    .arg(&keys[2])
+                    .launch(cfg)?;
+            });
         }
         Ok(())
     }
@@ -1899,7 +1953,21 @@ impl Backend for Cuda {
         if max_keys > limit || 4 * rows + rows.max(branch + 2 * max_keys) > limit {
             return Ok(false);
         }
+        // Batch complete short CFG requests only when all the branches fit
+        // together. Preserve the single-branch workspace fallback and freeze
+        // this choice for graph capture after eager execution.
+        let batch = if (2..=3).contains(&branches.len())
+            && branch <= 256
+            && matches!(self.gate_kernel, None | Some("gated_k8"))
+            && 4 * rows + branches.len() * (branch + 2 * max_keys) <= limit
+            && std::env::var("IRO_CUDA_CFG_BATCH").as_deref() != Ok("0")
+        {
+            branches.len()
+        } else {
+            1
+        };
         let op = PackedAttention {
+            batch,
             out,
             x,
             weights,
