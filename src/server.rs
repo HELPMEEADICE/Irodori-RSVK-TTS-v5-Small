@@ -174,7 +174,7 @@ impl State {
     }
 }
 
-pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
+pub fn serve(mut e: Engine, bind: &str, cfg: &Value, ipc: bool) -> Result<bool> {
     let server = Server::http(bind).map_err(anyhow::Error::from_boxed)?;
     let limit = cfg["server"]["max_queue_size"]
         .as_u64()
@@ -216,8 +216,20 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         default_ref: Mutex::new(None),
         files: Mutex::new(VecDeque::new()),
     });
-    let ctrl = state.clone();
-    ctrlc::set_handler(move || ctrl.stop.store(true, SeqCst))?;
+    if ipc {
+        let shared = state.clone();
+        let address = server.server_addr().to_string();
+        thread::Builder::new()
+            .name("irodori-ipc".into())
+            .spawn(move || {
+                let _ = monitor_pipe(&shared, &address);
+                // The owning monitor closed its stdin pipe, including on terminal loss.
+                shared.stop.store(true, SeqCst);
+            })?;
+    } else {
+        let ctrl = state.clone();
+        ctrlc::set_handler(move || ctrl.stop.store(true, SeqCst))?;
+    }
     eprintln!("HTTP listening on http://{}", server.server_addr());
     let accept_state = state.clone();
     let accept = thread::spawn(move || {
@@ -260,12 +272,15 @@ pub fn serve(mut e: Engine, bind: &str, cfg: &Value) -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     if state.restart.load(SeqCst) {
+        if ipc {
+            return Ok(true);
+        }
         drop(e);
         std::process::Command::new(std::env::current_exe()?)
             .args(std::env::args_os().skip(1))
             .spawn()?;
     }
-    Ok(())
+    Ok(false)
 }
 
 fn listen(server: Server, state: &Arc<State>) -> Result<()> {
@@ -790,26 +805,7 @@ fn synthesize(state: &State, mut body: Value, route: &str, local: bool) -> Resul
 
 fn route(state: &State, route: &str, body: Value, local: bool) -> Result<Output> {
     let response = match route {
-        "/monitor" => {
-            let since = if body["session"].as_u64() == Some(state.session) {
-                body["since"].as_u64().unwrap_or_default()
-            } else {
-                0
-            };
-            let s = state.info.lock().unwrap();
-            let mut data = s.info.clone();
-            let rows: Vec<_> = s.history.iter().filter(|r| r.id > since).copied().collect();
-            let (finished, failed) = (s.finished, s.failed);
-            drop(s);
-            data["session"] = json!(state.session);
-            data["uptime_ms"] = json!(state.started.elapsed().as_millis());
-            data["jobs_finished"] = json!(finished);
-            data["failed"] = json!(failed);
-            data["history"] = json!(rows);
-            data["pending"] = json!(state.pending.load(SeqCst));
-            data["inference_busy"] = json!(state.running.load(SeqCst));
-            message(data)
-        }
+        "/monitor" => message(monitor_snapshot(state, &body)),
         "/healthz" | "/health" | "/stats" => message(state.health()),
         "/devices" => message(state.devices.clone()),
         "/v1/voices" => message(json!({"data":voices(&state.voice_dir).keys().map(|name|
@@ -975,4 +971,39 @@ fn bounded_monitor_history() {
     assert_eq!((s.history.len(), s.history[0].id, s.failed), (256, 2, 1));
     assert_eq!(s.history[254].samples, 48000);
     assert_eq!(s.history[255].samples, 0);
+}
+
+fn monitor_snapshot(state: &State, body: &Value) -> Value {
+    let since = if body["session"].as_u64() == Some(state.session) {
+        body["since"].as_u64().unwrap_or_default()
+    } else {
+        0
+    };
+    let s = state.info.lock().unwrap();
+    let mut data = s.info.clone();
+    let rows: Vec<_> = s.history.iter().filter(|r| r.id > since).copied().collect();
+    let (finished, failed) = (s.finished, s.failed);
+    drop(s);
+    data["session"] = json!(state.session);
+    data["uptime_ms"] = json!(state.started.elapsed().as_millis());
+    data["jobs_finished"] = json!(finished);
+    data["failed"] = json!(failed);
+    data["history"] = json!(rows);
+    data["pending"] = json!(state.pending.load(SeqCst));
+    data["inference_busy"] = json!(state.running.load(SeqCst));
+    data
+}
+
+// One JSON cursor per line, one snapshot per reply. No HTTP routing or control commands.
+fn monitor_pipe(state: &State, address: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lines() {
+        let cursor: Value = serde_json::from_str(&line?)?;
+        let mut snapshot = monitor_snapshot(state, &cursor);
+        snapshot["listen"] = json!(address);
+        serde_json::to_writer(&mut out, &snapshot)?;
+        writeln!(out)?;
+        out.flush()?;
+    }
+    Ok(())
 }
