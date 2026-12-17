@@ -20,7 +20,9 @@ layout(set=0,binding=1,std430) readonly buffer A { vec2 q[]; };
 layout(set=0,binding=2,std430) readonly buffer B { vec2 k[]; };
 layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
 layout(push_constant) uniform Params { uint p[12]; };
-shared uint QP[64*32],K[64*32],V[64*32];
+// Stagger shared rows by four words to reduce bank conflicts in fragment loads.
+const uint pitch=mode==6?36u:32u;
+shared uint QP[64*pitch],K[64*pitch],V[64*pitch];
 shared float S[64*64],adjust[64];
 
 // Keep the original tile boundaries even when the caller omits masked
@@ -63,9 +65,9 @@ void main() {
     uint first=gl_WorkGroupID.x*64,head=gl_WorkGroupID.y;
     MAT_A Q[4],Qhi[4],mask;
     if(splitK){
-        [[unroll]] for(uint i=0;i<4;i++) QP[base*32+32*i+lane]=lane%8<4 ? 0x3f803f80u : 0u;
+        [[unroll]] for(uint i=0;i<4;i++) QP[base*pitch+32*i+lane]=lane%8<4 ? 0x3f803f80u : 0u;
         subgroupBarrier();
-        coopMatLoad(mask,QP,base*32,8,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mask,QP,base*pitch,8,gl_CooperativeMatrixLayoutRowMajor);
         subgroupBarrier();
     }
     ACC acc[4];
@@ -75,14 +77,14 @@ void main() {
     [[unroll]] for(uint i=0;i<16;i++){
         uint r=base+i;
         uint j=((first+r)*heads+head)*32+lane;
-        QP[r*32+lane]=first+r<n?(joint?floatBitsToUint(q[j/2][j%2]):packPair(q[j])):0u;
+        QP[r*pitch+lane]=first+r<n?(joint?floatBitsToUint(q[j/2][j%2]):packPair(q[j])):0u;
         S[r*64+lane]=float(r);
     }
     subgroupBarrier();
     coopMatLoad(rowMap,S,base*64,64,gl_CooperativeMatrixLayoutRowMajor);
     [[unroll]] for(uint i=0;i<4;i++){
         MAT_A query;
-        coopMatLoad(query,QP,base*32+i*8,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(query,QP,base*pitch+i*8,pitch,gl_CooperativeMatrixLayoutRowMajor);
         if(splitK) halves(query,mask,Q[i],Qhi[i]);
         else Q[i]=query;
         acc[i]=ACC(0.);
@@ -99,15 +101,15 @@ void main() {
             uint j=(key*heads+head)*32+lane;
             uint jk=n*heads*32+j,jv=jk+keys*heads*32;
             bool load=t+r<keys && key!=0xffffffffu;
-            K[r*32+lane]=load?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
-            V[r*32+lane]=load?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
+            K[r*pitch+lane]=load?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
+            V[r*pitch+lane]=load?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
         }
         barrier();
         [[unroll]] for(uint j=0;j<4;j++){
             ACC logits=ACC(0.);
             [[unroll]] for(uint i=0;i<4;i++){
                 MAT_B kt;
-                coopMatLoad(kt,K,j*16*32+i*8,32,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(kt,K,j*16*pitch+i*8,pitch,gl_CooperativeMatrixLayoutColumnMajor);
                 logits=coopMatMulAdd(Q[i],kt,logits);
                 if(splitK) logits=coopMatMulAdd(Qhi[i],kt,logits);
             }
@@ -140,7 +142,7 @@ void main() {
                 vec2 prob=mix(vec2(0.),exp2(score[j]-best),greaterThan(score[j],vec2(low)));
                 partial[j/4]+=prob.x;
                 partial[j/4]+=prob.y;
-                QP[row*32+j*4+c]=packPair(prob);
+                QP[row*pitch+j*4+c]=packPair(prob);
             }
             partial+=subgroupShuffleXor(partial,1);
             partial+=subgroupShuffleXor(partial,2);
@@ -154,12 +156,12 @@ void main() {
         }
         [[unroll]] for(uint i=0;i<4;i++){
             MAT_A probs,lo,hi;
-            coopMatLoad(probs,QP,base*32+i*8,32,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(probs,QP,base*pitch+i*8,pitch,gl_CooperativeMatrixLayoutRowMajor);
             if(splitK) halves(probs,mask,lo,hi);
             else lo=probs;
             [[unroll]] for(uint j=0;j<4;j++){
                 MAT_B values;
-                coopMatLoad(values,V,i*16*32+j*8,32,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(values,V,i*16*pitch+j*8,pitch,gl_CooperativeMatrixLayoutRowMajor);
                 acc[j]=coopMatMulAdd(lo,values,acc[j]);
                 if(splitK) acc[j]=coopMatMulAdd(hi,values,acc[j]);
             }

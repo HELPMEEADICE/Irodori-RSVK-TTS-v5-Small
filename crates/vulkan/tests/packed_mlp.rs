@@ -20,7 +20,7 @@ fn packed_mlp() -> Result<()> {
         g.run(Op::Pack { len: count }, *w, tmp, 0, 0)?;
     }
     g.free(tmp)?;
-    let short = std::env::var("IRO_VULKAN_MLP_SHORT").as_deref() == Ok("1");
+    let short = std::env::var("IRO_VULKAN_MLP_SHORT").map_or(true, |v| v == "1");
     assert_eq!(g.prefer_short_mlp(), short);
     let cases: &[usize] = if short {
         &[

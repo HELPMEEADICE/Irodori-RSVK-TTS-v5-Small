@@ -52,6 +52,9 @@ struct Vulkan {
     small_mma: bool,
     reference_rf: bool,
     pack_gate: bool,
+    cta_gate: bool,
+    cta_down: bool,
+    cta_projection: bool,
     short_mlp: bool,
     mlp_scratch: Option<Id>,
     residual_scratch: Option<Id>,
@@ -203,8 +206,14 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             fp16: false,
             small_mma,
             reference_rf,
-            pack_gate: option("IRO_VULKAN_MLP_PACK", false),
-            short_mlp: option("IRO_VULKAN_MLP_SHORT", false),
+            pack_gate: option(
+                "IRO_VULKAN_MLP_PACK",
+                reference_rf && option("IRO_VULKAN_CTA", true),
+            ),
+            cta_gate: false,
+            cta_down: false,
+            cta_projection: false,
+            short_mlp: option("IRO_VULKAN_MLP_SHORT", reference_rf),
             mlp_scratch: None,
             residual_scratch: None,
             mma_tail: option("IRO_VULKAN_MMA_TAIL", reference_rf),
@@ -418,8 +427,36 @@ impl Vulkan {
                 ATTN_GATE => 3,
                 MASKED => 4,
                 ENCODER_K16 => 5,
+                // K8 arithmetic is unchanged. The padded Q/K/V tiles need
+                // 3 * 64 * 36 words, plus 64 * 64 scores and 64 scales.
+                EFFICIENT
+                    if self.reference_rf
+                        && self.split_k
+                        && self.adapter.props.limits.max_compute_shared_memory_size >= 44288
+                        && option("IRO_VULKAN_PAD", true) =>
+                {
+                    6
+                }
                 _ => u32::from(specialize),
             };
+            const CTA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlp_cta.spv"));
+            if (matches!(i, MLP_DOWN | PROJECTION)
+                || (i == MLP_GATE && self.pack_gate && option("IRO_VULKAN_GATE_CTA", true)))
+                && !CTA.is_empty()
+                && self.adapter.props.limits.max_compute_shared_memory_size >= 28672
+                && option("IRO_VULKAN_CTA", true)
+            {
+                match self.create_pipeline(CTA, if i == MLP_GATE { 2 } else { mode }) {
+                    Ok(pipeline) => {
+                        self.cta_gate |= i == MLP_GATE;
+                        self.cta_down |= i == MLP_DOWN;
+                        self.cta_projection |= i == PROJECTION;
+                        self.pipelines.push(pipeline);
+                        continue;
+                    }
+                    Err(error) => eprintln!("Vulkan CTA disabled for pipeline {i}: {error}"),
+                }
+            }
             match self.create_pipeline(bytes, mode) {
                 Ok(pipeline) => self.pipelines.push(pipeline),
                 Err(error)
@@ -796,14 +833,16 @@ impl Backend for Vulkan {
         } else {
             input
         };
-        self.enqueue(
-            grid(MLP_GATE, 3680, 1280, 3680 / 32),
-            [hidden, gate_input, gate, up],
-        )?;
-        self.enqueue(
-            grid(MLP_DOWN, 1280, 3680, 1280 / 64),
-            [output, hidden, down, down],
-        )?;
+        let mut expand = grid(MLP_GATE, 3680, 1280, 3680 / 32);
+        if self.cta_gate {
+            expand.groups = [3680u32.div_ceil(64), rows.div_ceil(128) as u32, 1];
+        }
+        self.enqueue(expand, [hidden, gate_input, gate, up])?;
+        let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
+        if self.cta_down {
+            project.groups = [10, rows.div_ceil(128) as u32, 1];
+        }
+        self.enqueue(project, [output, hidden, down, down])?;
         Ok(true)
     }
     fn reference_schedule(&self) -> bool {
@@ -1214,7 +1253,7 @@ impl Backend for Vulkan {
                 && n == 1280
                 && k == 1280
                 && c == 0
-                && (1024..=3000).contains(&m)
+                && ((1024..=3000).contains(&m) || (self.short_mlp && (289..1024).contains(&m)))
                 && self.pipelines[PACK_ROWS] != vk::Pipeline::null()
                 && self.pipelines[PROJECTION] != vk::Pipeline::null()
             {
@@ -1228,7 +1267,11 @@ impl Backend for Vulkan {
                     };
                     self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
                     grid.shader = PROJECTION;
-                    grid.groups = [1280 / 64, tiles, 1];
+                    grid.groups = if self.cta_projection {
+                        [10, m.div_ceil(128) as u32, 1]
+                    } else {
+                        [1280 / 64, tiles, 1]
+                    };
                     buffers[1] = packed;
                     return self.enqueue(grid, buffers);
                 }
