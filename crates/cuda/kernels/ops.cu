@@ -226,10 +226,10 @@ KERNEL fp32_weight_norm(float *y,const float *v,const float *g,int d) {
 
 // [rows,1280], one warp per row. Keep the same ten float4 reductions
 // per lane as row_norm. Only the affine result is rounded to BF16.
-__device__ __forceinline__ float affine(float x, float inv, float scale, float shift) {
-    return round_mixed(0,__fadd_rn(__fmul_rn(x*inv,scale),shift));
+__device__ __forceinline__ unsigned short affine(float x, float inv, float scale, float shift) {
+    return to_bf(__fadd_rn(__fmul_rn(x*inv,scale),shift));
 }
-KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows) {
+KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows, ushort4 *packed) {
     int row=(blockIdx.x*blockDim.x+threadIdx.x)/32, lane=threadIdx.x%32;
     if (row>=rows) return;
     float4 tile[10], sum={};
@@ -246,9 +246,12 @@ KERNEL packed_adaln(float4 *y, const float4 *x, const float4 *table, int rows) {
     for(int j=0;j<10;j++) {
         int col=32*j+lane;
         float4 s=table[320+col], t=table[col], v=tile[j];
-        y[320*row+col]=make_float4(
+        ushort4 b=make_ushort4(
             affine(v.x,inv,s.x,t.x), affine(v.y,inv,s.y,t.y),
             affine(v.z,inv,s.z,t.z), affine(v.w,inv,s.w,t.w));
+        if(packed) packed[320*row+col]=b;
+        y[320*row+col]=make_float4(unpack_value(b.x,0),unpack_value(b.y,0),
+                                   unpack_value(b.z,0),unpack_value(b.w,0));
     }
 }
 

@@ -19,6 +19,7 @@ fn tensor(g: &mut dyn Backend, rows: usize, seed: &mut u32) -> Result<Id> {
 #[ignore = "requires SM120"]
 fn packed_qkv() -> Result<()> {
     std::env::set_var("IRO_CUDA_QKV", "1");
+    std::env::set_var("IRO_CUDA_ADALN", "1");
     std::env::set_var("IRO_CUDA_FLASH", "k8");
     let mut backend = iro_cuda::open(0)?;
     let g = &mut *backend;
@@ -135,6 +136,28 @@ fn packed_qkv() -> Result<()> {
         g.download(y, &mut got)?;
         assert!(got == expected, "packed QKV graph M={m}");
         g.graph_abort();
+        if matches!(m, 288 | 4500) {
+            let table = tensor(g, 72, &mut seed)?;
+            g.graph_begin();
+            assert!(g.packed_adaln(buf, x, table, m, 66)?);
+            assert!(g.packed_attention(y, buf, weights, &ctx, m, start)?);
+            g.graph_end()?;
+            // Eager execution packs separately. Replay must also preserve
+            // the visible FP32 AdaLN output, not just the QKV result.
+            let mut intermediate = expected.clone();
+            g.download(buf, &mut intermediate)?;
+            g.download(y, &mut expected)?;
+            got.fill(0);
+            g.upload(buf, &got)?;
+            g.upload(y, &got)?;
+            assert!(g.graph_replay()?);
+            g.download(buf, &mut got)?;
+            assert!(got == intermediate, "AdaLN before QKV M={m}");
+            g.download(y, &mut got)?;
+            assert!(got == expected, "AdaLN + QKV M={m}");
+            g.graph_abort();
+            g.free(table)?;
+        }
         assert!(g.packed_attention(x, x, weights, &ctx, m, start).is_err());
         assert!(g.packed_attention(y, x, weights, &[], m, start).is_err());
         assert!(!g.packed_attention(y, x, weights, &[vec![(v, k, 40_000)]], m, start)?);

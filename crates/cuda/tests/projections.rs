@@ -21,6 +21,7 @@ fn packed_mlp() -> Result<()> {
     const D: usize = 1280;
     const H: usize = 3680;
     std::env::set_var("IRO_CUDA_GEMM", "bf16text");
+    std::env::set_var("IRO_CUDA_ADALN", "1");
     let mut backend = iro_cuda::open(0)?;
     let g = &mut *backend;
     g.set_bf16(true);
@@ -121,6 +122,26 @@ fn packed_mlp() -> Result<()> {
                 );
             }
             g.graph_abort();
+        }
+        if matches!(m, 288 | 4500) {
+            let table = input(g, 72 * D)?;
+            g.graph_begin();
+            assert!(g.packed_adaln(ref_y, x, table, m, 69)?);
+            assert!(g.packed_mlp(y, ref_y, ids, m)?);
+            g.graph_end()?;
+            let mut intermediate = expected.clone();
+            g.download(ref_y, &mut intermediate)?;
+            g.download(y, &mut expected)?;
+            actual.fill(0);
+            g.upload(ref_y, &actual)?;
+            g.upload(y, &actual)?;
+            assert!(g.graph_replay()?);
+            g.download(ref_y, &mut actual)?;
+            assert!(actual == intermediate, "AdaLN before MLP m={m}");
+            g.download(y, &mut actual)?;
+            assert!(actual == expected, "AdaLN + MLP m={m}");
+            g.graph_abort();
+            g.free(table)?;
         }
         for id in [x, y, ref_y, gate, up, h] {
             g.free(id)?;

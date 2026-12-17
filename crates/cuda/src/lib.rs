@@ -530,7 +530,7 @@ macro_rules! launch {
 }
 
 impl Cuda {
-    fn run_adaln(&mut self, op: PackedAdaLn) -> Result<()> {
+    fn run_adaln(&mut self, op: PackedAdaLn, packed: u64) -> Result<()> {
         self.stream.context().bind_to_thread()?;
         let PackedAdaLn {
             out,
@@ -551,7 +551,16 @@ impl Cuda {
         if let Some(p) = &mut self.profile {
             p.tag("AdaLN", [rows, 1280, 0]);
         }
-        launch!(self, "packed_adaln", rows * 32, y, a, w, rows as u32);
+        launch!(
+            self,
+            "packed_adaln",
+            rows * 32,
+            y,
+            a,
+            w,
+            rows as u32,
+            packed
+        );
         Ok(())
     }
 
@@ -732,7 +741,7 @@ impl Cuda {
         let base = self.workspace(bytes + prefix)?;
         Ok((base + prefix as u64, base))
     }
-    fn run_qkv(&mut self, op: &PackedAttention) -> Result<()> {
+    fn run_qkv(&mut self, op: &PackedAttention, ada: Option<PackedAdaLn>) -> Result<()> {
         const D: usize = 1280;
         self.stream.context().bind_to_thread()?;
         let m = op.rows;
@@ -751,10 +760,15 @@ impl Cuda {
         let scratch = (4 * m + m.max(rows + 2 * op.max_keys)) * D * 2;
         let (base, work) = self.projection_workspace(m, scratch)?;
         let [q0, k0, v0, g0, pq] = [0, 1, 2, 3, 4].map(|i| base + i * slot);
+        if let Some(ada) = ada {
+            self.run_adaln(ada, pq)?;
+        }
         if let Some(p) = &mut self.profile {
             p.tag("PackedQkv", [m, D, D]);
         }
-        launch!(self, "pack16", len, pq, x, len as u32, 0u32);
+        if ada.is_none() {
+            launch!(self, "pack16", len, pq, x, len as u32, 0u32);
+        }
         for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
             let w = self.ptr(id, 2 * D * D)?;
             self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
@@ -795,7 +809,7 @@ impl Cuda {
         }
         Ok(())
     }
-    fn run_mlp(&mut self, op: PackedMlp) -> Result<()> {
+    fn run_mlp(&mut self, op: PackedMlp, ada: Option<PackedAdaLn>) -> Result<()> {
         const D: usize = 1280;
         const H: usize = 3680;
         let PackedMlp {
@@ -822,10 +836,15 @@ impl Cuda {
         self.packed = None;
         let (gate, work) = self.projection_workspace(rows, 2 * branch)?;
         let up = gate + branch as u64;
+        if let Some(ada) = ada {
+            self.run_adaln(ada, y)?;
+        }
         if let Some(p) = &mut self.profile {
             p.tag("PackedMLP", [rows, H, D]);
         }
-        launch!(self, "pack16", len, y, input, len as u32, 0u32);
+        if ada.is_none() {
+            launch!(self, "pack16", len, y, input, len as u32, 0u32);
+        }
         for (n, k, w, src, dst) in [(H, D, w1, y, gate), (H, D, w3, y, up), (D, H, w2, gate, up)] {
             if n == D {
                 launch!(
@@ -1587,7 +1606,7 @@ impl Backend for Cuda {
             weights,
             rows,
         };
-        self.run_mlp(op)?;
+        self.run_mlp(op, None)?;
         if let Some(record) = &mut self.recording {
             record
                 .groups
@@ -1616,7 +1635,7 @@ impl Backend for Cuda {
             rows,
             index,
         };
-        self.run_adaln(op)?;
+        self.run_adaln(op, 0)?;
         if let Some(record) = &mut self.recording {
             record
                 .groups
@@ -1769,7 +1788,7 @@ impl Backend for Cuda {
             start,
             max_keys,
         };
-        self.run_qkv(&op)?;
+        self.run_qkv(&op, None)?;
         if let Some(r) = &mut self.recording {
             r.groups
                 .push((std::mem::take(&mut r.commands), Fused::Qkv(op)));
@@ -1898,13 +1917,38 @@ impl Backend for Cuda {
             return Ok(());
         }
         let submitted = (|| {
-            for (span, op) in &cmds.groups {
+            let mut groups = cmds.groups.iter().peekable();
+            while let Some((span, op)) = groups.next() {
                 self.capture(span)?;
+                // Adjacent projections can receive AdaLN's rounded bits directly.
+                // Keep the ordinary float output live for all later readers.
+                // MLP borrows its output for packing, so it must not clobber
+                // either AdaLN input while other warps are still reading it.
+                if let (Fused::AdaLn(a), Some((between, next))) = (op, groups.peek()) {
+                    if between.is_empty() {
+                        match next {
+                            Fused::Qkv(q) if (q.x, q.rows) == (a.out, a.rows) => {
+                                self.run_qkv(q, Some(*a))?;
+                                groups.next();
+                                continue;
+                            }
+                            Fused::Mlp(m)
+                                if (m.x, m.rows) == (a.out, a.rows)
+                                    && ![a.x, a.table].contains(&m.out) =>
+                            {
+                                self.run_mlp(*m, Some(*a))?;
+                                groups.next();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 match op {
                     Fused::Masked(op) => self.run_masked(*op)?,
-                    Fused::Qkv(qkv) => self.run_qkv(qkv)?,
-                    Fused::AdaLn(ada) => self.run_adaln(*ada)?,
-                    Fused::Mlp(mlp) => self.run_mlp(*mlp)?,
+                    Fused::Qkv(qkv) => self.run_qkv(qkv, None)?,
+                    Fused::AdaLn(ada) => self.run_adaln(*ada, 0)?,
+                    Fused::Mlp(mlp) => self.run_mlp(*mlp, None)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
                 }
             }
