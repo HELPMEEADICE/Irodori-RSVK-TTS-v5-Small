@@ -121,3 +121,7 @@ SM120 BF16 打包投影覆盖短句和带参考的三分支 60 秒输入，复�
 ## CUDA 采样图（5d3c4ed）
 
 合并 AdaLN 与投影打包，分析跨组读写以省去无用副本，并直接从 BF16 下投影计算门控残差。RTX 5080 Laptop 带参考 60 秒热态总耗时由 1790.40 降至 1768.97 ms，短句有升有降。详见[复测和限制](PERFORMANCE.md)、[逐轮数据](benchmarks/cuda-rf9.csv)及[数值回归](NUMERICAL_VALIDATION.md)。8 个生产 WAV 与 RF8 相同，21 次变长请求的回收回归通过。
+
+## CUDA 短句（85a3376）
+
+合并短句 CFG 分支的注意力和条件打包，调整短矩阵分块并提前录制热态采样图。带参考的 1–5 秒热态总耗时相对 9ab16f5 降低 5.77%–9.41%，相对 9c0c86f 的各档也有改善。60 秒相对 9ab16f5 增加 0.09%。见[交替复测](PERFORMANCE.md)、[调优记录](OPTIMIZATION.md)和[同噪声及生产回放验收](NUMERICAL_VALIDATION.md)。
