@@ -8,7 +8,9 @@ param(
     [string]$Exe='target/release/irodori.exe',
     [ValidateSet('cuda','vulkan')][string[]]$Backend=@('cuda','vulkan'),
     [ValidateSet('fp32','tf32','fp16_acc32')][string]$DecoderMath,
-    [int[]]$Seconds=@(31,32,33,34,35,36,40,60,31)
+    # Packed CUDA projections keep the original nine requests below 2304 MiB.
+    # Retain that prefix for historical hashes, then grow the pool again.
+    [int[]]$Seconds=@(31,32,33,34,35,36,40,60,31,41,42,43,44,45,46,47,48,49,50,60,31)
 )
 $ErrorActionPreference='Stop'
 if(Test-Path -LiteralPath $Out){throw 'Choose a new directory'}
