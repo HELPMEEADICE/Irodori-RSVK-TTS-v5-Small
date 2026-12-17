@@ -1,0 +1,30 @@
+name: Rust and CUDA checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          arch: ${{ matrix.arch }}
+      - run: cargo fmt --all -- --check
+      - name: Check Rust and available GPU kernels
+        shell: pwsh
+        run: |
+          $scope = if ($env:BUILD_TARGET -eq "aarch64-pc-windows-msvc") {
+            "--no-default-features", "--features", "vulkan", "-p", "irodori", "-p", "iro-vulkan", "-p", "iro-gpu", "-p", "iro-weights"
+          } else { ,@("--workspace") }
+          cargo check --locked --all-targets --target $env:BUILD_TARGET @scope
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets --target $env:BUILD_TARGET @scope -- -D warnings

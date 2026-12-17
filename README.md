@@ -17,6 +17,19 @@ Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 
 
 **精度提示**　固定 seed 不保证跨设备噪声一致。旧版[三句超限记录](benchmarks/passage.csv)已保留。实测设备双端 BF16 参考路径现均预测 177.433422 帧，自动取 177，固定同噪声的最终潜变量与 Python 逐位相同。参考音频和续写仍可能因编码舍入及条件掩码产生差异。详见[逐项验证](benchmarks/phase2-validation.csv)。需要更高精度时可用 `--dtype fp32`，耗时和显存都会增加。
 
+## GitHub Actions 构建与下载
+
+在 Actions 选择 **Build portable packages**，点击 **Run workflow**。完成后按平台下载 Artifacts，解开 GitHub 外层 ZIP，再选择需要的 `.7z`。发布 Release（含预发布）时，工作流会为对应标签重新构建，全部成功后上传 10 个独立的 `.7z` 和 `SHA256SUMS`。重跑会替换同名附件。
+
+| 平台 | x86_64 | ARM64 |
+| --- | --- | --- |
+| Windows | cuda、vulkan、both | vulkan |
+| Linux | cuda、vulkan、both | cuda、vulkan、both（CUDA 使用 SBSA） |
+
+包名如 `irodori-both-linux-arm64.7z`。各包请分别解压，按下文准备模型。Linux 解压后执行 `chmod +x irodori start-*.sh`，再运行对应的 `./start-cuda.sh`、`./start-vulkan.sh` 或合并版的 `./start-auto.sh`。直接调用 Linux CUDA 命令行时请用 `LD_LIBRARY_PATH="$PWD${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ./irodori devices` 加载随包库。
+
+**Rust and CUDA checks** 在推送、拉取请求和手动运行时执行格式、Cargo 和 Clippy 检查。含 CUDA 的目标使用 NVRTC 编译内核。ARM64 由 x86_64 主机交叉编译。CI 校验解压后的文件摘要，在 x86_64 上另测 `--help`，实卡推理仍需单独验收。
+
 ## 从便携目录开始
 
 解压后在含有 irodori.exe 的目录运行。双后端包的 CUDA 路径需要能加载 CUDA 13.3 PTX 的驱动和随包的 cuBLAS、cuBLASLt。Vulkan 单后端包只需支持相关 Compute 特性的显卡驱动。请先运行 devices 确认编号。默认选择 CUDA，初始化失败时尝试 Vulkan。指定后端后不会切换到另一后端。
