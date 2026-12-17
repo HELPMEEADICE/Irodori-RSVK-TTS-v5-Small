@@ -12,7 +12,7 @@ layout(constant_id=0) const uint mode=0;
 // Encoder mode 5 uses full K16 QK/PV fragments, preserving the
 // corrected FP32 reciprocal in the softmax epilogue.
 const bool splitK=mode!=0 && mode!=5;
-const bool joint=mode==2 || mode==3;
+const bool joint=mode==2 || mode==3 || mode==7;
 const bool masked=mode==4;
 layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
@@ -21,7 +21,7 @@ layout(set=0,binding=2,std430) readonly buffer B { vec2 k[]; };
 layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 // Stagger shared rows by four words to reduce bank conflicts in fragment loads.
-const uint pitch=mode==6?36u:32u;
+const uint pitch=(mode==6 || mode==7)?36u:32u;
 shared uint QP[64*pitch],K[64*pitch],V[64*pitch];
 shared float S[64*64],adjust[64];
 

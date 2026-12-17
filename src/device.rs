@@ -584,10 +584,12 @@ impl Device {
     pub fn w(&self, name: &str) -> Result<T> {
         self.cached(name, || self.round(self.raw(false, name, false, true)?))
     }
-    pub(crate) fn direct_branch(&self) -> bool {
+    pub(crate) fn direct_branch(&self, rows: usize) -> bool {
         let pool = self.pool.borrow();
         self.trace.is_none()
-            && (pool.backend.prefer_joint_attention() || pool.backend.prefer_packed_attention())
+            && ((pool.backend.prefer_joint_attention()
+                && rows <= pool.backend.joint_attention_limit())
+                || pool.backend.prefer_packed_attention())
     }
     pub(crate) fn joint_branch(
         &self,
@@ -669,6 +671,7 @@ impl Device {
     pub(crate) fn prefer_packed_mlp(&self, rows: usize) -> bool {
         let p = self.pool.borrow();
         p.backend.prefer_packed_mlp()
+            && rows >= p.backend.packed_mlp_min_rows()
             && rows <= p.backend.packed_mlp_max_rows()
             && (rows >= 1024 || p.backend.prefer_short_mlp())
     }
@@ -773,7 +776,13 @@ impl Device {
         )?;
         Ok(used.then_some(y))
     }
+    pub(crate) fn group_modulations(&self) -> bool {
+        self.pool.borrow().backend.group_modulations()
+    }
     pub fn linear(&self, x: &T, name: &str) -> Result<T> {
+        self.linear_rows(x, name, false)
+    }
+    pub(crate) fn linear_rows(&self, x: &T, name: &str, gemv: bool) -> Result<T> {
         let key = format!("{name}.weight");
         let bias = format!("{name}.bias");
         let packed = self.bf
@@ -790,6 +799,25 @@ impl Device {
             .ok()
             .map(|_| self.w(&bias))
             .transpose()?;
+        if gemv {
+            ensure!(
+                packed && x.d == w.d && b.as_ref().is_none_or(|v| v.len() == w.rows),
+                "invalid modulation GEMV"
+            );
+            let y = self.empty(x.rows, w.rows)?;
+            let mut pool = self.pool.borrow_mut();
+            pool.stats.dispatches += 1;
+            pool.backend.modulation_gemv(
+                Op::Linear {
+                    m: x.rows,
+                    n: w.rows,
+                    k: x.d,
+                    bf16: true,
+                },
+                [y.id(), x.id(), w.id(), b.as_ref().map_or(0, T::id)],
+            )?;
+            return Ok(y);
+        }
         let y = self
             .gemm(x, &w, b.as_ref(), packed)
             .with_context(|| name.to_string())?;

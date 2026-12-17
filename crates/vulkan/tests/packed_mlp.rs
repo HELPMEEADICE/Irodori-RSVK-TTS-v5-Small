@@ -30,9 +30,15 @@ fn packed_mlp() -> Result<()> {
         &[1024, 1500, 3000]
     };
     let limit = g.packed_mlp_max_rows();
-    for m in cases
-        .iter()
-        .copied()
+    let min = g.packed_mlp_min_rows();
+    let small = [
+        16, 25, 50, 64, 65, 75, 96, 97, 100, 125, 128, 129, 150, 160, 161, 177, 200, 250, 256, 257,
+        288,
+    ];
+    for m in small
+        .into_iter()
+        .filter(|&m| m >= min)
+        .chain(cases.iter().copied())
         .chain([3001, 4096, 4499, 4500].into_iter().filter(|&m| m <= limit))
     {
         let len = m * 3680;
@@ -41,7 +47,7 @@ fn packed_mlp() -> Result<()> {
         let b = g.alloc(len * 4)?;
         let z = g.alloc(len * 4)?;
         let out = g.alloc(m * 1280 * 4)?;
-        assert!(!g.packed_mlp(out, x, weights, 288)?);
+        assert!(!g.packed_mlp(out, x, weights, min - 1)?);
         if !short {
             assert!(!g.packed_mlp(out, x, weights, 1023)?);
         }

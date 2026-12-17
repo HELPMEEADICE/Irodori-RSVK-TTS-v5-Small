@@ -187,12 +187,18 @@ pub trait Backend {
     fn prefer_packed_mlp(&self) -> bool {
         false
     }
+    fn packed_mlp_min_rows(&self) -> usize {
+        289
+    }
     /// Maximum batch rows for the current packed MLP pipeline and workspace.
     fn packed_mlp_max_rows(&self) -> usize {
         3000
     }
     fn prefer_short_mlp(&self) -> bool {
         false
+    }
+    fn joint_attention_limit(&self) -> usize {
+        usize::MAX
     }
     fn prefer_joint_attention(&self) -> bool {
         false
@@ -292,6 +298,13 @@ pub trait Backend {
         start: usize,
     ) -> Result<bool> {
         Ok(false)
+    }
+    /// Supports grouping consecutive RF modulation rows with the same reduction.
+    fn group_modulations(&self) -> bool {
+        false
+    }
+    fn modulation_gemv(&mut self, _op: Op, _buffers: [Id; 4]) -> Result<()> {
+        anyhow::bail!("batched modulation GEMV unsupported")
     }
     /// Match scalar rounding and projection batch sizes to the reference
     /// when the backend selects a compatible BF16 kernel configuration.

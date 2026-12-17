@@ -3,6 +3,7 @@ use iro_gpu::Op;
 
 pub const ELEMENT: usize = 0;
 pub const NORM: usize = 1;
+pub const GEMV: usize = 4;
 pub const SHUFFLE: usize = 6;
 pub const NORM64: usize = 7;
 pub const FMA_MLP: usize = 8;
@@ -27,7 +28,10 @@ pub const ATTN_PROJ: usize = 26;
 pub const ATTN_NORM: usize = 27;
 pub const ATTN_GATE: usize = 28;
 pub const ENCODER_K16: usize = 29;
-pub const SHADERS: [&[u8]; 30] = [
+pub const SHORT_PROJ: usize = 30;
+pub const SHORT_GATE: usize = 31;
+pub const SHORT_DOWN: usize = 32;
+pub const SHADERS: [&[u8]; 33] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -58,6 +62,9 @@ pub const SHADERS: [&[u8]; 30] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/attn_norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -246,7 +253,7 @@ impl Grid {
                 )?;
                 if n == 1 || m == 1 {
                     let [x, y] = split(m.max(n).div_ceil(4));
-                    return Self::new(4, [x, y, 1], &[m, n, k, bf16 as usize, (c > 0) as usize]);
+                    return Self::new(GEMV, [x, y, 1], &[m, n, k, bf16 as usize, (c > 0) as usize]);
                 }
                 let [y, z] = split(m.div_ceil(32));
                 Self::new(

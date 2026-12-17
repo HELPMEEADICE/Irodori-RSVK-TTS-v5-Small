@@ -1,0 +1,96 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// One warp per 32x32 projection or 32x16 pair of gate/up projections.
+// Both inputs and the gate output have complete padded 32-row tiles.
+layout(local_size_x=32) in;
+layout(constant_id=0) const uint mode=0;
+const bool gated=mode==1;
+const uint K=mode==2?3680u:1280u;
+layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { uint a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
+layout(set=0,binding=3,std430) readonly buffer C { uint up[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float S[512];
+shared uint X[256];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#define MAT_A coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+uint bf(float value){
+    uint u=floatBitsToUint(value);
+    return isnan(value)?0x7fc0u:(u+0x7fffu+((u>>16)&1u))>>16;
+}
+float rounded(float value){return uintBitsToFloat(bf(value)<<16);}
+uint activation(uint i){
+    float x=rounded(S[i]),v=rounded(S[i+16]);
+    return bf(rounded(x/(1.+exp(-x)))*v);
+}
+void main(){
+    uint lane=gl_SubgroupInvocationID,row=gl_WorkGroupID.y*32,col=gl_WorkGroupID.x*(gated?16:32);
+    ACC sum[4];
+    [[unroll]] for(uint i=0;i<4;i++) sum[i]=ACC(0.);
+    uint interval=p[7]==0?K:p[7];
+    for(uint start=0;start<K;start+=interval){
+        ACC acc[4];
+        [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
+        uint stop=min(start+interval,K), t=start;
+        // A split with an eight-element residue consumes it first.
+        // Suppress the other half of A before the first K16 instruction.
+        if(mode==2 && ((stop-start)&8u)!=0){
+            [[unroll]] for(uint i=0;i<8;i++){
+                uint j=i*32+lane;
+                X[j]=j%8<4?a[((row+j/8)*K+t)/2+j%8]:0;
+            }
+            subgroupBarrier();
+            MAT_A x0,x1;
+            coopMatLoad(x0,X,0,8,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x1,X,128,8,gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for(uint j=0;j<2;j++){
+                MAT_B w;
+                coopMatLoad(w,b,((col+16*j)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+                acc[j]=coopMatMulAdd(x0,w,acc[j]);
+                acc[j+2]=coopMatMulAdd(x1,w,acc[j+2]);
+            }
+            subgroupBarrier();
+            t+=8;
+        }
+        for(;t<stop;t+=16){
+            MAT_A x0,x1;
+            MAT_B w0,w1;
+            coopMatLoad(x0,a,(row*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(x1,a,((row+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(w0,b,(col*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+            if(gated) coopMatLoad(w1,up,(col*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+            else coopMatLoad(w1,b,((col+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+            acc[0]=coopMatMulAdd(x0,w0,acc[0]);
+            acc[1]=coopMatMulAdd(x0,w1,acc[1]);
+            acc[2]=coopMatMulAdd(x1,w0,acc[2]);
+            acc[3]=coopMatMulAdd(x1,w1,acc[3]);
+        }
+        [[unroll]] for(uint i=0;i<4;i++){
+            if(p[7]==0) sum[i]=acc[i];
+            else for(int j=0;j<acc[i].length();j++) sum[i][j]+=rounded(acc[i][j]);
+        }
+    }
+    [[unroll]] for(uint r=0;r<2;r++){
+        coopMatStore(sum[2*r],S,0,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(sum[2*r+1],S,16,32,gl_CooperativeMatrixLayoutRowMajor);
+        subgroupBarrier();
+        if(gated){
+            [[unroll]] for(uint j=0;j<4;j++){
+                uint m=4*j+lane/8,i=m*32+2*(lane%8);
+                y[(row+r*16+m)*1840+col/2+lane%8]=activation(i)|(activation(i+1)<<16);
+            }
+        } else {
+            [[unroll]] for(uint j=0;j<16;j++){
+                uint m=row+16*r+j;
+                if(m<p[0]) y[m*1280+col+lane]=bf(S[j*32+lane])<<16;
+            }
+        }
+        subgroupBarrier();
+    }
+}

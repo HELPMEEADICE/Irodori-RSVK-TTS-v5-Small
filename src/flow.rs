@@ -286,7 +286,7 @@ impl Device {
     }
     fn modulation(&self, time: &T, p: &str) -> Result<Mod> {
         let inputs = self.modulation_inputs(time)?;
-        self.modulation_from(&inputs, p)
+        self.modulation_from(&inputs, p, false)
     }
     fn modulation_inputs(&self, time: &T) -> Result<[(T, T); 3]> {
         let prepare = |j: usize| -> Result<(T, T)> {
@@ -296,11 +296,11 @@ impl Device {
         };
         Ok([prepare(0)?, prepare(1)?, prepare(2)?])
     }
-    fn modulation_from(&self, inputs: &[(T, T); 3], p: &str) -> Result<Mod> {
+    fn modulation_from(&self, inputs: &[(T, T); 3], p: &str, gemv: bool) -> Result<Mod> {
         let part = |j: usize, name: &str| -> Result<T> {
             let (x, activated) = &inputs[j];
-            let h = self.linear(activated, &format!("{p}.{name}_down"))?;
-            self.add(x, &self.linear(&h, &format!("{p}.{name}_up"))?)
+            let h = self.linear_rows(activated, &format!("{p}.{name}_down"), gemv)?;
+            self.add(x, &self.linear_rows(&h, &format!("{p}.{name}_up"), gemv)?)
         };
         Ok(Mod {
             shift: part(0, "shift")?,
@@ -353,6 +353,35 @@ impl Device {
     // Layout [layer, sublayer, shift|scale|gate, step, channel].
     // Only the most recent schedule survives a request. Slice selects all
     // 72 vectors with a single dispatch before replaying the captured graph.
+    // Partition timesteps by reduction order. Multiple guidance branches
+    // receive identical copies of the same embedding. Keep one per step,
+    // except when a duplicate is necessary to select the MMA path.
+    fn schedule_groups(
+        &self,
+        table: &T,
+        batches: &[usize],
+        mut run: impl FnMut(T, usize, usize, bool) -> Result<()>,
+    ) -> Result<()> {
+        if !self.group_modulations() {
+            for (i, &m) in batches.iter().enumerate() {
+                let row = self.range(table, i, 1)?;
+                run(self.cat(&vec![&row; m])?, i, 1, false)?;
+            }
+            return Ok(());
+        }
+        let mut start = 0;
+        for group in batches.chunk_by(|a, b| (*a == 1) == (*b == 1)) {
+            let single = group[0] == 1;
+            let rows = group.len();
+            let mut block = self.range(table, start, rows)?;
+            if rows == 1 && !single {
+                block = self.cat(&[&block, &block])?;
+            }
+            run(block, start, rows, single)?;
+            start += rows;
+        }
+        Ok(())
+    }
     fn precompute_modulations(
         &self,
         schedule: &[f32],
@@ -382,12 +411,11 @@ impl Device {
         let packed = self.empty(72, table.rows * 1280)?;
         self.measured("adaln_precompute", || {
             if batches.is_empty() {
-                self.pack_modulations(&table, &packed, None)?;
+                self.pack_modulations(&table, &packed, 0, table.rows, false)?;
             } else {
-                for (i, &m) in batches.iter().enumerate() {
-                    let row = self.range(&table, i, 1)?;
-                    self.pack_modulations(&self.cat(&vec![&row; m])?, &packed, Some(i))?;
-                }
+                self.schedule_groups(&table, &batches, |block, start, rows, single| {
+                    self.pack_modulations(&block, &packed, start, rows, single)
+                })?;
             }
             Ok(())
         })?;
@@ -400,17 +428,23 @@ impl Device {
         });
         Ok((table, Some(packed)))
     }
-    fn pack_modulations(&self, table: &T, packed: &T, step: Option<usize>) -> Result<()> {
+    fn pack_modulations(
+        &self,
+        table: &T,
+        packed: &T,
+        start: usize,
+        rows: usize,
+        gemv: bool,
+    ) -> Result<()> {
         // All 24 sublayers read the same three slices and their rounded
-        // SiLU values. Keep the original row count for each projection.
+        // SiLU values. Only the first row of a duplicated step is copied.
         let inputs = self.modulation_inputs(table)?;
         let mut offset = 0;
         for i in 0..12 {
             for name in ["attention", "mlp"] {
-                let m = self.modulation_from(&inputs, &format!("blocks.{i}.{name}_adaln"))?;
+                let m = self.modulation_from(&inputs, &format!("blocks.{i}.{name}_adaln"), gemv)?;
                 for v in [m.shift, m.scale, m.gate] {
-                    let (start, len) = step.map_or((0, v.len()), |s| (s * 1280, 1280));
-                    self.copy(packed, &v, 0, offset + start, len)?;
+                    self.copy(packed, &v, 0, offset + start * 1280, rows * 1280)?;
                     offset += packed.d;
                 }
             }
@@ -573,7 +607,7 @@ impl Device {
             && self.dtype() == "bf16"
             && std::env::var("IRO_ALTERNATING_SPLIT").as_deref() == Ok("1");
         let batch_cfg = !separate && bf16_flag("IRO_BATCH_CFG");
-        let direct_branch = self.direct_branch();
+        let direct_branch = self.direct_branch(noise.rows);
         let restore_gaps = reference && self.prefer_masked_attention();
         let widths = [
             c.text.rows.max(c.plain.as_ref().map_or(0, |v| v.rows)),

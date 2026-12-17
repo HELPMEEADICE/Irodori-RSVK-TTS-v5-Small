@@ -17,7 +17,7 @@ mod profile;
 mod residual;
 #[cfg(test)]
 mod tail;
-use super::dispatch::ENCODER_K16;
+use super::dispatch::{dit_interval, ENCODER_K16, SHORT_DOWN, SHORT_GATE, SHORT_PROJ};
 use graph::{Node, Replay};
 
 const BATCH: usize = 1024;
@@ -69,6 +69,8 @@ struct Vulkan {
     legacy_gelu: bool,
     dit_split: bool,
     gemv_pair: bool,
+    group_modulations: bool,
+    joint_limit: usize,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -226,6 +228,13 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             dit_rope: option("IRO_VULKAN_ROPE", reference_rf),
             legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
+            group_modulations: option("IRO_VULKAN_GROUP_MOD", true),
+            // An explicit opt-in preserves the original unrestricted diagnostic.
+            joint_limit: if option("IRO_VULKAN_JOINT", false) {
+                usize::MAX
+            } else {
+                128
+            },
             gemv_pair: option("IRO_VULKAN_GEMV_PAIR", reference_rf),
             efficient: matches!(sdpa.as_str(), "efficient" | "efficient8"),
             split_k: sdpa == "efficient8",
@@ -371,6 +380,18 @@ impl Vulkan {
                         || !self.dit_rope
                         || bytes.is_empty()
                         || !option("IRO_VULKAN_PACKED_ATTN", false)))
+                || (matches!(i, SHORT_PROJ | SHORT_GATE | SHORT_DOWN)
+                    && (!self.reference_rf
+                        || bytes.is_empty()
+                        || !self.dit_split
+                        || !option(
+                            if i == SHORT_PROJ {
+                                "IRO_VULKAN_SHORT_PROJ"
+                            } else {
+                                "IRO_VULKAN_SHORT_GATE"
+                            },
+                            true,
+                        )))
                 || (i == PREFIX
                     && (!self.reference_rf
                         || bytes.is_empty()
@@ -389,7 +410,7 @@ impl Vulkan {
                         || !self.efficient
                         || !self.split_k
                         || !self.dit_rope
-                        || !option("IRO_VULKAN_JOINT", false)))
+                        || !option("IRO_VULKAN_JOINT", true)))
                 || (i == MONO && !self.adapter.preferred("IRO_MONO7"))
                 || (i == CONV96 && !self.adapter.preferred("IRO_VULKAN_CONV96"))
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
@@ -423,7 +444,14 @@ impl Vulkan {
             let mode = match i {
                 ELEMENT if option("IRO_VULKAN_SNAKE", false) => 1,
                 RES7 if option("IRO_VULKAN_SNAKE", false) => 2,
-                JOINT => 2,
+                JOINT
+                    if self.adapter.props.limits.max_compute_shared_memory_size >= 44288
+                        && option("IRO_VULKAN_PAD", true) =>
+                {
+                    7
+                }
+                SHORT_GATE => 1,
+                SHORT_DOWN | JOINT => 2,
                 ATTN_GATE => 3,
                 MASKED => 4,
                 ENCODER_K16 => 5,
@@ -471,6 +499,9 @@ impl Vulkan {
                             | UP96
                             | MASKED
                             | ENCODER_K16
+                            | SHORT_PROJ
+                            | SHORT_GATE
+                            | SHORT_DOWN
                             | PREFIX
                             | ATTN_INPUT
                             | ATTN_PROJ
@@ -495,8 +526,9 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | PREFIX
-                        | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {}
+                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | SHORT_PROJ
+                        | SHORT_GATE | SHORT_DOWN | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM
+                        | ATTN_GATE | ENCODER_K16 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -513,6 +545,14 @@ impl Vulkan {
         Ok(())
     }
 
+    fn gemv_mode(&self, n: usize, k: usize) -> u32 {
+        match (self.gemv_pair, n, k) {
+            (true, 3840, 1280) => 1,
+            (true, 1280, 192) => 2,
+            (true, 1280, 512) => 3,
+            _ => 0,
+        }
+    }
     fn packed_buffer(&mut self) -> Result<Option<vk::DescriptorBufferInfo>> {
         let bytes = if self.prefer_packed_mlp()
             || self.prefer_joint_attention()
@@ -690,6 +730,9 @@ impl Backend for Vulkan {
         )?;
         Ok(true)
     }
+    fn joint_attention_limit(&self) -> usize {
+        self.joint_limit
+    }
     fn prefer_joint_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[JOINT] != vk::Pipeline::null()
     }
@@ -783,6 +826,17 @@ impl Backend for Vulkan {
         )?;
         Ok(true)
     }
+    fn packed_mlp_min_rows(&self) -> usize {
+        if self.pack_gate
+            && self.short_mlp
+            && self.pipelines[SHORT_GATE] != vk::Pipeline::null()
+            && self.pipelines[SHORT_DOWN] != vk::Pipeline::null()
+        {
+            16
+        } else {
+            289
+        }
+    }
     fn packed_mlp_max_rows(&self) -> usize {
         if self.cta_gate && self.cta_down {
             4500
@@ -800,9 +854,11 @@ impl Backend for Vulkan {
             && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
     }
     fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
-        // Short DiT projections through M=288 may need split-K and
-        // intermediate rounding. Both packed stages use a single sum.
-        let min_rows = if self.short_mlp { 289 } else { 1024 };
+        let min_rows = if self.short_mlp {
+            self.packed_mlp_min_rows()
+        } else {
+            1024
+        };
         if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
             return Ok(false);
         }
@@ -841,6 +897,15 @@ impl Backend for Vulkan {
         } else {
             input
         };
+        if rows <= 288 {
+            let mut gate_grid = grid(SHORT_GATE, 3680, 1280, 3680 / 16);
+            gate_grid.constants[7] = dit_interval(rows, 3680, 1280) as u32;
+            self.enqueue(gate_grid, [hidden, gate_input, gate, up])?;
+            let mut down_grid = grid(SHORT_DOWN, 1280, 3680, 1280 / 32);
+            down_grid.constants[7] = dit_interval(rows, 1280, 3680) as u32;
+            self.enqueue(down_grid, [output, hidden, down, down])?;
+            return Ok(true);
+        }
         // Three CFG branches can exceed the 3008-row hidden allocation.
         // Pack once in the first half of output, then consume the suffix
         // first. Its FP32 result starts beyond all packed input. Keep the
@@ -870,6 +935,46 @@ impl Backend for Vulkan {
             self.enqueue(project, [output, hidden, down, down])?;
         }
         Ok(true)
+    }
+    fn group_modulations(&self) -> bool {
+        self.reference_schedule() && self.group_modulations
+    }
+    fn modulation_gemv(&mut self, op: Op, [out, a, b, c]: [Id; 4]) -> Result<()> {
+        let Op::Linear {
+            m,
+            n,
+            k,
+            bf16: true,
+        } = op
+        else {
+            anyhow::bail!("invalid modulation")
+        };
+        ensure!(
+            self.group_modulations()
+                && (1..=128).contains(&m)
+                && matches!((n, k), (1280, 192) | (192, 1280)),
+            "invalid modulation shape"
+        );
+        let mut buffers = [
+            self.arena.view(out)?,
+            self.arena.view(a)?,
+            self.arena.view(b)?,
+            self.arena.view(a)?,
+        ];
+        if c != 0 {
+            buffers[3] = self.arena.view(c)?;
+        }
+        let mut bytes = buffers.map(|v| v.range as usize);
+        if c == 0 {
+            bytes[3] = 0;
+        }
+        let mut grid = Grid::for_op(op, bytes)?;
+        grid.shader = super::dispatch::GEMV;
+        grid.groups = [(n / 4) as u32, m as u32, 1];
+        grid.constants[5] = 1;
+        grid.constants[7] = self.gemv_mode(n, k);
+        grid.constants[8] = 1;
+        self.enqueue(grid, buffers)
     }
     fn reference_schedule(&self) -> bool {
         self.reference_rf && self.round_linear && !self.fp16
@@ -1279,7 +1384,8 @@ impl Backend for Vulkan {
                 && n == 1280
                 && k == 1280
                 && c == 0
-                && ((1024..=3000).contains(&m)
+                && (((16..=288).contains(&m) && self.pipelines[SHORT_PROJ] != vk::Pipeline::null())
+                    || (1024..=3000).contains(&m)
                     || (self.short_mlp && (289..1024).contains(&m))
                     || ((3001..=4500).contains(&m)
                         && self.cta_projection
@@ -1296,6 +1402,13 @@ impl Backend for Vulkan {
                         constants: grid.constants,
                     };
                     self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
+                    if m <= 288 {
+                        grid.shader = SHORT_PROJ;
+                        grid.groups = [1280 / 32, tiles, 1];
+                        grid.constants[7] = dit_interval(m, n, k) as u32;
+                        buffers[1] = packed;
+                        return self.enqueue(grid, buffers);
+                    }
                     grid.shader = PROJECTION;
                     grid.groups = if self.cta_projection {
                         [10, m.div_ceil(128) as u32, 1]
@@ -1306,13 +1419,8 @@ impl Backend for Vulkan {
                     return self.enqueue(grid, buffers);
                 }
             }
-            if self.gemv_pair && self.round_linear && !self.fp16 && m == 1 {
-                grid.constants[7] = match (n, k) {
-                    (3840, 1280) => 1,
-                    (1280, 192) => 2,
-                    (1280, 512) => 3,
-                    _ => 0,
-                };
+            if self.round_linear && !self.fp16 && m == 1 {
+                grid.constants[7] = self.gemv_mode(n, k);
             }
             // The RF output projection may materialize BF16 before bias.
             // Other biased projections still add the bias to FP32 accumulators.

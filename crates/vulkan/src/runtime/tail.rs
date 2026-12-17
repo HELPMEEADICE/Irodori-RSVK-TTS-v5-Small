@@ -5,6 +5,65 @@ use iro_gpu::{Backend, Op};
 
 #[test]
 #[ignore = "scheduled BF16 cooperative matrix device required"]
+fn grouped_modulations_match_single_steps() -> Result<()> {
+    let mut g = super::open_device(0, true)?;
+    g.set_bf16(true);
+    if !g.group_modulations() {
+        return Ok(());
+    }
+    for (k, n) in [(1280, 192), (192, 1280)] {
+        let count = k * n;
+        let tmp = g.alloc(count * 4)?;
+        let w = g.alloc(count * 2)?;
+        g.normal(tmp, count, 42, 0)?;
+        g.run(Op::Pack { len: count }, w, tmp, 0, 0)?;
+        g.free(tmp)?;
+        for rows in [1, 20, 128] {
+            let x = g.alloc(rows * k * 4)?;
+            let y = g.alloc(rows * n * 4)?;
+            let one = g.alloc(k * 4)?;
+            let expected = g.alloc(n * 4)?;
+            let linear = |m| Op::Linear {
+                m,
+                n,
+                k,
+                bf16: true,
+            };
+            g.normal(x, rows * k, 42, 1)?;
+            g.modulation_gemv(linear(rows), [y, x, w, 0])?;
+            let mut batch = vec![0u32; rows * n];
+            g.download(y, bytemuck::cast_slice_mut(&mut batch))?;
+            for row in [0, rows / 2, rows - 1] {
+                g.run(
+                    Op::Copy {
+                        src: row * k,
+                        dst: 0,
+                        len: k,
+                    },
+                    one,
+                    x,
+                    0,
+                    0,
+                )?;
+                g.run(linear(1), expected, one, w, 0)?;
+                let mut result = vec![0u32; n];
+                g.download(expected, bytemuck::cast_slice_mut(&mut result))?;
+                assert!(
+                    result == batch[row * n..(row + 1) * n],
+                    "K={k} N={n} M={rows} row={row}"
+                );
+            }
+            for id in [x, y, one, expected] {
+                g.free(id)?;
+            }
+        }
+        g.free(w)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "scheduled BF16 cooperative matrix device required"]
 fn mma_tail() -> Result<()> {
     if std::env::var("IRO_VULKAN_MMA_TAIL").as_deref() != Ok("1") {
         eprintln!("skip mma_tail: requires IRO_VULKAN_MMA_TAIL=1");
@@ -155,7 +214,10 @@ fn packed_projection() -> anyhow::Result<()> {
     let packed = g.alloc(count * 2)?;
     g.normal(w, count, 37, 0)?;
     g.run(Op::Pack { len: count }, packed, w, 0, 0)?;
-    for m in [289, 511, 512, 1023, 1024, 1500, 3000, 3001, 4500] {
+    for m in [
+        16, 25, 50, 64, 65, 75, 96, 97, 100, 125, 128, 129, 150, 160, 161, 177, 200, 250, 256, 257,
+        288, 289, 511, 512, 1023, 1024, 1500, 3000, 3001, 4500,
+    ] {
         let len = m * dim;
         let x = g.alloc(len * 4)?;
         let y = g.alloc(len * 4)?;

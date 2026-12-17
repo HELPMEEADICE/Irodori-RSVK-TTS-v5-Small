@@ -173,8 +173,7 @@ impl Device {
         self.round(self.unary(x, 2)?)
     }
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
-        if x.d == 1280 && x.rows >= 289 && self.dtype() == "bf16" && self.prefer_packed_mlp(x.rows)
-        {
+        if x.d == 1280 && self.dtype() == "bf16" && self.prefer_packed_mlp(x.rows) {
             if let Some(y) = self.packed_mlp(x, p)? {
                 return Ok(y);
             }
@@ -307,7 +306,7 @@ impl Device {
         let v = project("wv")?;
         let gate = project("gate")?;
         let all = self.empty(x.rows, x.d)?;
-        let direct = self.direct_branch();
+        let direct = self.direct_branch(rows);
         for (j, ctx) in parts.iter().enumerate() {
             let mask = gaps.get(j).map_or(&[][..], Vec::as_slice);
             if mask.is_empty()

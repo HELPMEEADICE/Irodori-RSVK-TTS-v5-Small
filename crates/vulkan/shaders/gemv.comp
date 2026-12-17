@@ -8,7 +8,9 @@ shared float sums[4][32];
 void main() {
     uint x=gl_LocalInvocationID.x,r=gl_LocalInvocationID.y;
     uint m=p[0],n=p[1],k=p[2],id=groupId()*4+r;
-    uint row=n==1?id:0, col=n==1?0:id;
+    // For grouped single-branch steps keep the original lane reduction.
+    uint row=p[8]!=0?gl_WorkGroupID.y:(n==1?id:0);
+    uint col=p[8]!=0?gl_WorkGroupID.x*4+r:(n==1?0:id);
     float sum=0;
     if(row<m && col<n) {
         // Single-row BF16 projections use different lane layouts. The
@@ -37,6 +39,6 @@ void main() {
     }
     if(x==0 && row<m && col<n) {
         float z=(p[6]!=0?roundMixed(sums[r][0]):sums[r][0])+(p[4]==0?0.:c[col]);
-        y[id]=p[5]!=0?roundMixed(z):z;
+        y[row*n+col]=p[5]!=0?roundMixed(z):z;
     }
 }

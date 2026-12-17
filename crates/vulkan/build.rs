@@ -13,6 +13,7 @@ fn main() {
         let dest = out.join(path.file_name().unwrap()).with_extension("spv");
         let mma = path.ends_with("mma.comp")
             || path.ends_with("mma16.comp")
+            || path.ends_with("short.comp")
             || path.ends_with("mlp_gate.comp")
             || path.ends_with("mlp_down.comp")
             || path.ends_with("mlp_cta.comp")
