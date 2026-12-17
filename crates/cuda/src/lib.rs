@@ -1263,6 +1263,9 @@ impl Backend for Cuda {
     fn fixed_fp16_window(&self) -> bool {
         true
     }
+    fn decoder_fp16_ready(&self) -> bool {
+        self.half_lt.is_some()
+    }
     fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             ensure!(

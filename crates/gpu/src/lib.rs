@@ -318,6 +318,10 @@ pub trait Backend {
     fn fixed_fp16_window(&self) -> bool {
         false
     }
+    /// True after the backend has successfully prepared the mixed decoder.
+    fn decoder_fp16_ready(&self) -> bool {
+        false
+    }
     fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
         anyhow::ensure!(!enabled, "FP16 VAE unavailable on this backend");
         Ok(())

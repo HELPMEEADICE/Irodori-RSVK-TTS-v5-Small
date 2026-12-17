@@ -17,8 +17,8 @@ struct Opt {
     device: usize,
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
-    /// Decoder math. Auto selects TF32 on supported CUDA GPUs, FP32 elsewhere.
-    /// Experimental fp16_acc32 is available on supported CUDA and Vulkan devices with BF16.
+    /// Auto prefers fp16_acc32 with BF16 on supported CUDA and Vulkan devices.
+    /// Otherwise use TF32 when available on CUDA, or FP32.
     #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32", "fp16_acc32"])]
     decoder_math: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
@@ -165,7 +165,7 @@ fn main() -> Result<()> {
         },
     };
     match requested {
-        "auto" => e.set_decoder_tf32(e.supports_decoder_tf32())?,
+        "auto" => e.set_decoder_auto()?,
         "tf32" => e.set_decoder_tf32(true)?,
         "fp32" => e.set_decoder_tf32(false)?,
         "fp16_acc32" => e.enable_fp16_decoder()?,

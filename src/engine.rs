@@ -135,7 +135,7 @@ impl Engine {
     ) -> Result<Self> {
         let mut engine =
             Self::open_strict(main_dir, codec_dir, name, index, dtype, budget, step, trace)?;
-        engine.set_decoder_tf32(engine.supports_decoder_tf32())?;
+        engine.set_decoder_auto()?;
         Ok(engine)
     }
     /// Start with strict decoder math so a caller can apply its own policy
@@ -198,6 +198,13 @@ impl Engine {
     pub fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
         self.d.configure_decoder(enabled)
     }
+    pub fn set_decoder_auto(&mut self) -> Result<()> {
+        // Preserve the strict automatic policy when CUDA TF32 is disabled by the driver.
+        if self.backend == "cuda" && !self.supports_decoder_tf32() {
+            return self.set_decoder_tf32(false);
+        }
+        self.d.configure_auto_decoder()
+    }
     pub fn enable_fp16_decoder(&mut self) -> Result<()> {
         self.d.configure_fp16_decoder()
     }
@@ -213,6 +220,7 @@ impl Engine {
     pub fn info(&self) -> Value {
         let mut info = json!({"host":rss(),"usage_budget":self.d.driver_memory(),"status":"ok","backend":self.backend,"device":self.index,"dtype":self.d.dtype(),"codec":"fp32","sample_rate":48000,"setup_ms":self.setup_ms,"memory":self.d.stats(),"last":self.last,"streaming_granularity":"phrase","continuous_text_to_audio":true});
         info["codec_math"] = json!(self.d.decoder_math());
+        info["decoder_fp16_ready"] = json!(self.d.decoder_fp16_ready());
         info["decoder_tf32_supported"] = json!(self.supports_decoder_tf32());
         info["decoder_tf32_scope"] = json!(self.d.decoder_scope());
         #[cfg(feature = "cuda")]

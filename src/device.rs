@@ -330,17 +330,36 @@ impl Device {
         };
         Ok(())
     }
+    pub fn decoder_fp16_ready(&self) -> bool {
+        self.pool.borrow().backend.decoder_fp16_ready()
+    }
+    pub fn configure_auto_decoder(&mut self) -> Result<()> {
+        if self.dtype() == "bf16" && self.prepare_fp16_decoder(true)? {
+            return Ok(());
+        }
+        self.configure_decoder(self.supports_decoder_tf32())
+    }
     pub fn configure_fp16_decoder(&mut self) -> Result<()> {
         ensure!(
             self.dtype() == "bf16",
             "FP16 decoder requires BF16 main model"
         );
+        self.prepare_fp16_decoder(false).map(|_| ())
+    }
+    fn prepare_fp16_decoder(&mut self, automatic: bool) -> Result<bool> {
         let mut pool = self.pool.borrow_mut();
-        pool.backend.set_decoder_fp16(true)?;
+        if let Err(err) = pool.backend.set_decoder_fp16(true) {
+            if !automatic {
+                return Err(err);
+            }
+            eprintln!("automatic FP16 decoder unavailable: {err:#}");
+            return Ok(false);
+        }
+        // A failure restoring the backend must never be treated as unsupported hardware.
         pool.backend.set_decoder_fp16(false)?;
         self.decoder_scope = "off";
         self.decoder = DecoderMath::Fp16Acc32;
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn fixed_fp16_window(&self) -> bool {
         self.decoder == DecoderMath::Fp16Acc32 && self.pool.borrow().backend.fixed_fp16_window()

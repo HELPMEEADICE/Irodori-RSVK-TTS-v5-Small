@@ -247,13 +247,20 @@ impl Decoder {
             }
             algo
         };
-        Ok(Self {
+        let decoder = Self {
             input,
             compute,
             handle,
             algo,
             plans: Default::default(),
-        })
+        };
+        // Reject unsupported FP16 tiles during policy selection, before inference.
+        // Individual layouts are still checked when their plans are cached.
+        if half {
+            decoder.prepare([120, 1536, 7168, 1536])?;
+            decoder.prepare([256, 96, 672, 672])?;
+        }
+        Ok(decoder)
     }
 
     fn prepare(&self, [rows, n, k, stride]: [usize; 4]) -> Result<Plan> {

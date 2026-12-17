@@ -998,6 +998,9 @@ impl Backend for Vulkan {
         }
         Ok(true)
     }
+    fn decoder_fp16_ready(&self) -> bool {
+        self.pipelines[VAE_RES1] != vk::Pipeline::null()
+    }
     fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
         if enabled && self.pipelines[VAE_RES1] == vk::Pipeline::null() {
             ensure!(

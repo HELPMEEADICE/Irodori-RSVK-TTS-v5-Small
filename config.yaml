@@ -7,6 +7,7 @@ model:
   directory: models
   device: auto
   dtype: bf16
+  # Prefer fp16_acc32 on supported BF16 CUDA and Vulkan devices.
   decoder_math: auto
   warmup: false
 inference:
