@@ -18,8 +18,8 @@ mod residual;
 #[cfg(test)]
 mod tail;
 use super::dispatch::{
-    dit_interval, CONV_PACK, CONV_XE, ENCODER_K16, RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE,
-    SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
+    dit_interval, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN,
+    SHORT_GATE, SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -366,6 +366,11 @@ impl Vulkan {
             None,
         )?;
         self.cache = d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
+        let xe_long = self.adapter.raptor && option("IRO_VULKAN_XE_LONG", true);
+        // Q[32][17], K/V[16][17] in vec4, plus 32x17 scalar scores.
+        let xe_attention = xe_long
+            && self.adapter.props.limits.max_compute_shared_memory_size
+                >= (32 + 2 * 16) * 17 * 16 + 32 * 17 * 4;
         for (i, bytes) in SHADERS
             .into_iter()
             .chain(self.adapter.mma.then_some(super::coop::SHADER))
@@ -386,7 +391,9 @@ impl Vulkan {
             if matches!(
                 i,
                 VAE7 | VAE_RES7 | VAE_LINEAR | VAE_RES1 | super::dispatch::VAE_PACK
-            ) || (i == SHUFFLE && !self.adapter.shuffle)
+            ) || (i == ATTN_XE && !xe_attention)
+                || (i == RF_K8 && !(xe_long && self.tiled_rf))
+                || (i == SHUFFLE && !self.adapter.shuffle)
                 || (i == NORM64 && !self.norm64)
                 || (matches!(i, CONV_PACK | CONV_XE) && !self.xe_conv)
                 || (matches!(i, RF_PACK | RF_TILED) && !self.tiled_rf)
@@ -512,6 +519,8 @@ impl Vulkan {
                         i,
                         SHUFFLE
                             | NORM64
+                            | ATTN_XE
+                            | RF_K8
                             | CONV_PACK
                             | CONV_XE
                             | RF_PACK
@@ -551,10 +560,10 @@ impl Vulkan {
                         FMA_MLP => self.fma_mlp = false,
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
-                        MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1 | MLP_GATE | MLP_DOWN
-                        | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96 | MASKED | SHORT_PROJ
-                        | SHORT_GATE | SHORT_DOWN | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM
-                        | ATTN_GATE | ENCODER_K16 => {}
+                        ATTN_XE | RF_K8 | MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1
+                        | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96
+                        | MASKED | SHORT_PROJ | SHORT_GATE | SHORT_DOWN | PREFIX | ATTN_INPUT
+                        | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -1478,10 +1487,25 @@ impl Backend for Vulkan {
                 _ => {}
             }
         }
-        if let Op::Attn { rows, .. } = op {
+        if let Op::Attn {
+            rows,
+            heads,
+            window,
+            ..
+        } = op
+        {
             if self.efficient && self.round_linear && !self.fp16 {
                 grid.shader = EFFICIENT;
                 grid.groups[0] = rows.div_ceil(64) as u32;
+            } else if self.pipelines[ATTN_XE] != vk::Pipeline::null()
+                && self.round_linear
+                && !self.fp16
+                && (250..=1500).contains(&rows)
+                && heads == 20
+                && window == 0
+            {
+                grid.shader = ATTN_XE;
+                grid.groups[0] = rows.div_ceil(32) as u32;
             } else if self.adapter.shuffle {
                 grid.shader = SHUFFLE;
                 grid.groups[0] = rows.div_ceil(32) as u32;
@@ -1607,6 +1631,9 @@ impl Backend for Vulkan {
                         self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
                         buffers[1] = packed;
                         grid = projection;
+                        if m >= 250 && self.pipelines[RF_K8] != vk::Pipeline::null() {
+                            grid.shader = RF_K8;
+                        }
                     }
                 }
             } else if self.fma_mlp && !self.fp16 {
@@ -1683,6 +1710,7 @@ fn compare_tiled_rf() -> Result<()> {
             (50, 1280, 1280),
             (100, 3680, 1280),
             (65, 1280, 3680),
+            (250, 1280, 1280),
             (500, 1280, 1280),
             (1500, 3680, 1280),
             (3000, 1280, 3680),
@@ -1823,6 +1851,72 @@ fn compare_norm64() -> Result<()> {
         });
         println!("norm64 rows={rows} exact replay; median_us shared={old:.3} shuffle={new:.3}");
         for id in [x, b, y, rounded] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "scheduled Intel Vulkan device required"]
+fn compare_xe_attention() -> Result<()> {
+    let index = std::env::var("IRO_VULKAN_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()?;
+    let mut gpu = open_device(index, true)?;
+    if !gpu.adapter.raptor || !option("IRO_VULKAN_XE_LONG", true) {
+        return Ok(());
+    }
+    ensure!(
+        gpu.pipelines[ATTN_XE] != vk::Pipeline::null()
+            && gpu.pipelines[RF_K8] != vk::Pipeline::null(),
+        "Intel long pipelines unavailable"
+    );
+    gpu.set_bf16(true);
+    for (rows, keys) in [
+        (250, 250),
+        (250, 257),
+        (256, 272),
+        (1500, 1500),
+        (1500, 1610),
+    ] {
+        let op = Op::Attn {
+            rows,
+            keys,
+            heads: 20,
+            window: 0,
+        };
+        let sizes = [rows * 1280, rows * 1280, keys * 1280, keys * 1280];
+        let mut ids = [0; 4];
+        for (i, len) in sizes.into_iter().enumerate() {
+            ids[i] = gpu.alloc(len * 4)?;
+            gpu.normal(ids[i], len, 42, i as u32)?;
+        }
+        let [out, q, k, v] = ids;
+        let mut expected = vec![0u32; sizes[0]];
+        let mut actual = vec![0u32; sizes[0]];
+        // Unrounded outputs catch differences hidden by the following BF16 map.
+        let original = Grid::for_op(op, sizes.map(|n| n * 4))?;
+        let views = [
+            gpu.arena.view(out)?,
+            gpu.arena.view(q)?,
+            gpu.arena.view(k)?,
+            gpu.arena.view(v)?,
+        ];
+        gpu.enqueue(original, views)?;
+        gpu.download(out, bytemuck::cast_slice_mut(&mut expected))?;
+        gpu.graph_begin();
+        gpu.run(op, out, q, k, v)?;
+        gpu.graph_end()?;
+        gpu.normal(out, sizes[0], 7, 3)?;
+        ensure!(gpu.graph_replay()?, "attention replay failed");
+        gpu.download(out, bytemuck::cast_slice_mut(&mut actual))?;
+        ensure!(
+            actual.iter().all(|&v| f32::from_bits(v).is_finite()) && actual == expected,
+            "attention mismatch {rows}x{keys}"
+        );
+        println!("exact FP32 attention {rows}x{keys}x20");
+        for id in ids {
             gpu.free(id)?;
         }
     }

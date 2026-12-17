@@ -1,0 +1,81 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+// Non-windowed RF attention. One workgroup handles one head and 32 queries.
+// Eight lanes share a pair of queries. Each lane computes a 2x2 score
+// block and reuses each V load in two independent output accumulators.
+// Match attention.comp's 16-key online softmax and FP32 accumulation order.
+layout(set=0,binding=0,std430) writeonly buffer Out { vec4 y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { vec4 q[]; };
+layout(set=0,binding=2,std430) readonly buffer B { vec4 k[]; };
+layout(set=0,binding=3,std430) readonly buffer C { vec4 v[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+#define LANES 8
+#define ROWS 16
+layout(local_size_x=LANES,local_size_y=ROWS) in;
+
+shared vec4 Q[ROWS*2][17];
+shared vec4 K[16][17];
+shared vec4 V[16][17];
+shared float scores[ROWS*2][17];
+const float LOW=-3.4e38;
+void main(){
+    uint x=gl_LocalInvocationID.x,r=gl_LocalInvocationID.y;
+    uint row=gl_WorkGroupID.x*ROWS*2+r,head=gl_WorkGroupID.y;
+    vec4 acc[2][2];
+    float peak[2],den[2];
+    [[unroll]] for(uint h=0;h<2;h++){
+        peak[h]=LOW; den[h]=0.;
+        [[unroll]] for(uint i=0;i<2;i++){
+            uint a=row+h*ROWS;
+            Q[r+h*ROWS][x+8*i]=a<p[0]?q[(a*p[2]+head)*16+x+8*i]:vec4(0.);
+            acc[h][i]=vec4(0.);
+        }
+    }
+    for(uint t=0;t<p[1];t+=16){
+        [[unroll]] for(uint j=0;j<256/(ROWS*LANES);j++) {
+            uint lane=gl_LocalInvocationIndex+j*(ROWS*LANES);
+            uint key=lane/16,col=lane%16;
+            uint pos=((t+key)*p[2]+head)*16+col;
+            // Transpose keys for adjacent lanes in the dot loop.
+            K[col][key]=t+key<p[1]?k[pos]:vec4(0.);
+            V[key][col]=t+key<p[1]?v[pos]:vec4(0.);
+        }
+        barrier();
+        vec4 dotp=vec4(0.);
+        [[unroll]] for(uint z=0;z<16;z++){
+            vec4 a=Q[r][z], b=Q[r+ROWS][z],c=K[z][x],d=K[z][x+8];
+            dotp+=vec4(dot(a,c),dot(a,d),dot(b,c),dot(b,d));
+        }
+        [[unroll]] for(uint h=0;h<2;h++){
+            scores[r+h*ROWS][x]=t+x<p[1]?dotp[2*h]*0.125:LOW;
+            scores[r+h*ROWS][x+8]=t+x+8<p[1]?dotp[2*h+1]*0.125:LOW;
+        }
+        barrier();
+        [[unroll]] for(uint h=0;h<2;h++){
+            float m=peak[h];
+            [[unroll]] for(uint z=0;z<16;z++) m=max(m,scores[r+h*ROWS][z]);
+            float scale=exp(peak[h]-m);
+            peak[h]=m;
+            acc[h][0]*=scale; acc[h][1]*=scale;
+            den[h]*=scale;
+        }
+        [[unroll]] for(uint z=0;z<16;z++) {
+            [[unroll]] for(uint h=0;h<2;h++){
+                float s=scores[r+h*ROWS][z];
+                float prob=s>LOW?exp(s-peak[h]):0.;
+                den[h]+=prob;
+                acc[h][0]=fma(V[z][x],vec4(prob),acc[h][0]);
+                acc[h][1]=fma(V[z][x+8],vec4(prob),acc[h][1]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for(uint h=0;h<2;h++){
+        uint a=row+h*ROWS;
+        if(a<p[0]){
+            uint pos=(a*p[2]+head)*16+x;
+            y[pos]=den[h]>0.?acc[h][0]/den[h]:vec4(0.);
+            y[pos+8]=den[h]>0.?acc[h][1]/den[h]:vec4(0.);
+        }
+    }
+}

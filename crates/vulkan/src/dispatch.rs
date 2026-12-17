@@ -40,7 +40,9 @@ pub const RF_PACK: usize = 38;
 pub const RF_TILED: usize = 39;
 pub const CONV_PACK: usize = 40;
 pub const CONV_XE: usize = 41;
-pub const SHADERS: [&[u8]; 42] = [
+pub const ATTN_XE: usize = 42;
+pub const RF_K8: usize = 43;
+pub const SHADERS: [&[u8]; 44] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -83,6 +85,8 @@ pub const SHADERS: [&[u8]; 42] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/rf_tiled.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv_pack.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/conv_xe.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_xe.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rf_k8.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

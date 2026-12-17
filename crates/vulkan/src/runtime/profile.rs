@@ -103,6 +103,8 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::CONV_PACK => "conv_pack",
         crate::dispatch::CONV_XE => "conv_xe",
         crate::dispatch::RF_PACK => "rf_pack",
+        crate::dispatch::ATTN_XE => "attention_xe",
+        crate::dispatch::RF_K8 => "rf_k8",
         crate::dispatch::RF_TILED => "rf_tiled",
         crate::dispatch::PACK_ROWS => "pack_rows",
         crate::dispatch::PROJECTION => "projection",
