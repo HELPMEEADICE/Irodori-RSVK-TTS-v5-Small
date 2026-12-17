@@ -117,3 +117,7 @@ SM120 BF16 打包投影覆盖短句和带参考的三分支 60 秒输入，复�
 ## Intel 核显长句（6365667）
 
 双行注意力和 RF 向量读取将 60 秒热态降至 210.43 秒，相对 c770d31 提速 2.14 倍。10 和 60 秒的同噪声追踪与生产 WAV 在本机新旧调度之间逐位一致，60 秒与 Python Golden 的差异仍超限。详见[算子剖析、试听和回归](benchmarks/intel-long.md)及[三版本计时与内存](benchmarks/intel-long.csv)。
+
+## CUDA 采样图（5d3c4ed）
+
+合并 AdaLN 与投影打包，分析跨组读写以省去无用副本，并直接从 BF16 下投影计算门控残差。RTX 5080 Laptop 带参考 60 秒热态总耗时由 1790.40 降至 1768.97 ms，短句有升有降。详见[复测和限制](PERFORMANCE.md)、[逐轮数据](benchmarks/cuda-rf9.csv)及[数值回归](NUMERICAL_VALIDATION.md)。8 个生产 WAV 与 RF8 相同，21 次变长请求的回收回归通过。
