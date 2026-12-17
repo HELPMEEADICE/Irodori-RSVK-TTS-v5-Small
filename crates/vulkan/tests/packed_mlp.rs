@@ -29,7 +29,12 @@ fn packed_mlp() -> Result<()> {
     } else {
         &[1024, 1500, 3000]
     };
-    for &m in cases {
+    let limit = g.packed_mlp_max_rows();
+    for m in cases
+        .iter()
+        .copied()
+        .chain([3001, 4096, 4499, 4500].into_iter().filter(|&m| m <= limit))
+    {
         let len = m * 3680;
         let x = g.alloc(m * 1280 * 4)?;
         let a = g.alloc(len * 4)?;

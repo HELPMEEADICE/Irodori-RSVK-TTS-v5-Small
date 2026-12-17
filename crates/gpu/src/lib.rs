@@ -187,6 +187,10 @@ pub trait Backend {
     fn prefer_packed_mlp(&self) -> bool {
         false
     }
+    /// Maximum batch rows for the current packed MLP pipeline and workspace.
+    fn packed_mlp_max_rows(&self) -> usize {
+        3000
+    }
     fn prefer_short_mlp(&self) -> bool {
         false
     }

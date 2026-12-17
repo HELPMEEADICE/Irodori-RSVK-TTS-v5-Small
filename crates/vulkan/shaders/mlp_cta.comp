@@ -39,7 +39,7 @@ void main(){
     for(uint t=0;t<K;t+=32){
         [[unroll]] for(uint i=0;i<4;i++){
             uint j=r+i*32;
-            X[j*5+v]=row+j<p[0]?a[((row+j)*K+t)/8+v]:uvec4(0);
+            X[j*5+v]=row+j<p[0]?a[((row+j+(gated?p[3]:0u))*K+t)/8+v]:uvec4(0);
             if(gated){
                 // Pair 32 gate and 32 up columns per subgroup.
                 uint n=col+j/64*32+j%32;
@@ -89,7 +89,7 @@ void main(){
             float value=S[base+j*32+lane];
             uint bits=floatBitsToUint(value);
             if(!isnan(value)) value=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
-            if(m<p[0]) y[m*1280+col+cn+(i%2)*32+lane]=floatBitsToUint(value);
+            if(m<p[0]) y[(m+(projection?0u:p[3]))*1280+col+cn+(i%2)*32+lane]=floatBitsToUint(value);
         }
         subgroupBarrier();
     }

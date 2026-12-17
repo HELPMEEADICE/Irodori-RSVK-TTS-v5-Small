@@ -173,10 +173,7 @@ impl Device {
         self.round(self.unary(x, 2)?)
     }
     pub fn mlp(&self, x: &T, p: &str) -> Result<T> {
-        if x.d == 1280
-            && (289..=3000).contains(&x.rows)
-            && self.dtype() == "bf16"
-            && self.prefer_packed_mlp(x.rows)
+        if x.d == 1280 && x.rows >= 289 && self.dtype() == "bf16" && self.prefer_packed_mlp(x.rows)
         {
             if let Some(y) = self.packed_mlp(x, p)? {
                 return Ok(y);

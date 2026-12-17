@@ -535,7 +535,8 @@ impl Vulkan {
                 }
             },
         };
-        Ok(Some(self.arena.view(id)?))
+        let view = self.arena.view(id)?;
+        Ok((view.range >= bytes as u64).then_some(view))
     }
 
     unsafe fn create_pipeline(&self, bytes: &[u8], mode: u32) -> Result<vk::Pipeline> {
@@ -782,6 +783,13 @@ impl Backend for Vulkan {
         )?;
         Ok(true)
     }
+    fn packed_mlp_max_rows(&self) -> usize {
+        if self.cta_gate && self.cta_down {
+            4500
+        } else {
+            3000
+        }
+    }
     fn prefer_short_mlp(&self) -> bool {
         self.short_mlp && self.prefer_packed_mlp()
     }
@@ -795,7 +803,7 @@ impl Backend for Vulkan {
         // Short DiT projections through M=288 may need split-K and
         // intermediate rounding. Both packed stages use a single sum.
         let min_rows = if self.short_mlp { 289 } else { 1024 };
-        if !self.prefer_packed_mlp() || !(min_rows..=3000).contains(&rows) {
+        if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
             return Ok(false);
         }
         ensure!(out != x && !weights.contains(&out), "MLP output alias");
@@ -833,16 +841,34 @@ impl Backend for Vulkan {
         } else {
             input
         };
-        let mut expand = grid(MLP_GATE, 3680, 1280, 3680 / 32);
-        if self.cta_gate {
-            expand.groups = [3680u32.div_ceil(64), rows.div_ceil(128) as u32, 1];
+        // Three CFG branches can exceed the 3008-row hidden allocation.
+        // Pack once in the first half of output, then consume the suffix
+        // first. Its FP32 result starts beyond all packed input. Keep the
+        // same descriptor bases so replay observes every RAW/WAR hazard.
+        let split = if rows > 3000 {
+            rows.div_ceil(2).next_multiple_of(128)
+        } else {
+            rows
+        };
+        for (offset, count) in [(split, rows - split), (0, split)] {
+            if count == 0 {
+                continue;
+            }
+            let mut expand = grid(MLP_GATE, 3680, 1280, 3680 / 32);
+            if self.cta_gate {
+                expand.constants[0] = count as u32;
+                expand.constants[3] = offset as u32;
+                expand.groups = [3680u32.div_ceil(64), count.div_ceil(128) as u32, 1];
+            }
+            self.enqueue(expand, [hidden, gate_input, gate, up])?;
+            let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
+            if self.cta_down {
+                project.constants[0] = count as u32;
+                project.constants[3] = offset as u32;
+                project.groups = [10, count.div_ceil(128) as u32, 1];
+            }
+            self.enqueue(project, [output, hidden, down, down])?;
         }
-        self.enqueue(expand, [hidden, gate_input, gate, up])?;
-        let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
-        if self.cta_down {
-            project.groups = [10, rows.div_ceil(128) as u32, 1];
-        }
-        self.enqueue(project, [output, hidden, down, down])?;
         Ok(true)
     }
     fn reference_schedule(&self) -> bool {
@@ -1253,7 +1279,11 @@ impl Backend for Vulkan {
                 && n == 1280
                 && k == 1280
                 && c == 0
-                && ((1024..=3000).contains(&m) || (self.short_mlp && (289..1024).contains(&m)))
+                && ((1024..=3000).contains(&m)
+                    || (self.short_mlp && (289..1024).contains(&m))
+                    || ((3001..=4500).contains(&m)
+                        && self.cta_projection
+                        && self.prefer_packed_mlp()))
                 && self.pipelines[PACK_ROWS] != vk::Pipeline::null()
                 && self.pipelines[PROJECTION] != vk::Pipeline::null()
             {

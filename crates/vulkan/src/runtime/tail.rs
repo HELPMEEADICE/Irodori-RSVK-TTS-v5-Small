@@ -155,7 +155,7 @@ fn packed_projection() -> anyhow::Result<()> {
     let packed = g.alloc(count * 2)?;
     g.normal(w, count, 37, 0)?;
     g.run(Op::Pack { len: count }, packed, w, 0, 0)?;
-    for m in [289, 511, 512, 1023, 1024, 1500, 3000] {
+    for m in [289, 511, 512, 1023, 1024, 1500, 3000, 3001, 4500] {
         let len = m * dim;
         let x = g.alloc(len * 4)?;
         let y = g.alloc(len * 4)?;
