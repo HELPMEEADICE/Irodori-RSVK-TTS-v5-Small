@@ -125,6 +125,7 @@ def inject(args, run):
     env = {k: v for k, v in os.environ.items() if not k.startswith("IRO_")}
     env.update(flags, IRO_CUDA_TF32="1" if args.decoder_math == "tf32" else "0",
                IRO_TRACE_FILTER=",".join(["noise", "latent", *run["keys"]]))
+    env[suite.FP16_FLAGS["cuda"]] = "1" if args.decoder_math == "fp16_acc32" else "0"
     common = ["--text", cfg["text"], "--noise", args.inject / "noise.f32", "--seconds", str(cfg["seconds"])]
     with TemporaryDirectory(dir=dst) as tmp:
         # Device::dump stores the pre-injection latent in the trace. Verify
@@ -142,7 +143,8 @@ def inject(args, run):
     if (injected != [f"injected latent {len(z)}x32"] or stats["last"]["samples"] != len(z) * 1920
             or suite.digest(dst / "noise.f32") != run["noise_sha256"] or suite.digest(args.exe) != exe_sha):
         raise ValueError("wrong injection, noise, sample count or executable")
-    return dst, dict(codec_math=suite.codec_math(stats), exe_sha256=exe_sha, flags=flags,
+    return dst, dict(codec_math=suite.codec_math(stats), decoder_tf32_scope=stats.get("decoder_tf32_scope"),
+                     exe_sha256=exe_sha, flags=flags,
                      injected_sha256=run["latent_sha256"], computed_sha256=suite.digest(dst / "latent.f32"))
 
 
@@ -166,7 +168,8 @@ def compare(args):
         if suite.digest(args.rust / "latent.f32") != run["latent_sha256"]:
             raise ValueError("Rust latent differs from Python. Use --inject to force the same input")
         stats = read(args.rust / "stats.json")
-        report["rust"] = dict(codec_math=suite.codec_math(stats), backend=stats["backend"])
+        report["rust"] = dict(codec_math=suite.codec_math(stats), backend=stats["backend"],
+                              decoder_tf32_scope=stats.get("decoder_tf32_scope"))
     if args.rust:
         tests.extend([("strict_vs_rust", strict, args.rust), ("allowed_vs_rust", allowed, args.rust)])
     for name, a, b in tests:
@@ -198,7 +201,7 @@ def main():
     rust.add_argument("--rust", type=Path, help="also compare a Rust trace with identical latent.f32")
     rust.add_argument("--inject", type=Path, help="run Rust CUDA with --compare and inject the original golden latent")
     p.add_argument("--exe", type=Path, default=Path("target/release/irodori.exe"))
-    p.add_argument("--decoder-math", choices=("fp32", "tf32"), default="fp32")
+    p.add_argument("--decoder-math", choices=("fp32", "tf32", "fp16_acc32"), default="fp32")
     p.add_argument("--variant", type=candidates.variant, default=("default", {}))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--layers", choices=("all", "none"), help="default all up to 64 frames, otherwise none")

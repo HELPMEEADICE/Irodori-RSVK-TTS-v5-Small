@@ -33,8 +33,11 @@ def collect(name, directory, verify_raw):
     data = json.loads(path.read_text("utf8"))
     source, rust, tests = data["source"], data["rust"], data["tests"]
     keys, mode = source["keys"], rust["codec_math"]
-    if keys not in ([], LAYERS) or set(tests) != set(TESTS) or mode not in ("tf32", "fp32"):
+    if keys not in ([], LAYERS) or set(tests) != set(TESTS) or mode not in ("tf32", "fp32", "fp16_acc32"):
         raise ValueError("expected an injected capture with all decoder layers or only audio")
+    scope = rust.get("decoder_tf32_scope")
+    if mode == "fp16_acc32" and (scope != "off" or source["dtype"] != "bf16"):
+        raise ValueError("expected BF16 and TF32 off for FP16 decode")
     if source["latent_sha256"] != rust["injected_sha256"]:
         raise ValueError("different injected latent")
     samples = source["frames"] * 1920
@@ -44,6 +47,7 @@ def collect(name, directory, verify_raw):
         if ((stats["backend"], stats["codec"], stats["codec_math"], stats["dtype"], stats["sample_rate"],
              stats["last"]["steps"], stats["last"]["seed"], stats["last"]["samples"])
                 != ("cuda", "fp32", mode, source["dtype"], 48000, 40, 42, samples)
+                or scope is not None and stats.get("decoder_tf32_scope") != scope
                 or digest(raw / "latent.f32") != rust["computed_sha256"]
                 or digest(raw / "noise.f32") != source["noise_sha256"]):
             raise ValueError("trace run settings or input digest mismatch")
@@ -68,6 +72,7 @@ def collect(name, directory, verify_raw):
         row = dict(run=name, test=test, frames=source["frames"], samples=samples, dtype=source["dtype"],
                    reference="python_cudnn_tf32" if test == "allowed_vs_rust" else "python_strict",
                    actual="python_cudnn_tf32" if test == "strict_vs_allowed" else f"cuda_{mode}",
+                   decoder_tf32_scope=scope if test != "strict_vs_allowed" else "",
                    status="fail" if errors else "pass", errors=len(errors), layers=len(keys))
         first = next((k for k in keys if not pairs[k]["bitwise_file"]), "")
         worst = max(keys, key=lambda k: float(pairs[k]["relative_l2"]), default="")

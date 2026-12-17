@@ -52,7 +52,7 @@ try:
                 expected = "tf32" if args.backend == "cuda" and health.get("decoder_tf32_supported") else "fp32"
             assert health.get("codec_math", "fp32") == expected
             if expected == "fp16_acc32":
-                assert args.backend == "vulkan" and health["decoder_tf32_scope"] == "off"
+                assert health["decoder_tf32_scope"] == "off"
             print("decoder math", expected)
             break
         except requests.ConnectionError:

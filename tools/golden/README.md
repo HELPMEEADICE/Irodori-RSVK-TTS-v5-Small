@@ -48,9 +48,9 @@ $meta.references.bf16
 
 每次合成前后均重新核对 EXE，若在批次中被替换，对应案例记为失败。`flags` 只记录启动时已设置的相关开关，`IRO_INJECT_DIR` 只显示是否存在。`suite.py` 继承环境，正式验收宜使用无注入、无追踪筛选、无强制关图的独立会话。`references` 按样例记录参考清单、原始噪声和 WAV 的 SHA256，以及捕获时的 PyTorch 版本、精度和两项 TF32 设置。命中缓存时，当前环境变量不能证明当初捕获的实际调度。旧批次仍可汇总，缺少 `run.json` 时另查当次执行日志与保留的二进制。
 
-### Vulkan BF16 主模型的实验解码验证
+### CUDA 和 Vulkan BF16 主模型的实验解码验证
 
-仅在开发验证进程中设置 `IRO_GOLDEN_VULKAN_FP16=1`。验证脚本只给 Vulkan BF16 合成命令添加 `--decoder-math fp16_acc32`，追踪和生产回放均要求报告 `codec=fp32`、`codec_math=fp16_acc32`、`decoder_tf32_scope=off`。FP32 主模型、CUDA 和 Python 参考捕获保持原配置。混合套件以 run.json 的 case_codec_math 为逐项请求记录。未设置该变量时 Vulkan 默认仍按严格 FP32 验收。
+只在开发验证进程中按后端设置 `IRO_GOLDEN_CUDA_FP16=1` 或 `IRO_GOLDEN_VULKAN_FP16=1`。CUDA 实验与 `IRO_CUDA_TF32=1` 互斥。验证脚本只给对应后端的 BF16 合成命令添加 `--decoder-math fp16_acc32`，追踪和生产回放均要求报告 `codec=fp32`、`codec_math=fp16_acc32`、`decoder_tf32_scope=off`。FP32 主模型和 Python 参考捕获保持原配置。混合套件以 run.json 的 case_codec_math 为逐项请求记录。未指定实验模式时，CUDA 仍按原策略选择 TF32 或 FP32，Vulkan 默认严格 FP32。
 
 ~~~powershell
 $env:IRO_GOLDEN_VULKAN_FP16 = '1'
@@ -514,9 +514,9 @@ foreach ($b in 'cuda','vulkan') {
 
 ### DACVAE 严格 FP32 与 TF32 同输入对照
 
-`codec=fp32` 表示张量存储类型，`codec_math` 表示实际解码运算策略。没有设置 `IRO_CUDA_TF32` 时，验证器记录 CUDA 请求策略为 `auto`，按运行时报告的 `decoder_tf32_supported` 核验实际模式。早期程序缺少能力字段时，读取实际 `codec_math`，两字段均缺失的旧记录按严格 FP32 处理。需要固定模式时，用 `--variant tf32:IRO_CUDA_TF32=1` 或 `--variant strict:IRO_CUDA_TF32=0`。对 `suite.py` 使用同名环境变量。请求 TF32 时必须明确收到 `codec_math=tf32`。Vulkan 保持严格 FP32。生产与追踪模式必须一致。`replay.py` 逐位回放时锁定旧基线的实际模式，显式设置冲突时拒绝执行。
+`codec=fp32` 表示张量存储类型，`codec_math` 表示实际解码运算策略。没有设置 `IRO_CUDA_TF32` 时，验证器记录 CUDA 请求策略为 `auto`，按运行时报告的 `decoder_tf32_supported` 核验实际模式。早期程序缺少能力字段时，读取实际 `codec_math`，两字段均缺失的旧记录按严格 FP32 处理。需要固定模式时，用 `--variant tf32:IRO_CUDA_TF32=1` 或 `--variant strict:IRO_CUDA_TF32=0`。对 `suite.py` 使用同名环境变量。请求 TF32 时必须明确收到 `codec_math=tf32`。Vulkan 默认严格 FP32。生产与追踪模式必须一致。`replay.py` 逐位回放时锁定旧基线的实际模式，显式设置冲突时拒绝执行。
 
-两种解码模式沿用相同的 BF16 或 FP32 主模型验收阈值。FP32 主模型使用 TF32 解码时，仍按 FP32 的严格门槛记录每项失败。Python 原始套件及 60 秒 Golden 继续禁用 cuBLAS 和 cuDNN 的 TF32。`decoder_tf32_scope` 记录允许使用 TF32 的算子范围，生产和追踪必须一致。离线汇总对未报告该字段的早期版本留空。重放历史 TF32 测试时优先沿用旧 stats 的范围，其次看旧 `IRO_CUDA_TF32_OPS` 开关，两者均缺失时沿用旧实现的 `all`。如本机配置文件强制关闭 TF32，回归时请一并指定 `IRO_CUDA_TF32=0`，使配置和预期相符。
+各解码模式沿用相同的 BF16 或 FP32 主模型验收阈值。FP32 主模型使用 TF32 解码时，仍按 FP32 的严格门槛记录每项失败。Python 原始套件及 60 秒 Golden 继续禁用 cuBLAS 和 cuDNN 的 TF32。`decoder_tf32_scope` 记录允许使用 TF32 的算子范围，生产和追踪必须一致。离线汇总对未报告该字段的早期版本留空。重放历史 TF32 测试时优先沿用旧 stats 的范围，其次看旧 `IRO_CUDA_TF32_OPS` 开关，两者均缺失时沿用旧实现的 `all`。如本机配置文件强制关闭 TF32，回归时请一并指定 `IRO_CUDA_TF32=0`，使配置和预期相符。
 
 `probe_decoder.py` 可以单独检查解码误差。先以未剪尾、无续写历史的严格 Golden 为输入，验证噪声、最终 latent 和音频摘要。Python 直接调用只读参考项目的 DACVAE，用同一个 latent 解码两次。严格组必须复现原有张量与 WAV，第二组只开启 cuDNN 的 TF32 许可，cuBLAS 保持关闭。该许可不能证明每个卷积都执行了 TF32 指令。默认对不超过 64 帧的样本保存 out_proj 和 decoder_0 到 decoder_24，长句仅保留完整波形。按需显式指定 `--layers all`，注意磁盘及显存开销。
 
@@ -529,7 +529,7 @@ foreach ($seconds in 2,60) {
     & $py -B -X utf8 $probe --reference $ref --golden $base --out $pair --plan
     & $py -B -X utf8 $probe --reference $ref --golden $base --out $pair
     & $py -B -X utf8 $probe --reference $ref --compare $pair --out "$root/compare-$seconds"
-    foreach ($mode in "fp32","tf32") {
+    foreach ($mode in "fp32","tf32","fp16_acc32") {
         & $py -B -X utf8 $probe --reference $ref --compare $pair --inject $base --exe $exe --decoder-math $mode --out "$root/rust-$seconds-$mode"
     }
 }

@@ -5,6 +5,7 @@ param(
     [string]$Exe='target/release/irodori.exe',
     [string]$Out='artifacts',
     [string]$Voice,
+    [string]$Noise,
     [ValidateRange(0,1000)] [int]$Warmup=3,
     [ValidateRange(1,10000)] [int]$Runs=10,
     [switch]$Telemetry,
@@ -14,11 +15,18 @@ $ErrorActionPreference='Stop'
 $seconds='1,2,5,10,20,30,45,60'
 $argumentsList=@()
 if($DecoderMath) {
-    if($Backend -eq 'cuda' -and $DecoderMath -eq 'fp16_acc32'){throw 'fp16_acc32 requires Vulkan'}
     if($Backend -eq 'python' -or ($Backend -eq 'vulkan' -and $DecoderMath -eq 'tf32')){
         throw 'DecoderMath requires a Rust backend and TF32 requires CUDA'
     }
     $argumentsList+=@('--decoder-math',$DecoderMath.ToLowerInvariant())
+}
+if ($Noise) {
+    if ($Backend -eq 'python') {throw 'External noise requires a Rust backend'}
+    $argumentsList+=@('--noise',$Noise)
+}
+if ($Voice -and $Case -in 'short','long') {
+    if ($Backend -eq 'python') {throw 'Use the reference case for Python'}
+    $argumentsList+=@('--reference-audio',$Voice)
 }
 if ($Case -eq 'long') {
     $seconds='60'

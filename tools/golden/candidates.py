@@ -29,8 +29,9 @@ def variant(raw):
             raise argparse.ArgumentTypeError(f"invalid or duplicate flag {part}")
         flags[key] = value
     # The Golden-only decoder option is recorded alongside the explicit flags.
-    if suite.VK_FP16_FLAG in os.environ:
-        flags.setdefault(suite.VK_FP16_FLAG, os.environ[suite.VK_FP16_FLAG])
+    for key in suite.FP16_FLAGS.values():
+        if key in os.environ:
+            flags.setdefault(key, os.environ[key])
     return label, flags
 
 

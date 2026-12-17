@@ -108,7 +108,7 @@ def verify(root):
 
 
 def seam_offsets(step, compact, window=0):
-    """Match decode_tiles and tail_tiles, including the optional fixed TF32 window."""
+    """Match decode_tiles and tail_tiles, including the optional fixed CUDA window."""
     if window and (window != 120 or step < 1024 or not compact):
         raise ValueError("invalid decoder_window, tile or compact_tail in runtime stats")
     if step == 0:
@@ -196,8 +196,8 @@ def replay(args):
     else:
         layouts = [compact == "1"] if compact is not None else [False, True]
     window = stats["last"].get("decoder_window", 0)
-    if window and suite.codec_math(stats) != "tf32":
-        raise ValueError("unexpected decoder_window for strict FP32")
+    if window and (args.backend != "cuda" or suite.codec_math(stats) not in ("tf32", "fp16_acc32")):
+        raise ValueError("unexpected decoder_window for backend or decoder math")
     cuts = sorted({i for layout in layouts for i in seam_offsets(step, layout, window)})
     suite.write(out / "spectral.json", dict(reference=audio.stats(x, ref / "audio.wav"),
                 actual=audio.stats(y, wav), spectra=[audio.spectrum(x, y, n) for n in (512, 1024, 2048)],

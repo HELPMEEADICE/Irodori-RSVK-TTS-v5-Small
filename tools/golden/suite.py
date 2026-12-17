@@ -50,17 +50,20 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-VK_FP16_FLAG = "IRO_GOLDEN_VULKAN_FP16"
+FP16_FLAGS = {"vulkan": "IRO_GOLDEN_VULKAN_FP16", "cuda": "IRO_GOLDEN_CUDA_FP16"}
 
 
 def requested_math(env, backend, dtype=None):
+    if dtype == "bf16":
+        key = FP16_FLAGS[backend]
+        flag = env.get(key, "0")
+        if flag not in ("0", "1"):
+            raise ValueError(f"{key} must be 0 or 1")
+        if flag == "1":
+            if backend == "cuda" and env.get("IRO_CUDA_TF32", "0") != "0":
+                raise ValueError("conflicting CUDA decoder modes")
+            return "fp16_acc32"
     if backend == "vulkan":
-        if dtype == "bf16":
-            flag = env.get(VK_FP16_FLAG, "0")
-            if flag not in ("0", "1"):
-                raise ValueError(f"{VK_FP16_FLAG} must be 0 or 1")
-            if flag == "1":
-                return "fp16_acc32"
         return "fp32"
     flag = env.get("IRO_CUDA_TF32")
     if flag is None:
@@ -83,8 +86,8 @@ def codec_math(stats, expected=None):
     if "decoder_tf32_supported" in stats and (type(supported) is not bool or "codec_math" not in stats):
         raise ValueError("expected decoder_tf32_supported bool and explicit codec_math")
     scope = stats.get("decoder_tf32_scope")
-    if actual == "fp16_acc32" and (backend != "vulkan" or stats.get("dtype") != "bf16" or scope != "off"):
-        raise ValueError("fp16_acc32 requires Vulkan BF16 with TF32 off")
+    if actual == "fp16_acc32" and (backend not in FP16_FLAGS or stats.get("dtype") != "bf16" or scope != "off"):
+        raise ValueError("fp16_acc32 requires CUDA or Vulkan BF16 with TF32 off")
     if scope is not None and (not scope or (scope == "off") != (actual != "tf32")):
         raise ValueError("inconsistent decoder TF32 scope")
     if expected == "auto":
@@ -102,7 +105,7 @@ def run_metadata(args, backends, jobs):
     # Keep local paths and unrelated environment variables out of run.json.
     # Only record project switches named in the runtime source, not user secrets.
     root = HERE.parents[1]
-    keys = {VK_FP16_FLAG, "CUDA_VISIBLE_DEVICES", "CUDA_MODULE_LOADING", "CUDA_FORCE_PTX_JIT",
+    keys = {*FP16_FLAGS.values(), "CUDA_VISIBLE_DEVICES", "CUDA_MODULE_LOADING", "CUDA_FORCE_PTX_JIT",
             "CUBLAS_WORKSPACE_CONFIG", "NVIDIA_TF32_OVERRIDE", "IRODORI_SDPA_CUDNN",
             "IRODORI_SDPA_BUCKETS", "IRODORI_ATTENTION_BACKEND"}
     for directory in ("src", "crates/cuda/src", "crates/vulkan/src"):
