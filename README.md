@@ -19,7 +19,7 @@ Rust 原生单机日语语音合成。主模型和 DACVAE 可分别走 CUDA 或 
 
 ## GitHub Actions 构建与下载
 
-在 Actions 选择 **Build portable packages**，点击 **Run workflow**。完成后按平台下载 Artifacts，解开 GitHub 外层 ZIP，再选择需要的 `.7z`。发布 Release（含预发布）时，工作流会为对应标签重新构建，全部成功后上传 10 个独立的 `.7z` 和 `SHA256SUMS`。重跑会替换同名附件。
+在 Actions 选择 **Build portable packages**，点击 **Run workflow**。完成后在 Artifacts 中按后端、系统和架构直接下载所需的 `.7z`，每个包都有独立下载项。发布 Release（含预发布）时，工作流会为对应标签重新构建，全部成功后上传 10 个独立的 `.7z` 和 `SHA256SUMS`。重跑会替换同名附件。
 
 | 平台 | x86_64 | ARM64 |
 | --- | --- | --- |

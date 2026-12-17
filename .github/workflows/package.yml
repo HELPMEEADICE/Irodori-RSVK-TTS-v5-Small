@@ -32,12 +32,26 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
           CARGO_PROFILE_RELEASE_STRIP: 'debuginfo'
         run: ./scripts/package-ci.ps1
-      - uses: actions/upload-artifact@v4
+      - name: Upload vulkan package
+        uses: actions/upload-artifact@v7
         with:
-          name: irodori-${{ runner.os }}-${{ matrix.arch }}
-          path: dist/ci/*.7z
+          path: dist/ci/irodori-vulkan-*.7z
+          archive: false
           if-no-files-found: error
-          compression-level: 0
+      - name: Upload cuda package
+        if: runner.os != 'Windows' || matrix.arch != 'aarch64'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/ci/irodori-cuda-*.7z
+          archive: false
+          if-no-files-found: error
+      - name: Upload both package
+        if: runner.os != 'Windows' || matrix.arch != 'aarch64'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/ci/irodori-both-*.7z
+          archive: false
+          if-no-files-found: error
 
   publish:
     if: github.event_name == 'release'
@@ -46,9 +60,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
-          pattern: irodori-*
+          pattern: irodori-*.7z
+          skip-decompress: true
           merge-multiple: true
           path: packages
       - name: Upload validated archives to the published release
