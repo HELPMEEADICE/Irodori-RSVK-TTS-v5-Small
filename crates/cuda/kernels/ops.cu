@@ -411,6 +411,27 @@ KERNEL conv7_input(float4 *y, const float4 *x, int length, int rows, int channel
     y[i]=(unsigned)src<(unsigned)rows ? x[src*channels+i%channels] : make_float4(0.f,0.f,0.f,0.f);
 }
 
+// Pack the operand at its last FP32 use. Padding and Snake follow the same
+// phase mapping as conv7_snake_input. Bias and the convolution result stay FP32.
+KERNEL conv7_input_half(unsigned short *y,const float *x,const float *alpha,int length,
+                        int rows,int channels,int start,int pitch,int dilation) {
+    INDEX;
+    int pos=i/channels, col=i%channels;
+    int src=start+pos/pitch+(pos%pitch-3)*dilation;
+    float v=0.f;
+    if ((unsigned)src<(unsigned)rows) {
+        v=x[src*channels+col];
+        if (alpha) v=snake(v,alpha[col]);
+    }
+    y[i]=pack_value(v,1);
+}
+
+KERNEL conv7_weights_half(unsigned short *y,const float *x,int length,int channels) {
+    INDEX;
+    int oc=i/channels/7;
+    y[i]=pack_value(x[(oc*channels+i%channels)*7+i/channels%7],1);
+}
+
 KERNEL conv7_weights(float *y,const float *x,int length,int channels) {
     INDEX;
     int oc=i/channels/7;
@@ -442,6 +463,14 @@ KERNEL conv7_snake_out(float *y,const float *x,const float *bias,const float *al
     int t=i/channels, col=i%channels;
     int row=(t%dilation)*pitch+t/dilation;
     y[i]=snake(x[row*channels+col]+bias[col],alpha[col]);
+}
+
+KERNEL conv7_snake_half(unsigned short *y,const float *x,const float *bias,const float *alpha,
+                      int length,int channels,int pitch,int dilation) {
+    INDEX;
+    int t=i/channels, col=i%channels;
+    int row=(t%dilation)*pitch+t/dilation;
+    y[i]=pack_value(snake(x[row*channels+col]+bias[col],alpha[col]),1);
 }
 
 KERNEL conv7_skip(float4 *y,const float4 *projection,const float4 *x,const float4 *bias,

@@ -18,7 +18,7 @@ struct Opt {
     #[arg(long,global=true,value_parser=["fp32","bf16","fp16"])]
     dtype: Option<String>,
     /// Decoder math. Auto selects TF32 on supported CUDA GPUs, FP32 elsewhere.
-    /// Experimental fp16_acc32 is limited to validated Vulkan BF16 devices.
+    /// Experimental fp16_acc32 is available on supported CUDA and Vulkan devices with BF16.
     #[arg(long, global = true, value_parser = ["auto", "fp32", "tf32", "fp16_acc32"])]
     decoder_math: Option<String>,
     #[arg(long, global = true, default_value_t = 6144)]
@@ -79,6 +79,7 @@ enum Action {
         /// Diagnostic check after GPU readback. Do not use for formal timings.
         #[arg(long)]
         verify_hashes: bool,
+        /// External noise file, or directory of <seconds>.f32 files for mixed runs.
         #[arg(long)]
         noise: Option<PathBuf>,
         #[arg(long, default_value_t = 42)]
@@ -237,7 +238,11 @@ fn main() -> Result<()> {
                         reference_audio: reference_audio.clone().map(Reference::File),
                         ..Default::default()
                     };
-                    let y = e.synth(&req, noise.as_deref())?;
+                    let file = noise
+                        .as_ref()
+                        .filter(|p| p.is_dir())
+                        .map(|p| p.join(format!("{sec}.f32")));
+                    let y = e.synth(&req, file.as_deref().or(noise.as_deref()))?;
                     ensure!(y.len() == (sec * 48000.) as usize, "length mismatch");
                     let mut info = e.info();
                     if verify_hashes {

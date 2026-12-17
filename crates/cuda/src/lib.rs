@@ -168,10 +168,13 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         "im2col",
         "col2im",
         "conv7_input",
+        "conv7_weights_half",
+        "conv7_input_half",
         "conv7_weights",
         "conv7_out",
         "conv7_snake_input",
         "conv7_snake_out",
+        "conv7_snake_half",
         "conv7_skip",
         "conv7_mono",
         "gaussian",
@@ -257,8 +260,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         legacy_gelu: std::env::var("IRO_CUDA_GELU").map_or(reference, |v| v == "legacy"),
         sm80: major >= 8,
         sm120,
+        decoder_fp16: false,
         decoder_tf32: DecoderTf32::Off,
         default_tf32: DecoderTf32::All,
+        half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
         mixed: false,
@@ -449,6 +454,7 @@ struct Cuda {
     graph: Option<CudaGraph>,
     velocity: Option<lt::Velocity>,
     encoder: Option<lt::Encoder>,
+    half_lt: Option<lt::Decoder>,
     tf32_lt: Option<lt::Decoder>,
     profile: Option<Box<Profile>>,
     recording: Option<Recording>,
@@ -475,6 +481,7 @@ struct Cuda {
     legacy_gelu: bool,
     sm80: bool,
     sm120: bool,
+    decoder_fp16: bool,
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
     fast_decode: bool,
@@ -878,7 +885,9 @@ impl Cuda {
         // for im2col's [channel,tap] before subsequent TF32 roundings.
         let tf32_tail = self.decoder_tf32 != DecoderTf32::Off && matches!(channels, 96 | 192);
         if !self.conv7.unwrap_or(
-            tf32_tail || channels <= 384 && rows.saturating_mul(channels) >= 2 * 1024 * 1024,
+            self.decoder_fp16
+                || tf32_tail
+                || channels <= 384 && rows.saturating_mul(channels) >= 2 * 1024 * 1024,
         ) || !matches!(channels, 96 | 192 | 384 | 768)
             || !matches!(dilation, 1 | 3 | 9)
         {
@@ -926,17 +935,39 @@ impl Cuda {
         let input = (groups * 7 + 6) * channels;
         let output = groups * 7 * channels;
         self.packed = None;
-        let weights = self.workspace(4 * (wlen + input + output))?;
-        let packed = weights + (wlen * 4) as u64;
-        let temp = packed + (input * 4) as u64;
+        let half = self.decoder_fp16;
+        let bytes = if half { 2 } else { 4 };
+        let weights = self.workspace(bytes * (wlen + input) + 4 * output)?;
+        let packed = weights + (wlen * bytes) as u64;
+        let temp = packed + (input * bytes) as u64;
         let c = channels as i32;
         if let Some(p) = &mut self.profile {
             p.tag("Conv7", [rows, channels, dilation]);
         }
-        launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
+        if half {
+            launch!(self, "conv7_weights_half", wlen, weights, w, wlen as u32, c);
+        } else {
+            launch!(self, "conv7_weights", wlen, weights, w, wlen as u32, c);
+        }
         for start in (0..rows).step_by(chunk) {
             let n = (rows - start).min(chunk) * channels;
-            if let Some([alpha, _]) = snake {
+            if half {
+                let alpha = snake.map_or(0u64, |pair| pair[0]);
+                launch!(
+                    self,
+                    "conv7_input_half",
+                    input,
+                    packed,
+                    x,
+                    alpha,
+                    input as u32,
+                    rows as u32,
+                    c,
+                    start as u32,
+                    pitch as u32,
+                    dilation as u32
+                );
+            } else if let Some([alpha, _]) = snake {
                 launch!(
                     self,
                     "conv7_snake_input",
@@ -968,10 +999,22 @@ impl Cuda {
             }
             // Seven interleaved output columns share W. A reads [out,K,C],
             // B_k starts k rows later and advances seven at a time. C writes
-            // every seventh row. Preserve the strict SGEMM path. In TF32
-            // mode only the products change; all three buffers stay FP32.
+            // every seventh row. Half input strides are in elements, but
+            // the output byte offset is always based on FP32.
             for tap in 0..7u64 {
                 let offset = tap * (channels * 4) as u64;
+                if half {
+                    measure!(self, "conv7_fp16_lt", Call::Blas, unsafe {
+                        self.half_lt.as_mut().unwrap().run(
+                            &self.stream,
+                            [groups, channels, 7 * channels, 7 * channels],
+                            weights,
+                            packed + offset / 2,
+                            temp + offset,
+                        )?;
+                    });
+                    continue;
+                }
                 if self.decoder_tf32.conv7(channels) {
                     if let Some(lt) = &mut self.tf32_lt {
                         measure!(self, "conv7_tf32_lt", Call::Blas, unsafe {
@@ -1030,7 +1073,22 @@ impl Cuda {
                 });
             }
             let dest = y + (start * channels * 4) as u64;
-            if let Some([_, alpha]) = snake {
+            if let Some([_, alpha]) = snake.filter(|_| half) {
+                let target = y + (start * channels * 2) as u64;
+                launch!(
+                    self,
+                    "conv7_snake_half",
+                    n,
+                    target,
+                    temp,
+                    bias,
+                    alpha,
+                    n as u32,
+                    c,
+                    pitch as u32,
+                    dilation as u32
+                );
+            } else if let Some([_, alpha]) = snake {
                 launch!(
                     self,
                     "conv7_snake_out",
@@ -1202,6 +1260,25 @@ impl Cuda {
 }
 
 impl Backend for Cuda {
+    fn fixed_fp16_window(&self) -> bool {
+        true
+    }
+    fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
+        if enabled {
+            ensure!(
+                self.sm120 && !self.decoder_tf32(),
+                "FP16 decoder requires SM120 and TF32 off"
+            );
+            if self.half_lt.is_none() {
+                self.half_lt = Some(lt::Decoder::open(true)?);
+            }
+        }
+        if self.decoder_fp16 != enabled {
+            self.graph_abort();
+            self.decoder_fp16 = enabled;
+        }
+        Ok(())
+    }
     fn supports_decoder_tf32(&self) -> bool {
         self.sm80 && std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() != Ok("0")
     }
@@ -1217,8 +1294,8 @@ impl Backend for Cuda {
     fn set_decoder_tf32(&mut self, enabled: bool) -> Result<()> {
         if enabled {
             ensure!(
-                self.sm80,
-                "CUDA decoder TF32 requires compute capability 8.0 or newer"
+                self.sm80 && !self.decoder_fp16,
+                "CUDA decoder TF32 requires compute capability 8.0 or newer and FP16 off"
             );
             ensure!(
                 std::env::var("NVIDIA_TF32_OVERRIDE").as_deref() != Ok("0"),
@@ -1237,7 +1314,7 @@ impl Backend for Cuda {
         if enabled {
             let fixed = std::env::var("IRO_CUDA_TF32_FIXED").as_deref() == Ok("1");
             if fixed != self.tf32_lt.is_some() {
-                let replacement = fixed.then(lt::Decoder::open).transpose()?;
+                let replacement = fixed.then(|| lt::Decoder::open(false)).transpose()?;
                 self.graph_abort();
                 self.tf32_lt = replacement;
             }
@@ -1314,7 +1391,10 @@ impl Backend for Cuda {
         channels: usize,
         dilation: usize,
     ) -> Result<bool> {
-        if !matches!(channels, 96 | 192 | 384) || rows.saturating_mul(channels) < 2 * 1024 * 1024 {
+        if !matches!(channels, 96 | 192 | 384 | 768)
+            || !self.decoder_fp16
+                && (channels == 768 || rows.saturating_mul(channels) < 2 * 1024 * 1024)
+        {
             return Ok(false);
         }
         ensure!(
@@ -1340,8 +1420,10 @@ impl Backend for Cuda {
         let y = self.fp(out, len)?;
         // The 7-tap kernel has finished using its packed windows on this
         // stream. Reuse that space for the 1x1 GEMM, keeping A/B/C disjoint.
-        // Never grow the scratch or let cuBLAS write on top of its input.
-        let dst = if temp == out {
+        // Reserve the packed weights too before taking an aliased output pointer.
+        let dst = if self.decoder_fp16 && temp == out {
+            self.workspace(4 * len + 2 * channels * channels)?
+        } else if temp == out {
             self.scratch
                 .as_ref()
                 .filter(|s| s.len() >= len * 4)
@@ -1360,7 +1442,25 @@ impl Backend for Cuda {
         } else {
             ("gemm_ex", CUBLAS_COMPUTE_32F)
         };
-        if let Some(lt) = self
+        if self.decoder_fp16 {
+            let count = channels * channels;
+            let weight = if temp == out {
+                dst + (4 * len) as u64
+            } else {
+                self.workspace(2 * count)?
+            };
+            launch!(self, "pack16", count, weight, w, count as u32, 1u32);
+
+            measure!(self, "conv1_fp16_lt", Call::Blas, unsafe {
+                self.half_lt.as_mut().unwrap().run(
+                    &self.stream,
+                    [rows, channels, channels, channels],
+                    weight,
+                    h,
+                    dst,
+                )?;
+            });
+        } else if let Some(lt) = self
             .tf32_lt
             .as_mut()
             .filter(|_| self.decoder_tf32.pointwise(channels))
@@ -2009,6 +2109,12 @@ impl Cuda {
                     CUDA_R_32F
                 };
                 // Row-major x * W^T, expressed as the transposed problem.
+                let half_product = self.decoder_fp16
+                    && !bf16
+                    && (matches!(
+                        (n, k),
+                        (1536, 7168) | (18432, 1536) | (7680, 768) | (3072, 384) | (384, 192)
+                    ) || matches!(n, 96 | 192 | 384 | 768) && (k == n || k == 7 * n));
                 let (kernel, compute) = if !bf16 && self.decoder_tf32.linear(n, k, bias != 0) {
                     ("gemm_tf32", CUBLAS_COMPUTE_32F_FAST_TF32)
                 } else if direct {
@@ -2016,7 +2122,23 @@ impl Cuda {
                 } else {
                     ("gemm_ex", CUBLAS_COMPUTE_32F)
                 };
-                if use_lt {
+                if half_product {
+                    self.packed = None;
+                    let count = n * k;
+                    let weight = self.workspace(2 * (count + xlen))?;
+                    let input = weight + (2 * count) as u64;
+                    launch!(self, "pack16", count, weight, w, count as u32, 1u32);
+                    launch!(self, "pack16", xlen, input, x, xlen as u32, 1u32);
+                    measure!(self, "gemm_fp16_lt", Call::Blas, unsafe {
+                        self.half_lt.as_mut().unwrap().run(
+                            &self.stream,
+                            [m, n, k, n],
+                            weight,
+                            input,
+                            dst,
+                        )?;
+                    });
+                } else if use_lt {
                     if fused_bias {
                         launch!(self, "pack16", n, lt_bias, bias, n as u32, 0u32);
                     }

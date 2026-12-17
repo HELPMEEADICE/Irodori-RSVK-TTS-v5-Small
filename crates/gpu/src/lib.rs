@@ -315,6 +315,9 @@ pub trait Backend {
     fn supports_decoder_tf32(&self) -> bool {
         false
     }
+    fn fixed_fp16_window(&self) -> bool {
+        false
+    }
     fn set_decoder_fp16(&mut self, enabled: bool) -> Result<()> {
         anyhow::ensure!(!enabled, "FP16 VAE unavailable on this backend");
         Ok(())

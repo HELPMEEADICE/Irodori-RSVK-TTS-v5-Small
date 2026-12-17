@@ -159,35 +159,47 @@ struct Plan {
     algo: cublasLtMatmulAlgo_t,
 }
 
-/// A fixed TF32 reduction for tiled DACVAE. Changing the split count or
+/// A fixed tensor core reduction for tiled DACVAE. Changing the split count or
 /// the number of MMA accumulators at a tile boundary perturbs the inputs
-/// rounded by subsequent TF32 operations. Bind one implementation across
+/// rounded by subsequent low-precision products. Bind one implementation across
 /// all row counts, including the small halo-only tail.
 pub struct Decoder {
+    input: cudaDataType,
+    compute: cublasComputeType_t,
     plans: std::collections::HashMap<[usize; 4], Plan>,
     algo: cublasLtMatmulAlgo_t,
     handle: Handle,
 }
 
 impl Decoder {
-    pub fn open() -> Result<Self> {
+    pub fn open(half: bool) -> Result<Self> {
         use cublasLtMatmulAlgoConfigAttributes_t::*;
         use cudaDataType::CUDA_R_32F;
         ensure!(
             unsafe { is_culib_present() },
-            "TF32 decoder requires cuBLASLt"
+            "fixed decoder requires cuBLASLt"
         );
         let handle = Handle(lt::create_handle()?);
         let mut algo = std::mem::MaybeUninit::uninit();
+        let input = if half {
+            cudaDataType::CUDA_R_16F
+        } else {
+            CUDA_R_32F
+        };
+        let compute = if half {
+            cublasComputeType_t::CUBLAS_COMPUTE_32F
+        } else {
+            cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32
+        };
         // CUDA 13.3 / SM120: common algorithm in the six measured
         // shapes. Validate both arithmetic and layout before execution.
         let algo = unsafe {
             cublasLtMatmulAlgoInit(
                 handle.0,
-                cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
+                compute,
                 CUDA_R_32F,
-                CUDA_R_32F,
-                CUDA_R_32F,
+                input,
+                input,
                 CUDA_R_32F,
                 CUDA_R_32F,
                 21,
@@ -205,9 +217,9 @@ impl Decoder {
                 &mut size,
             )
             .result()?;
-            // cublasLt.h: HMMA | ACCUMULATOR_32F | INPUT_TF32
+            // cublasLt.h: HMMA | ACCUMULATOR_32F | INPUT_16F or INPUT_TF32
             ensure!(
-                size == size_of_val(&flags) && flags == 0x040202,
+                size == size_of_val(&flags) && flags == if half { 0x010202 } else { 0x040202 },
                 "incompatible decoder numerical implementation {flags:#x}"
             );
             for (attr, value) in [
@@ -217,7 +229,11 @@ impl Decoder {
                 ),
                 (
                     CUBLASLT_ALGO_CONFIG_STAGES_ID,
-                    cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_16x6 as u32,
+                    if half {
+                        cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_32x6 as u32
+                    } else {
+                        cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_16x6 as u32
+                    },
                 ),
                 (CUBLASLT_ALGO_CONFIG_SPLITK_NUM, 1),
             ] {
@@ -232,6 +248,8 @@ impl Decoder {
             algo
         };
         Ok(Self {
+            input,
+            compute,
             handle,
             algo,
             plans: Default::default(),
@@ -240,16 +258,13 @@ impl Decoder {
 
     fn prepare(&self, [rows, n, k, stride]: [usize; 4]) -> Result<Plan> {
         use cudaDataType::CUDA_R_32F;
-        let make = |r: usize, c: usize, ld: usize| {
-            lt::create_matrix_layout(CUDA_R_32F, r as u64, c as u64, ld as i64).map(Layout)
+        let make = |dt, r: usize, c: usize, ld: usize| {
+            lt::create_matrix_layout(dt, r as u64, c as u64, ld as i64).map(Layout)
         };
-        let w = make(k, n, k)?;
-        let x = make(k, rows, k)?;
-        let y = make(n, rows, stride)?;
-        let desc = Desc(lt::create_matmul_desc(
-            cublasComputeType_t::CUBLAS_COMPUTE_32F_FAST_TF32,
-            CUDA_R_32F,
-        )?);
+        let w = make(self.input, k, n, k)?;
+        let x = make(self.input, k, rows, k)?;
+        let y = make(CUDA_R_32F, n, rows, stride)?;
+        let desc = Desc(lt::create_matmul_desc(self.compute, CUDA_R_32F)?);
         let op = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
         unsafe {
             lt::set_matmul_desc_attribute(
@@ -274,7 +289,7 @@ impl Decoder {
             check.state.result()?;
             ensure!(
                 check.workspaceSize == 0,
-                "unexpected TF32 decoder workspace"
+                "unexpected fixed decoder workspace"
             );
         }
         Ok(Plan {
@@ -288,7 +303,7 @@ impl Decoder {
         })
     }
 
-    /// The caller validates non-overlapping FP32 W[n,k], X[rows,k] and
+    /// The caller validates non-overlapping FP16 or FP32 W[n,k], X[rows,k] and
     /// Y[rows,n], with Y's row stride given in elements (n or 7*n).
     pub unsafe fn run(
         &mut self,

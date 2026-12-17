@@ -342,6 +342,9 @@ impl Device {
         self.decoder = DecoderMath::Fp16Acc32;
         Ok(())
     }
+    pub(crate) fn fixed_fp16_window(&self) -> bool {
+        self.decoder == DecoderMath::Fp16Acc32 && self.pool.borrow().backend.fixed_fp16_window()
+    }
     pub fn decoder_scope(&self) -> &'static str {
         self.decoder_scope
     }

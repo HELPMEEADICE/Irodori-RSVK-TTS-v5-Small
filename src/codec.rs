@@ -136,7 +136,10 @@ impl Device {
         self.measured("snake", || self.map(x, 7, Some(&a), None, 1.))
     }
     fn res(&self, x: &T, key: &str, dilation: usize) -> Result<T> {
-        if matches!(x.d, 96 | 192 | 384) && x.len() >= 2_097_152 && self.fused_residual() {
+        if (matches!(x.d, 96 | 192 | 384) && x.len() >= 2_097_152
+            || self.fixed_fp16_window() && key.starts_with("decoder."))
+            && self.fused_residual()
+        {
             let params = [
                 self.param(&format!("{key}.block.0.alpha"))?,
                 self.conv_weights(&format!("{key}.block.1"), false)?,
@@ -235,10 +238,11 @@ impl Device {
         self.with_decoder_math(|| self.decode_tiles(z, step))
     }
     pub(crate) fn decoder_window(&self, step: usize) -> usize {
-        if self.decoder_math() == "tf32"
+        if (self.fixed_fp16_window()
+            || self.decoder_math() == "tf32"
+                && std::env::var("IRO_TF32_WINDOW").as_deref() != Ok("0"))
             && step >= 1024
             && self.compact_tail(step)
-            && std::env::var("IRO_TF32_WINDOW").as_deref() != Ok("0")
         {
             120
         } else {

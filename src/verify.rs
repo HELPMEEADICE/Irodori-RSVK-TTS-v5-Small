@@ -111,9 +111,9 @@ fn tf32_smaller_tiles() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires validated Vulkan device and models"]
-fn vulkan_fp16_seams() -> Result<()> {
-    if std::env::var("BACKEND").as_deref() != Ok("vulkan")
+#[ignore = "requires supported GPU and models"]
+fn decoder_fp16_seams() -> Result<()> {
+    if !matches!(std::env::var("BACKEND").as_deref(), Ok("vulkan" | "cuda"))
         || std::env::var("IRO_TEST_VAE").as_deref() != Ok("1")
     {
         return Ok(());
