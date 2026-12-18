@@ -18,8 +18,9 @@ mod residual;
 #[cfg(test)]
 mod tail;
 use super::dispatch::{
-    dit_interval, parallel_down, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, RF_K8, RF_PACK,
-    RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT6, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
+    dit_interval, parallel_down, ATTN_KV, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, PACK_KV, RF_K8,
+    RF_PACK, RF_TILED, SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT6, TILED_GATE, TILED_PROJ, VAE7,
+    VAE_LINEAR, VAE_RES1, VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -78,6 +79,7 @@ struct Vulkan {
     dit_split: bool,
     gemv_pair: bool,
     vae: bool,
+
     vae_weights: Option<Id>,
     group_modulations: bool,
     joint_limit: usize,
@@ -244,6 +246,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             legacy_gelu: std::env::var("IRO_VULKAN_GELU").as_deref() == Ok("legacy"),
             dit_split: option("IRO_VULKAN_DIT_SPLIT", reference_rf),
             vae: false,
+
             vae_weights: None,
             group_modulations: option("IRO_VULKAN_GROUP_MOD", true),
             // An explicit opt-in preserves the original unrestricted diagnostic.
@@ -421,6 +424,26 @@ impl Vulkan {
                             },
                             true,
                         )))
+                || (matches!(i, TILED_PROJ | TILED_GATE)
+                    && (!self.reference_rf
+                        || bytes.is_empty()
+                        || !option(
+                            if i == TILED_PROJ {
+                                "IRO_VULKAN_TILED_PROJ"
+                            } else {
+                                "IRO_VULKAN_TILED_GATE"
+                            },
+                            true,
+                        )))
+                || (matches!(i, PACK_KV | ATTN_KV)
+                    && (!self.reference_rf
+                        || !self.efficient
+                        || !self.split_k
+                        || self.adapter.props.limits.max_compute_shared_memory_size < 44288
+                        || bytes.is_empty()
+                        || !option("IRO_VULKAN_PAD", true)
+                        || !option("IRO_VULKAN_NATIVE_PAIR", true)
+                        || !option("IRO_VULKAN_KV", true)))
                 || (i == SPLIT6
                     && (!self.reference_rf
                         || !self.dit_split
@@ -486,8 +509,11 @@ impl Vulkan {
                 {
                     7
                 }
+                ATTN_KV => 9,
                 SPLIT6 => 6,
                 SHORT_GATE => 1,
+                TILED_PROJ => 3,
+                TILED_GATE => 4,
                 SHORT_DOWN | JOINT => 2,
                 ATTN_GATE => 3,
                 MASKED => 4,
@@ -547,6 +573,10 @@ impl Vulkan {
                             | UP96
                             | MASKED
                             | ENCODER_K16
+                            | PACK_KV
+                            | ATTN_KV
+                            | TILED_PROJ
+                            | TILED_GATE
                             | SHORT_PROJ
                             | SPLIT6
                             | SHORT_GATE
@@ -578,9 +608,9 @@ impl Vulkan {
                         SHUFFLE => self.adapter.shuffle = false,
                         ATTN_XE | RF_K8 | MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1
                         | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN | SPLIT6
-                        | ADALN_PACK | UP96 | MASKED | SHORT_PROJ | SHORT_GATE | SHORT_DOWN
-                        | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {
-                        }
+                        | ADALN_PACK | UP96 | MASKED | PACK_KV | ATTN_KV | TILED_PROJ
+                        | TILED_GATE | SHORT_PROJ | SHORT_GATE | SHORT_DOWN | PREFIX
+                        | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -758,6 +788,109 @@ impl Vulkan {
     }
 }
 
+impl Vulkan {
+    fn dispatch_mlp(
+        &mut self,
+        out: Id,
+        x: Id,
+        weights: [Id; 3],
+        rows: usize,
+        tiled: bool,
+    ) -> Result<bool> {
+        let min_rows = if self.short_mlp {
+            self.packed_mlp_min_rows()
+        } else {
+            1024
+        };
+        if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
+            return Ok(false);
+        }
+        ensure!(out != x && !weights.contains(&out), "MLP output alias");
+        let [input, output] = [self.arena.view(x)?, self.arena.view(out)?];
+        let [gate, up, down] = weights;
+        let gate = self.arena.view(gate)?;
+        let up = self.arena.view(up)?;
+        let down = self.arena.view(down)?;
+        ensure!(
+            [input, output]
+                .iter()
+                .all(|v| v.range >= (rows * 1280 * 4) as u64)
+                && [gate, up, down].iter().all(|v| v.range >= 3680 * 1280 * 2),
+            "undersized packed MLP buffer"
+        );
+        let Some(hidden) = self.packed_buffer()? else {
+            return Ok(false);
+        };
+        let grid = |shader, n, k, columns| {
+            let mut constants = [0; 12];
+            constants[..3].copy_from_slice(&[rows as u32, n, k]);
+            Grid {
+                shader,
+                groups: [columns, rows.div_ceil(32) as u32, 1],
+                constants,
+            }
+        };
+        let gate_input = if self.pack_gate {
+            // MLP_DOWN overwrites this allocation only after the gate
+            // reads it. Even with 31 padded rows the packed input fits.
+            let mut pack = grid(PACK_ROWS, 1280, 1280, 1);
+            pack.groups = [pack.groups[1] * 40, 1, 1];
+            self.enqueue(pack, [output, input, input, input])?;
+            output
+        } else {
+            input
+        };
+        if rows <= 288 {
+            let mut gate_grid = grid(SHORT_GATE, 3680, 1280, 3680 / 16);
+            if tiled {
+                gate_grid.shader = TILED_GATE;
+            }
+            gate_grid.constants[7] = dit_interval(rows, 3680, 1280) as u32;
+            self.enqueue(gate_grid, [hidden, gate_input, gate, up])?;
+            let mut down_grid = grid(SHORT_DOWN, 1280, 3680, 1280 / 32);
+            down_grid.constants[7] = dit_interval(rows, 1280, 3680) as u32;
+            if parallel_down(rows) && self.pipelines[SPLIT6] != vk::Pipeline::null() {
+                down_grid.shader = SPLIT6;
+            }
+            self.enqueue(down_grid, [output, hidden, down, down])?;
+            return Ok(true);
+        }
+        // Three CFG branches can exceed the 3008-row hidden allocation.
+        // Pack once in the first half of output, then consume the suffix
+        // first. Its FP32 result starts beyond all packed input. Keep the
+        // same descriptor bases so replay observes every RAW/WAR hazard.
+        let split = if rows > 3000 {
+            rows.div_ceil(2).next_multiple_of(128)
+        } else {
+            rows
+        };
+        for (offset, count) in [(split, rows - split), (0, split)] {
+            if count == 0 {
+                continue;
+            }
+            let mut expand = grid(MLP_GATE, 3680, 1280, 3680 / 32);
+            if self.cta_gate {
+                expand.constants[0] = count as u32;
+                expand.constants[3] = offset as u32;
+                expand.groups = [3680u32.div_ceil(64), count.div_ceil(128) as u32, 1];
+            }
+            self.enqueue(expand, [hidden, gate_input, gate, up])?;
+            let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
+            if self.cta_down && self.use_mid_projection(rows, SHORT_DOWN) {
+                // The gate writes packed BF16. Only the final tile reads
+                // padding in scratch, and short.comp masks those stores.
+                project.shader = SHORT_DOWN;
+                project.groups[0] = 1280 / 32;
+            } else if self.cta_down {
+                project.constants[0] = count as u32;
+                project.constants[3] = offset as u32;
+                project.groups = [10, count.div_ceil(128) as u32, 1];
+            }
+            self.enqueue(project, [output, hidden, down, down])?;
+        }
+        Ok(true)
+    }
+}
 impl Backend for Vulkan {
     fn prefer_encoder_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[ENCODER_K16] != vk::Pipeline::null()
@@ -968,96 +1101,84 @@ impl Backend for Vulkan {
             && self.pipelines[MLP_GATE] != vk::Pipeline::null()
             && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
     }
-    fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
-        let min_rows = if self.short_mlp {
-            self.packed_mlp_min_rows()
-        } else {
-            1024
-        };
-        if !self.prefer_packed_mlp() || !(min_rows..=self.packed_mlp_max_rows()).contains(&rows) {
-            return Ok(false);
-        }
-        ensure!(out != x && !weights.contains(&out), "MLP output alias");
-        let [input, output] = [self.arena.view(x)?, self.arena.view(out)?];
-        let [gate, up, down] = weights;
-        let gate = self.arena.view(gate)?;
-        let up = self.arena.view(up)?;
-        let down = self.arena.view(down)?;
+    fn prefer_tiled_weight(&self, m: usize, n: usize) -> bool {
+        (16..=225).contains(&m)
+            && self.reference_schedule()
+            && self.pipelines[PACK_ROWS] != vk::Pipeline::null()
+            && match n {
+                1280 => {
+                    self.round_linear
+                        && [SHORT_PROJ, TILED_PROJ, PROJECTION]
+                            .iter()
+                            .all(|&i| self.pipelines[i] != vk::Pipeline::null())
+                }
+                3680 => {
+                    self.prefer_packed_mlp()
+                        && self.packed_mlp_min_rows() == 16
+                        && self.pipelines[TILED_GATE] != vk::Pipeline::null()
+                }
+                _ => false,
+            }
+    }
+    fn pack_tiled_weight(&mut self, out: Id, src: Id, n: usize) -> Result<()> {
         ensure!(
-            [input, output]
-                .iter()
-                .all(|v| v.range >= (rows * 1280 * 4) as u64)
-                && [gate, up, down].iter().all(|v| v.range >= 3680 * 1280 * 2),
-            "undersized packed MLP buffer"
+            out != src && self.prefer_tiled_weight(16, n),
+            "invalid tiled pack"
         );
-        let Some(hidden) = self.packed_buffer()? else {
+        let a = self.arena.view(src)?;
+        let y = self.arena.view(out)?;
+        let mut grid = Grid::for_op(
+            Op::Pack { len: n * 1280 },
+            [y.range as usize, a.range as usize, 0, 0],
+        )?;
+        grid.constants[7] = 1;
+        self.enqueue(grid, [y, a, a, a])
+    }
+    fn tiled_projection(&mut self, out: Id, x: Id, weight: Id, m: usize) -> Result<bool> {
+        if !self.prefer_tiled_weight(m, 1280) {
+            return Ok(false);
+        }
+        ensure!(out != x && out != weight, "projection output alias");
+        let [y, a, b] = [
+            self.arena.view(out)?,
+            self.arena.view(x)?,
+            self.arena.view(weight)?,
+        ];
+        let mut grid = Grid::for_op(
+            Op::Linear {
+                m,
+                n: 1280,
+                k: 1280,
+                bf16: true,
+            },
+            [y.range as usize, a.range as usize, b.range as usize, 0],
+        )?;
+        let Some(packed) = self.packed_buffer()? else {
             return Ok(false);
         };
-        let grid = |shader, n, k, columns| {
-            let mut constants = [0; 12];
-            constants[..3].copy_from_slice(&[rows as u32, n, k]);
+        let tiles = m.div_ceil(32) as u32;
+        self.enqueue(
             Grid {
-                shader,
-                groups: [columns, rows.div_ceil(32) as u32, 1],
-                constants,
-            }
-        };
-        let gate_input = if self.pack_gate {
-            // MLP_DOWN overwrites this allocation only after the gate
-            // reads it. Even with 31 padded rows the packed input fits.
-            let mut pack = grid(PACK_ROWS, 1280, 1280, 1);
-            pack.groups = [pack.groups[1] * 40, 1, 1];
-            self.enqueue(pack, [output, input, input, input])?;
-            output
-        } else {
-            input
-        };
-        if rows <= 288 {
-            let mut gate_grid = grid(SHORT_GATE, 3680, 1280, 3680 / 16);
-            gate_grid.constants[7] = dit_interval(rows, 3680, 1280) as u32;
-            self.enqueue(gate_grid, [hidden, gate_input, gate, up])?;
-            let mut down_grid = grid(SHORT_DOWN, 1280, 3680, 1280 / 32);
-            down_grid.constants[7] = dit_interval(rows, 1280, 3680) as u32;
-            if parallel_down(rows) && self.pipelines[SPLIT6] != vk::Pipeline::null() {
-                down_grid.shader = SPLIT6;
-            }
-            self.enqueue(down_grid, [output, hidden, down, down])?;
-            return Ok(true);
-        }
-        // Three CFG branches can exceed the 3008-row hidden allocation.
-        // Pack once in the first half of output, then consume the suffix
-        // first. Its FP32 result starts beyond all packed input. Keep the
-        // same descriptor bases so replay observes every RAW/WAR hazard.
-        let split = if rows > 3000 {
-            rows.div_ceil(2).next_multiple_of(128)
-        } else {
-            rows
-        };
-        for (offset, count) in [(split, rows - split), (0, split)] {
-            if count == 0 {
-                continue;
-            }
-            let mut expand = grid(MLP_GATE, 3680, 1280, 3680 / 32);
-            if self.cta_gate {
-                expand.constants[0] = count as u32;
-                expand.constants[3] = offset as u32;
-                expand.groups = [3680u32.div_ceil(64), count.div_ceil(128) as u32, 1];
-            }
-            self.enqueue(expand, [hidden, gate_input, gate, up])?;
-            let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
-            if self.cta_down && self.use_mid_projection(rows, SHORT_DOWN) {
-                // The gate writes packed BF16. Only the final tile reads
-                // padding in scratch, and short.comp masks those stores.
-                project.shader = SHORT_DOWN;
-                project.groups[0] = 1280 / 32;
-            } else if self.cta_down {
-                project.constants[0] = count as u32;
-                project.constants[3] = offset as u32;
-                project.groups = [10, count.div_ceil(128) as u32, 1];
-            }
-            self.enqueue(project, [output, hidden, down, down])?;
-        }
+                shader: PACK_ROWS,
+                groups: [tiles * 40, 1, 1],
+                constants: grid.constants,
+            },
+            [packed, a, a, a],
+        )?;
+        grid.shader = TILED_PROJ;
+        grid.groups = [40, tiles, 1];
+        grid.constants[7] = dit_interval(m, 1280, 1280) as u32;
+        self.enqueue(grid, [y, packed, b, a])?;
         Ok(true)
+    }
+    fn tiled_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
+        if !self.prefer_tiled_weight(rows, 3680) {
+            return Ok(false);
+        }
+        self.dispatch_mlp(out, x, weights, rows, true)
+    }
+    fn packed_mlp(&mut self, out: Id, x: Id, weights: [Id; 3], rows: usize) -> Result<bool> {
+        self.dispatch_mlp(out, x, weights, rows, false)
     }
     fn decoder_fp16_ready(&self) -> bool {
         self.pipelines[VAE_RES1] != vk::Pipeline::null()
@@ -1539,6 +1660,28 @@ impl Backend for Vulkan {
             if self.efficient && self.round_linear && !self.fp16 {
                 grid.shader = EFFICIENT;
                 grid.groups[0] = rows.div_ceil(64) as u32;
+                let keys = grid.constants[1] as usize;
+                if heads == 20
+                    && (1024..=1500).contains(&rows)
+                    && (1..=2048).contains(&keys)
+                    && self.pipelines[PACK_KV] != vk::Pipeline::null()
+                    && self.pipelines[ATTN_KV] != vk::Pipeline::null()
+                {
+                    if let Some(tmp) = self
+                        .packed_buffer()?
+                        .filter(|v| v.range >= (keys * 1280 * 4) as u64)
+                    {
+                        let pack = Grid {
+                            shader: PACK_KV,
+                            groups: [keys as u32 * 5, 1, 1],
+                            constants: grid.constants,
+                        };
+                        self.enqueue(pack, [tmp, buffers[2], buffers[3], buffers[3]])?;
+                        grid.shader = ATTN_KV;
+                        buffers[2] = tmp;
+                        buffers[3] = tmp;
+                    }
+                }
             } else if self.pipelines[ATTN_XE] != vk::Pipeline::null()
                 && self.round_linear
                 && !self.fp16
@@ -1727,6 +1870,8 @@ fn compare_mid_projection() -> Result<()> {
         eprintln!("skip compare_mid_projection: both projection paths required");
         return Ok(());
     }
+    let tiled = gpu.prefer_tiled_weight(16, 1280) && gpu.prefer_tiled_weight(16, 3680);
+    let mut tiles = [0; 3];
     let mut weights = [0; 4];
     for (i, id) in weights.iter_mut().enumerate() {
         let len = 1280 * if i == 0 { 1280 } else { 3680 };
@@ -1734,10 +1879,19 @@ fn compare_mid_projection() -> Result<()> {
         *id = gpu.alloc(len * 2)?;
         gpu.normal(tmp, len, 47, i as u32)?;
         gpu.run(Op::Pack { len }, *id, tmp, 0, 0)?;
+        if tiled && i < 3 {
+            tiles[i] = gpu.alloc(len * 2)?;
+            gpu.pack_tiled_weight(tiles[i], tmp, len / 1280)?;
+        }
         gpu.free(tmp)?;
     }
     let [square, gate, up, down] = weights;
-    for m in [289, 300, 320, 354, 375, 384] {
+    for m in [
+        16, 25, 50, 65, 75, 96, 150, 161, 225, 289, 300, 320, 354, 375, 384,
+    ] {
+        if m <= 225 && !tiled {
+            continue;
+        }
         let len = m * 1280;
         let x = gpu.alloc(len * 4)?;
         let out = gpu.alloc(len * 4)?;
@@ -1746,7 +1900,13 @@ fn compare_mid_projection() -> Result<()> {
             let mut run = |enabled| -> Result<Vec<u32>> {
                 gpu.mid_projection = enabled;
                 gpu.graph_begin();
-                if mlp {
+                if enabled && m <= 225 {
+                    if mlp {
+                        assert!(gpu.tiled_mlp(out, x, [tiles[1], tiles[2], down], m)?);
+                    } else {
+                        assert!(gpu.tiled_projection(out, x, tiles[0], m)?);
+                    }
+                } else if mlp {
                     assert!(gpu.packed_mlp(out, x, [gate, up, down], m)?);
                 } else {
                     gpu.run(
@@ -1779,7 +1939,10 @@ fn compare_mid_projection() -> Result<()> {
         gpu.free(x)?;
         gpu.free(out)?;
     }
-    for id in weights {
+    for id in weights
+        .into_iter()
+        .chain(tiles.into_iter().filter(|&id| id != 0))
+    {
         gpu.free(id)?;
     }
     Ok(())
@@ -2062,6 +2225,7 @@ fn compare_attention_pairs() -> Result<()> {
         (65, 127, 32),
         (127, 128, 64),
         (177, 191, 0),
+        (1024, 1031, 32),
         (1500, 1624, 0),
     ] {
         let sizes = [rows * 1280, rows * 1280, keys * 1280, keys * 1280];
@@ -2099,6 +2263,16 @@ fn compare_attention_pairs() -> Result<()> {
             actual == expected && actual.iter().all(|&x| f32::from_bits(x).is_finite()),
             "attention mismatch for {rows}x{keys} window {window}"
         );
+        if rows >= 1024 && gpu.pipelines[ATTN_KV] != vk::Pipeline::null() {
+            gpu.normal(out, sizes[0], 55, 0)?;
+            gpu.run(op, out, q, k, v)?;
+            let mut packed = vec![0u32; sizes[0]];
+            gpu.download(out, bytemuck::cast_slice_mut(&mut packed))?;
+            ensure!(
+                packed == expected,
+                "packed KV mismatch for {rows}x{keys} window {window}"
+            );
+        }
         for id in ids {
             gpu.free(id)?;
         }

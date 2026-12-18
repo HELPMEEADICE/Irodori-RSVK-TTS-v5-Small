@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+// One warp copies a single 64-wide head. Put consecutive keys of
+// the same head next to each other for reuse across query tiles.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
+layout(set=0,binding=1,std430) readonly buffer Key { vec2 k[]; };
+layout(set=0,binding=2,std430) readonly buffer Value { vec2 v[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+uint packPair(vec2 pair) {
+    uvec2 rounded=floatBitsToUint(vec2(bf16vec2(pair)));
+    rounded=mix(rounded,uvec2(0x7fc00000u),isnan(pair));
+    return (rounded.x>>16)|(rounded.y&0xffff0000u);
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x, keys=p[1];
+    uint head=i/32%20, row=i/640, dst=(head*keys+row)*32+i%32;
+    y[dst]=packPair(k[i]);
+    y[dst+keys*640]=packPair(v[i]);
+}

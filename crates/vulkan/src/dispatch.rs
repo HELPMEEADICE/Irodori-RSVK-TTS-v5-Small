@@ -44,7 +44,11 @@ pub const ATTN_XE: usize = 42;
 pub const RF_K8: usize = 43;
 pub const ADALN_PACK: usize = 44;
 pub const SPLIT6: usize = 45;
-pub const SHADERS: [&[u8]; 46] = [
+pub const TILED_PROJ: usize = 46;
+pub const TILED_GATE: usize = 47;
+pub const PACK_KV: usize = 48;
+pub const ATTN_KV: usize = 49;
+pub const SHADERS: [&[u8]; 50] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -91,6 +95,10 @@ pub const SHADERS: [&[u8]; 46] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/rf_k8.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/adaln_pack.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/short_split.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/pack_kv.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

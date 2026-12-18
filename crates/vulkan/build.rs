@@ -15,6 +15,7 @@ fn main() {
             || path.ends_with("vae7.comp")
             || path.ends_with("mma.comp")
             || path.ends_with("mma16.comp")
+            || path.ends_with("pack_kv.comp")
             || path.ends_with("short.comp")
             || path.ends_with("short_split.comp")
             || path.ends_with("mlp_gate.comp")

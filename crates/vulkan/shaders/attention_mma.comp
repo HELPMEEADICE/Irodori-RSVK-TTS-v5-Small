@@ -22,7 +22,9 @@ layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 // Stagger shared rows by four words to reduce bank conflicts in fragment loads.
 // Mode 8 uses the same K8 schedule and padded tiles as mode 6.
-const bool nativePair=mode==8;
+const bool packedKV=mode==9;
+const bool nativePair=mode==8 || packedKV;
+layout(set=0,binding=2,std430) readonly buffer Packed { uint kv[]; };
 const uint pitch=(mode==6 || mode==7 || nativePair)?36u:32u;
 shared uint QP[64*pitch],K[64*pitch],V[64*pitch];
 shared float S[64*64],adjust[64];
@@ -116,8 +118,14 @@ void main() {
             uint j=(key*heads+head)*32+lane;
             uint jk=n*heads*32+j,jv=jk+keys*heads*32;
             bool load=t+r<keys && key!=0xffffffffu;
-            K[r*pitch+lane]=load?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
-            V[r*pitch+lane]=load?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
+            if(packedKV){
+                uint pos=(head*keys+key)*32+lane;
+                K[r*pitch+lane]=load?kv[pos]:0u;
+                V[r*pitch+lane]=load?kv[pos+keys*640]:0u;
+            }else{
+                K[r*pitch+lane]=load?(joint?floatBitsToUint(k[jk/2][jk%2]):packPair(k[j])):0u;
+                V[r*pitch+lane]=load?(joint?floatBitsToUint(v[jv/2][jv%2]):packPair(v[j])):0u;
+            }
         }
         barrier();
         [[unroll]] for(uint j=0;j<4;j++){

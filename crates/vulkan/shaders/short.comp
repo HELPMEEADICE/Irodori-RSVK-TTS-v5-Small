@@ -8,7 +8,8 @@
 // Both inputs and the gate output have complete padded 32-row tiles.
 layout(local_size_x=32) in;
 layout(constant_id=0) const uint mode=0;
-const bool gated=mode==1;
+const bool gated=mode==1 || mode==4;
+const bool tiled=mode==3 || mode==4;
 const uint K=mode==2?3680u:1280u;
 layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { uint a[]; };
@@ -63,9 +64,12 @@ void main(){
             MAT_B w0,w1;
             coopMatLoad(x0,a,(row*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
             coopMatLoad(x1,a,((row+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(w0,b,(col*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
-            if(gated) coopMatLoad(w1,up,(col*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
-            else coopMatLoad(w1,b,((col+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+            // Each contiguous 16x16 B fragment occupies 128 packed words.
+            uint base=tiled?col*640+t*8:(col*K+t)/2;
+            uint stride=tiled?8:K/2;
+            coopMatLoad(w0,b,base,stride,gl_CooperativeMatrixLayoutColumnMajor);
+            if(gated) coopMatLoad(w1,up,base,stride,gl_CooperativeMatrixLayoutColumnMajor);
+            else coopMatLoad(w1,b,base+8*K,stride,gl_CooperativeMatrixLayoutColumnMajor);
             acc[0]=coopMatMulAdd(x0,w0,acc[0]);
             acc[1]=coopMatMulAdd(x0,w1,acc[1]);
             acc[2]=coopMatMulAdd(x1,w0,acc[2]);
