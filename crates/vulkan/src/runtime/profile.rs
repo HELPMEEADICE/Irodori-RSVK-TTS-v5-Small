@@ -111,9 +111,7 @@ fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::JOINT => "sdpa_branch",
         crate::dispatch::ADALN => "adaln",
         crate::dispatch::ADALN_PACK => "adaln_pack",
-        crate::dispatch::SPLIT3 | crate::dispatch::SPLIT4 | crate::dispatch::SPLIT6 => {
-            "short_split"
-        }
+        crate::dispatch::SPLIT6 => "short_split",
         crate::dispatch::UP96 => "up96",
         crate::dispatch::MASKED => "sdpa_masked",
         crate::dispatch::ENCODER_K16 => "sdpa_encoder_k16",

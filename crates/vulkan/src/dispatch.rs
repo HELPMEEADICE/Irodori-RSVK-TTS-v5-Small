@@ -43,10 +43,8 @@ pub const CONV_XE: usize = 41;
 pub const ATTN_XE: usize = 42;
 pub const RF_K8: usize = 43;
 pub const ADALN_PACK: usize = 44;
-pub const SPLIT3: usize = 45;
-pub const SPLIT4: usize = 46;
-pub const SPLIT6: usize = 47;
-pub const SHADERS: [&[u8]; 48] = [
+pub const SPLIT6: usize = 45;
+pub const SHADERS: [&[u8]; 46] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -93,8 +91,6 @@ pub const SHADERS: [&[u8]; 48] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/rf_k8.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/adaln_pack.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/short_split.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/short_split.spv")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/short_split.spv")),
 ];
 pub struct Grid {
     pub shader: usize,
@@ -123,33 +119,17 @@ pub fn dit_interval(m: usize, n: usize, k: usize) -> usize {
         .next_multiple_of(if k == 3680 { 8 } else { 32 })
 }
 
-pub fn split_shader(k: usize, interval: usize) -> Option<usize> {
-    if interval == 0 {
-        return None;
-    }
-    match k.div_ceil(interval) {
-        3 => Some(SPLIT3),
-        4 => Some(SPLIT4),
-        6 => Some(SPLIT6),
-        _ => None,
-    }
+// Only six-way down projections showed a consistent benefit. Preserve
+// the original short shader for the three- and four-part reductions.
+pub fn parallel_down(rows: usize) -> bool {
+    let interval = dit_interval(rows, 1280, 3680);
+    interval != 0 && 3680usize.div_ceil(interval) == 6
 }
 
 #[test]
 fn short_split_boundaries() {
-    for (m, square, down) in [
-        (96, None, None),
-        (97, None, Some(SPLIT6)),
-        (128, None, Some(SPLIT6)),
-        (129, None, Some(SPLIT4)),
-        (160, None, Some(SPLIT4)),
-        (161, Some(SPLIT3), Some(SPLIT3)),
-        (256, Some(SPLIT3), Some(SPLIT3)),
-        (257, None, None),
-    ] {
-        for (k, expected) in [(1280, square), (3680, down)] {
-            assert_eq!(split_shader(k, dit_interval(m, 1280, k)), expected);
-        }
+    for rows in 16..=288 {
+        assert_eq!(parallel_down(rows), (97..=128).contains(&rows));
     }
 }
 

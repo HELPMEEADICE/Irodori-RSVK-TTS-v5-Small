@@ -23,18 +23,6 @@ fn main() {
             || path.ends_with("attn_proj.comp")
             || path.ends_with("attention_mma.comp");
         let api = if mma { "vulkan1.2" } else { "vulkan1.1" };
-        if path.ends_with("mlp_cta.comp") {
-            let wide = out.join("mlp_cta64.spv");
-            let status = Command::new(&compiler)
-                .args(["-V", "--target-env", api, "-DPANEL64=1", "-o"])
-                .arg(&wide)
-                .arg(&path)
-                .status()
-                .expect("unable to compile K64 CTA");
-            if !status.success() {
-                fs::write(wide, []).unwrap();
-            }
-        }
         if path.ends_with("adaln.comp") {
             let status = Command::new(&compiler)
                 .args(["-V", "--target-env", api, "-DPACK_ADALN=1", "-o"])
