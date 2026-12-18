@@ -500,7 +500,11 @@ impl Vulkan {
                         && self.adapter.props.limits.max_compute_shared_memory_size >= 44288
                         && option("IRO_VULKAN_PAD", true) =>
                 {
-                    6
+                    if option("IRO_VULKAN_NATIVE_PAIR", true) {
+                        8
+                    } else {
+                        6
+                    }
                 }
                 _ => u32::from(specialize),
             };
@@ -2025,6 +2029,76 @@ fn compare_xe_attention() -> Result<()> {
             "attention mismatch {rows}x{keys}"
         );
         println!("exact FP32 attention {rows}x{keys}x20");
+        for id in ids {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "scheduled padded BF16 Vulkan attention required"]
+fn compare_attention_pairs() -> Result<()> {
+    let mut gpu = open_device(0, true)?;
+    gpu.set_bf16(true);
+    if !gpu.reference_schedule()
+        || !gpu.efficient
+        || !gpu.split_k
+        || gpu.adapter.props.limits.max_compute_shared_memory_size < 44288
+    {
+        eprintln!("skip compare_attention_pairs: requires padded attention");
+        return Ok(());
+    }
+    // Use the same packed inputs, device and driver for both specializations.
+    let first = gpu.pipelines.len();
+    for mode in [6, 8] {
+        let pipeline = unsafe { gpu.create_pipeline(SHADERS[EFFICIENT], mode)? };
+        gpu.pipelines.push(pipeline);
+    }
+    for (rows, keys, window) in [
+        (1usize, 1, 0),
+        (63, 65, 1),
+        (64, 64, 64),
+        (65, 127, 32),
+        (127, 128, 64),
+        (177, 191, 0),
+        (1500, 1624, 0),
+    ] {
+        let sizes = [rows * 1280, rows * 1280, keys * 1280, keys * 1280];
+        let mut ids = [0; 4];
+        for (i, len) in sizes.into_iter().enumerate() {
+            ids[i] = gpu.alloc(len * 4)?;
+            gpu.normal(ids[i], len, 53, i as u32)?;
+        }
+        let [out, q, k, v] = ids;
+        let views = [
+            gpu.arena.view(out)?,
+            gpu.arena.view(q)?,
+            gpu.arena.view(k)?,
+            gpu.arena.view(v)?,
+        ];
+        let op = Op::Attn {
+            rows,
+            keys,
+            heads: 20,
+            window,
+        };
+        let mut run = |shader| -> Result<Vec<u32>> {
+            let mut grid = Grid::for_op(op, sizes.map(|n| n * 4))?;
+            grid.shader = shader;
+            grid.groups[0] = rows.div_ceil(64) as u32;
+            gpu.normal(out, sizes[0], 54, shader as u32)?;
+            gpu.enqueue(grid, views)?;
+            let mut values = vec![0u32; sizes[0]];
+            gpu.download(out, bytemuck::cast_slice_mut(&mut values))?;
+            Ok(values)
+        };
+        let expected = run(first)?;
+        let actual = run(first + 1)?;
+        ensure!(
+            actual == expected && actual.iter().all(|&x| f32::from_bits(x).is_finite()),
+            "attention mismatch for {rows}x{keys} window {window}"
+        );
         for id in ids {
             gpu.free(id)?;
         }

@@ -21,7 +21,9 @@ layout(set=0,binding=2,std430) readonly buffer B { vec2 k[]; };
 layout(set=0,binding=3,std430) readonly buffer C { vec2 v[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 // Stagger shared rows by four words to reduce bank conflicts in fragment loads.
-const uint pitch=(mode==6 || mode==7)?36u:32u;
+// Mode 8 uses the same K8 schedule and padded tiles as mode 6.
+const bool nativePair=mode==8;
+const uint pitch=(mode==6 || mode==7 || nativePair)?36u:32u;
 shared uint QP[64*pitch],K[64*pitch],V[64*pitch];
 shared float S[64*64],adjust[64];
 
@@ -40,6 +42,12 @@ uint compactKey(uint key) {
 }
 
 uint packPair(vec2 pair) {
+    if(nativePair){
+        // Preserve the original canonical NaN for either half of the pair.
+        uvec2 rounded=floatBitsToUint(vec2(bf16vec2(pair)));
+        rounded=mix(rounded,uvec2(0x7fc00000u),isnan(pair));
+        return (rounded.x>>16)|(rounded.y&0xffff0000u);
+    }
     uvec2 bits=floatBitsToUint(pair);
     bits+=0x7fffu+((bits>>16)&1u);
     bits=mix(bits,uvec2(0x7fc00000u),isnan(pair));
@@ -94,6 +102,13 @@ void main() {
     vec2 peak=vec2(low);
     precise vec2 den=vec2(0.);
     uint g=lane/4,c=lane%4;
+    // Valid columns form [left,right) except for explicit compacted gaps.
+    // Convert the symmetric query window to bounds once per row.
+    uvec2 rows=uvec2(first+base+g)+uvec2(0,8);
+    uint radius=window==0 ? 0x7fffffffu : min(window,0x7fffffffu);
+    uvec2 left=rows-min(rows,uvec2(radius));
+    uvec2 right=min(rows+radius+1u,uvec2(keys));
+    uvec2 span=max(right,left)-left;
     for(uint t=0;t<keys;t+=64) {
         barrier();
         [[unroll]] for(uint i=0;i<16;i++){
@@ -124,8 +139,9 @@ void main() {
                 uint z=8*j+2*c;
                 [[unroll]] for(uint u=0;u<2;u++) {
                     uint key=t+z+u;
-                    bool visible=key<keys && compactKey(key)!=0xffffffffu
-                        && (window==0 || uint(abs(int(first+row)-int(key)))<=window);
+                    bool visible=nativePair ? key-left[r]<span[r] :
+                        (key<keys && compactKey(key)!=0xffffffffu
+                         && (window==0 || uint(abs(int(first+row)-int(key)))<=window));
                     precise float scaled=S[row*64+z+u]*scale;
                     score[j][u]=visible?scaled:low;
                     best=max(best,score[j][u]);
