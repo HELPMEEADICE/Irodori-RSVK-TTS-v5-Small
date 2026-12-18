@@ -826,11 +826,12 @@ impl Cuda {
             shared_mem_bytes: 0,
         };
         let name = if gate.is_some() {
-            self.gate_kernel.unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
-                "matrix_k8"
-            } else {
-                "gated_k8"
-            })
+            self.gate_kernel
+                .unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
+                    "matrix_k8"
+                } else {
+                    "gated_k8"
+                })
         } else {
             "joint_k8"
         };
@@ -1061,6 +1062,16 @@ impl Cuda {
         dst: u64,
         work: u64,
     ) -> Result<()> {
+        if (n, k) == (1280, 3680) {
+            if let Some(lt) = &mut self.velocity {
+                if lt.prepare_down(rows) {
+                    measure!(self, "lt_long_down", Call::Blas, unsafe {
+                        lt.run(&self.stream, [rows, n, k], w, src, dst, 0, 0, 0)?;
+                    });
+                    return Ok(());
+                }
+            }
+        }
         if Self::projection_prefix(rows) != 0 {
             if let Some(lt) = self.velocity.as_mut().filter(|v| v.dit(rows, n, k)) {
                 measure!(self, "packed_dit", Call::Blas, unsafe {

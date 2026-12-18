@@ -448,6 +448,7 @@ impl Encoder {
 
 pub struct Velocity {
     plans: std::collections::HashMap<(usize, usize), Plan>,
+    long_down: bool,
     dit: bool,
     text: bool,
     prefix: bool,
@@ -547,12 +548,34 @@ impl Velocity {
         Ok(Self {
             plans: std::collections::HashMap::new(),
             dit: matches!(mode, "bf16dit" | "bf16text"),
+            long_down: std::env::var("IRO_CUDA_LONG_DOWN").as_deref() != Ok("0"),
             text: mode == "bf16text",
             prefix: std::env::var("IRO_CUDA_PREFIX_LT").as_deref() == Ok("1"),
             short: std::env::var("IRO_CUDA_SHORT_LT").as_deref() == Ok("1"),
             handle: Handle(lt::create_handle()?),
             reference,
         })
+    }
+
+    // Only use the measured zero-workspace algorithm. If it isn't available,
+    // keep the caller's original cuBLAS GEMM rather than an arbitrary Lt plan.
+    pub fn prepare_down(&mut self, rows: usize) -> bool {
+        if !(self.reference && self.dit && self.long_down && matches!(rows, 1500 | 4500)) {
+            return false;
+        }
+        let key = (1280, 3680);
+        if !self
+            .plans
+            .get(&key)
+            .is_some_and(|p| p.rows == rows && p.bias == 0)
+        {
+            let Ok(plan) = self.prepare([rows, key.0, key.1], 0, 0) else {
+                self.long_down = false;
+                return false;
+            };
+            self.plans.insert(key, plan);
+        }
+        true
     }
 
     fn prepare(&self, [rows, n, k]: [usize; 3], bias: u64, workspace: usize) -> Result<Plan> {
@@ -622,7 +645,15 @@ impl Velocity {
             );
             heuristic.algo
         };
-        let algo = if self.reference {
+        let algo = if workspace == 0 && (n, k) == (1280, 3680) {
+            let config = Config {
+                algorithm: 21,
+                tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_128x256,
+                stages: cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_32x3,
+                splits: 0,
+            };
+            self.candidate(&desc, &w, &x, &y, config, 0)?
+        } else if self.reference {
             use cublasLtMatmulStages_t::*;
             let config = if n != 32 {
                 projection(rows, n, k, self.short).unwrap()
