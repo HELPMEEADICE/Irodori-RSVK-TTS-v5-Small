@@ -51,7 +51,7 @@ fn packed_mlp() -> Result<()> {
         &[1500, 3000, 4500, 375, 75, 150, 225, 288, 50, 100][..]
     } else {
         &[
-            1024, 1025, 289, 4500, 75, 125, 225, 288, 1, 3001, 50, 150, 50,
+            1024, 1025, 289, 1500, 4500, 75, 125, 225, 288, 1, 3001, 50, 150, 50,
         ][..]
     } {
         let x = input(g, m * D)?;
@@ -125,7 +125,7 @@ fn packed_mlp() -> Result<()> {
             }
             g.graph_abort();
         }
-        if matches!(m, 288 | 4500) {
+        if matches!(m, 288 | 1500 | 4500) {
             let table = input(g, 72 * D)?;
             g.graph_begin();
             assert!(g.packed_adaln(ref_y, x, table, m, 69)?);

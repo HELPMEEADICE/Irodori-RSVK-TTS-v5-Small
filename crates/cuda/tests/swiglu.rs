@@ -1,0 +1,171 @@
+//! Compare hidden BF16 values before a subsequent GEMM can hide differences.
+use anyhow::Result;
+use cudarc::{
+    cublas::{
+        self,
+        sys::{
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasGemmAlgo_t,
+            cublasOperation_t::{CUBLAS_OP_N as N, CUBLAS_OP_T as T},
+            cudaDataType::CUDA_R_16BF,
+        },
+        CudaBlas,
+    },
+    driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg},
+    nvrtc::{compile_ptx_with_opts, CompileOptions},
+};
+use std::ptr::from_ref;
+const H: usize = 3680;
+const D: usize = 1280;
+
+#[test]
+#[ignore = "requires CUDA SM120 and NVRTC"]
+fn swiglu_before_down_projection() -> Result<()> {
+    let ctx = CudaContext::new(0)?;
+    if ctx.compute_capability()? != (12, 0) {
+        return Ok(());
+    }
+    unsafe {
+        ctx.disable_event_tracking();
+    }
+    let s = ctx.new_stream()?;
+    let blas = CudaBlas::new(s.clone())?;
+    let src = concat!(
+        include_str!("../kernels/ops.cu"),
+        "\n",
+        include_str!("../kernels/flash.cu"),
+        "\n",
+        include_str!("../kernels/dual.cu"),
+        "\n",
+        include_str!("../kernels/up.cu"),
+        r#"
+KERNEL reference_silu(unsigned short *out) {
+    unsigned short i=blockIdx.x*256+threadIdx.x;
+    float v=unpack_value(i,0);
+    out[i]=to_bf(v/(1.f+expf(-v)));
+}
+"#
+    );
+    let module = ctx.load_module(compile_ptx_with_opts(
+        src,
+        CompileOptions {
+            arch: Some("compute_80"),
+            fmad: Some(false),
+            ..Default::default()
+        },
+    )?)?;
+    let mut lut = s.alloc_zeros::<u16>(65536)?;
+    let mut expected = s.alloc_zeros::<u16>(65536)?;
+    let cfg = LaunchConfig {
+        grid_dim: (256, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        s.launch_builder(&module.load_function("init_silu")?)
+            .arg(&mut lut)
+            .launch(cfg)?;
+        s.launch_builder(&module.load_function("reference_silu")?)
+            .arg(&mut expected)
+            .launch(cfg)?;
+    }
+    assert!(
+        s.clone_dtoh(&lut)? == s.clone_dtoh(&expected)?,
+        "SiLU table mismatch"
+    );
+    let base = module.load_function("packed_swiglu")?;
+    let mut seed = 32545u32;
+    let mut input = |len: usize, scale: f32| -> Result<_> {
+        let host: Vec<_> = (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (((seed as i32 as f32 * scale).to_bits()) >> 16) as u16
+            })
+            .collect();
+        Ok(s.clone_htod(&host)?)
+    };
+    let w1 = input(H * D, 0.05 / 2147483648.)?;
+    let w3 = input(H * D, 0.05 / 2147483648.)?;
+    let g = w1.device_ptr(&s).0;
+    let u = w3.device_ptr(&s).0;
+
+    for m in [1500usize, 4500] {
+        let x = input(m * D, 1. / 2147483648.)?;
+        let out = s.alloc_zeros::<u16>(m * H)?;
+        let up = s.alloc_zeros::<u16>(m * H)?;
+        let xp = x.device_ptr(&s).0;
+        let yp = out.device_ptr(&s).0;
+        let tp = up.device_ptr(&s).0;
+        let gemm = |w: u64, y: u64| -> Result<()> {
+            unsafe {
+                cublas::result::gemm_ex(
+                    *blas.handle(),
+                    T,
+                    N,
+                    H as i32,
+                    m as i32,
+                    D as i32,
+                    from_ref(&1f32).cast(),
+                    w as _,
+                    CUDA_R_16BF,
+                    D as i32,
+                    xp as _,
+                    CUDA_R_16BF,
+                    D as i32,
+                    from_ref(&0f32).cast(),
+                    y as _,
+                    CUDA_R_16BF,
+                    H as i32,
+                    CUBLAS_COMPUTE_32F,
+                    cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                )?;
+            }
+            Ok(())
+        };
+        // Reference is the exact unfused GPU path, including both BF16
+        // GEMM epilogues and the SiLU rounding before multiplication.
+        gemm(g, yp)?;
+        gemm(u, tp)?;
+        let n = (m * H / 4) as u32;
+        unsafe {
+            s.launch_builder(&base)
+                .arg(&yp)
+                .arg(&tp)
+                .arg(&n)
+                .launch(LaunchConfig {
+                    grid_dim: (n.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        let reference = s.clone_dtoh(&out)?;
+        // Overwrite all reference values before checking the M and N tails.
+        gemm(g, yp)?;
+        let dual = m == 1500;
+        let kernel = module.load_function(if dual { "dual_swiglu" } else { "up_swiglu" })?;
+        let cfg = LaunchConfig {
+            grid_dim: (if dual { 58 } else { 29 }, m.div_ceil(128) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe {
+            let mut call = s.launch_builder(&kernel);
+            call.arg(&yp).arg(&xp);
+            if dual {
+                call.arg(&g);
+            }
+            call.arg(&u).arg(&(m as u32)).arg(&lut).launch(cfg)?;
+        }
+        let actual = s.clone_dtoh(&out)?;
+        if let Some(i) = actual.iter().zip(&reference).position(|(a, b)| a != b) {
+            anyhow::bail!(
+                "M={m}, row={} col={}, BF16 {:04x} != {:04x}",
+                i / H,
+                i % H,
+                actual[i],
+                reference[i]
+            );
+        }
+    }
+    Ok(())
+}
