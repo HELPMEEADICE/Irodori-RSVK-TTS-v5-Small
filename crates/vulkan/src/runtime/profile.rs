@@ -1,6 +1,6 @@
 //! Diagnostic-only GPU timestamps. Read after the usual submit fence, never
 //! overwrite slots in the same batch. Secondary command buffers keep their
-//! original scheduling and are timed as complete executions.
+//! original scheduling. Optional node timestamps partition the replay interval.
 use super::{Grid, Vulkan, BATCH};
 use anyhow::{ensure, Result};
 use ash::{vk, Device};
@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 #[derive(Default)]
 pub(super) struct Profile {
+    pub nodes: bool,
+    node_totals: BTreeMap<String, (u64, f64)>,
     pool: vk::QueryPool,
     mask: u64,
     period: f64,
@@ -35,7 +37,7 @@ pub(super) fn copy_bytes(g: &Grid) -> u64 {
     }
 }
 
-fn label(grid: &Grid, shapes: bool) -> String {
+pub(super) fn label(grid: &Grid, shapes: bool) -> String {
     let p = grid.constants;
     let name = match grid.shader {
         0 if p[0] == 0 => [
@@ -136,10 +138,11 @@ fn label(grid: &Grid, shapes: bool) -> String {
 
 impl Profile {
     pub unsafe fn new(gpu: &Vulkan) -> Result<Option<Self>> {
-        let (shapes, serial) = match std::env::var("IRO_VULKAN_TIMESTAMPS").as_deref() {
+        let mode = std::env::var("IRO_VULKAN_TIMESTAMPS");
+        let (shapes, serial) = match mode.as_deref() {
             Ok("1") => (false, false),
             Ok("shape") => (true, false),
-            Ok("serial") => (true, true),
+            Ok("serial" | "nodes") => (true, true),
             _ => return Ok(None),
         };
         let bits = gpu.adapter.timestamp_bits;
@@ -155,6 +158,7 @@ impl Profile {
             None,
         )?;
         Ok(Some(Self {
+            nodes: mode.as_deref() == Ok("nodes"),
             pool,
             shapes,
             serial,
@@ -162,6 +166,34 @@ impl Profile {
             period,
             ..Default::default()
         }))
+    }
+    // Serial recording reserves pair zero for the primary, which resets
+    // the whole pool before executing the secondary command buffer.
+    pub unsafe fn boundary(&self, d: &Device, cmd: vk::CommandBuffer, index: usize) {
+        Self::visibility(d, cmd);
+        d.cmd_write_timestamp(
+            cmd,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            self.pool,
+            2 + index as u32,
+        );
+        Self::visibility(d, cmd);
+    }
+    pub unsafe fn collect_nodes(&mut self, d: &Device, names: &[String]) -> Result<()> {
+        let mut ticks = vec![0u64; names.len() + 1];
+        d.get_query_pool_results(
+            self.pool,
+            2,
+            &mut ticks,
+            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+        )?;
+        for (name, pair) in names.iter().zip(ticks.windows(2)) {
+            let ns = (pair[1].wrapping_sub(pair[0]) & self.mask) as f64 * self.period;
+            let total = self.node_totals.entry(name.clone()).or_default();
+            total.0 += 1;
+            total.1 += ns;
+        }
+        Ok(())
     }
     pub unsafe fn begin(&mut self, d: &Device, cmd: vk::CommandBuffer) {
         if self.labels.is_empty() {
@@ -183,7 +215,7 @@ impl Profile {
     // Include visibility of writes before recording the completion timestamp.
     // Empty execution dependencies alone can leave a kernel's completion cost
     // attributed to the following dispatch on asynchronous compute queues.
-    unsafe fn isolate(&mut self, d: &Device, cmd: vk::CommandBuffer) {
+    unsafe fn visibility(d: &Device, cmd: vk::CommandBuffer) {
         d.cmd_pipeline_barrier(
             cmd,
             vk::PipelineStageFlags::ALL_COMMANDS,
@@ -195,6 +227,9 @@ impl Profile {
             &[],
             &[],
         );
+    }
+    unsafe fn isolate(&mut self, d: &Device, cmd: vk::CommandBuffer) {
+        Self::visibility(d, cmd);
         self.timing_barriers += 1;
     }
     pub unsafe fn end(&mut self, d: &Device, cmd: vk::CommandBuffer, name: String) {
@@ -251,6 +286,13 @@ impl Profile {
             self.serial, self.timing_barriers
         );
         eprintln!("vk_profile submits={} fence_waits={} dispatches={} barriers={} descriptor_updates={} captures={} capture_cpu_ms={:.6} replays={} h2d_bytes={} d2h_bytes={} copy_bytes={} page_allocations={} page_peak_bytes={} staging_bytes={} pending={} failed={}", self.submits,self.submits,self.dispatches,self.barriers,self.sets,self.captures,self.record_time.as_secs_f64()*1e3,self.replays,self.h2d,self.d2h,self.copy,a.allocations,a.peak,gpu.staging.as_ref().map_or(0,|b| b.allocated),self.labels.len(),gpu.failed);
+        for (name, (count, ns)) in self.node_totals {
+            eprintln!(
+                "vk_node {name} count={count} total_ms={:.6} mean_us={:.3}",
+                ns * 1e-6,
+                ns * 1e-3 / count as f64
+            );
+        }
         let mut rows: Vec<_> = self.totals.into_iter().collect();
         rows.sort_by(|(_, (_, a)), (_, (_, b))| b.total_cmp(a));
         for (name, (count, total)) in rows {

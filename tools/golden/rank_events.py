@@ -15,13 +15,19 @@ def fields(lines, prefix):
     return dict(item.split("=", 1) for item in matches[0].split()[1:])
 
 
-def parse(lines):
+def parse(lines, nodes=False):
     """Validate one profiler dump before regrouping its samples."""
     cuda = any(line.startswith("CUDA_") for line in lines)
     vulkan = any(line.startswith(("vk_profile", "vk_op", "vk_timing")) for line in lines)
     if cuda == vulkan:
         raise ValueError("missing or mixed GPU profiles")
     counts = fields(lines, "CUDA_COUNTS" if cuda else "vk_profile")
+    if nodes:
+        if not vulkan:
+            raise ValueError("node timing requires a Vulkan profile")
+        _, outer = parse(lines)
+        expected_nodes, _ = vulkan_coverage(lines, outer)
+        lines = [line.replace("vk_node ", "vk_op ", 1) for line in lines if line.startswith("vk_node ")]
     rows = {}
     calls = Counter()
     transfers = Counter()
@@ -56,6 +62,11 @@ def parse(lines):
         rows[key] = int(count), *times
         calls[kernel] += int(count)
 
+    if nodes:
+        if not rows or calls.total() != expected_nodes:
+            raise ValueError("missing or incomplete Vulkan node timings")
+        return "vulkan-nodes", rows
+
     if calls["replay"] != int(counts["replays"]):
         raise ValueError("replay count mismatch")
     dispatched = calls.total() - calls["replay"] - calls["h2d"] - calls["d2h"]
@@ -88,9 +99,18 @@ def summarize(rows, by):
     return sorted(totals.items(), key=lambda item: -item[1][1])
 
 
+def vulkan_coverage(lines, rows):
+    """Physical dispatches attributed only to a whole graph, excluding copies to/from host."""
+    total = int(fields(lines, "vk_profile")["dispatches"])
+    visible = sum(n for (_, kernel, _), (n, _, _) in rows.items()
+                  if kernel not in ("h2d", "d2h", "replay"))
+    return total - visible, total
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("log", type=Path)
+    p.add_argument("--nodes", action="store_true", help="only Vulkan replay nodes, excluding outer events")
     p.add_argument("--by", choices=("op", "kernel", "shape"), default="shape")
     p.add_argument("--top", type=int, help="print at most this many groups")
     args = p.parse_args()
@@ -98,14 +118,22 @@ def main():
         p.error("--top must be positive")
     try:
         raw = args.log.read_bytes()
-        mode, rows = parse(raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig").splitlines())
+        lines = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig").splitlines()
+        mode, rows = parse(lines, args.nodes)
         if args.by == "shape" and not any(s and s != "0x0x0" for _, _, s in rows):
             raise ValueError("no shape data")
     except (ValueError, KeyError, OSError) as exc:
         p.error(str(exc))
-    print("Diagnostic only. Includes warmup and transfers. Shares use all event times.", file=sys.stderr)
+    scope = "replay nodes only" if args.nodes else "all events including transfers"
+    print(f"Diagnostic only. Shares use {scope}, including any warmup.", file=sys.stderr)
     if any(kernel == "replay" for _, kernel, _ in rows):
-        print("Graph internals are opaque. Use IRO_NO_GRAPH=1 for per-op counts.", file=sys.stderr)
+        if mode.startswith("vulkan"):
+            hidden, dispatches = vulkan_coverage(lines, rows)
+            print(f"{hidden}/{dispatches} Vulkan dispatches inside replays.", file=sys.stderr)
+        if any(line.startswith("vk_node ") for line in lines):
+            print("Use --nodes for the separate replay breakdown.", file=sys.stderr)
+        else:
+            print("Graph internals are opaque. Use IRO_NO_GRAPH=1 for per-op counts.", file=sys.stderr)
     total = sum(ms for _, ms, _ in rows.values())
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow("mode,op,kernel,shape,count,event_ms,event_pct,mean_us,host_submit_ms".split(","))

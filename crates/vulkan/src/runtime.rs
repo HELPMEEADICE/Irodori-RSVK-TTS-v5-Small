@@ -1311,6 +1311,15 @@ impl Backend for Vulkan {
             }
         }
         self.replays += 1;
+        if self.profile.as_ref().is_some_and(|p| p.nodes) {
+            self.sync()?;
+            unsafe {
+                self.profile
+                    .as_mut()
+                    .unwrap()
+                    .collect_nodes(&self.dev, &self.graph.as_ref().unwrap().labels)?;
+            }
+        }
         Ok(true)
     }
     fn set_bf16(&mut self, enabled: bool) {

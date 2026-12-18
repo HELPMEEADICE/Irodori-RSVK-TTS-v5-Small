@@ -547,12 +547,15 @@ foreach ($seconds in 2,60) {
 
 ### 离线分析 GPU 诊断日志
 
-每个文件只收录一次进程的完整标准错误输出。CUDA 使用 `IRO_CUDA_EVENTS=shapes`，Vulkan 使用 `IRO_VULKAN_TIMESTAMPS=shape` 或 `serial`。要定位图内算子，另设 `IRO_NO_GRAPH=1` 采集展开路径。回放仅有整张图的事件，无法从它还原各算子次数和耗时，展开路径也可能缺少图内融合。
+每个文件只收录一次进程的完整标准错误输出。CUDA 使用 `IRO_CUDA_EVENTS=shapes`，Vulkan 使用 `IRO_VULKAN_TIMESTAMPS=shape` 或 `serial`。要单独统计 Vulkan 图内融合后的调度，设 `IRO_VULKAN_TIMESTAMPS=nodes`，保持图回放开启。每次回放单独提交，次级命令缓冲区在每个调度边界加入时间戳和内存屏障，等待栅栏后读取。同步开销会扰动占比。另设 `IRO_NO_GRAPH=1` 可检查展开路径，展开路径可能缺少图内融合。
 
 ~~~powershell
 python -B tools/golden/rank_events.py cuda.log --by kernel --top 15
 python -B tools/golden/rank_events.py vulkan.log --by shape > shapes.csv
+python -B tools/golden/rank_events.py nodes.log --nodes --by kernel
 python -B tools/golden/test_rank_events.py
 ~~~
 
-`--by op` 按算子合并，`kernel` 保留算子和内核，默认 `shape` 再保留原日志形状。形状表示打点处的参数，融合算子内的多次投影可能共用标签。脚本检查回放次数、CUDA 传输字节、Vulkan 时间戳个数及无回放时的调度总数。`event_pct` 的分母是进程内全部事件时长之和，含预热和传输。CUDA 的 `host_submit_ms` 可能与事件区间重叠，不能直接相加或相减。冷初始化、额外同步和时间戳屏障都影响排名。正式性能须关闭全部诊断开关，用 `benchmarks/stress.ps1` 单独复测。
+Vulkan 有图回放时，标准错误会列出图内调度数和全部物理调度数。前者用总调度数减去独立计时的算子次数，两项都排除主机传输和回放标记。该比值反映打点覆盖范围，不能作为耗时占比。
+
+`--by op` 按算子合并，`kernel` 保留算子和内核，默认 `shape` 再保留原日志形状。形状表示打点处的参数，融合算子内的多次投影可能共用标签。脚本检查回放次数、CUDA 传输字节、Vulkan 时间戳个数及无回放时的调度总数。默认 `event_pct` 的分母是进程内全部外层事件时长之和，含预热和传输。`--nodes` 仅使用 `vk_node` 记录，校验图内总次数，排除外层事件，避免重复累计回放时间。CUDA 的 `host_submit_ms` 可能与事件区间重叠，不能直接相加或相减。冷初始化、额外同步和时间戳屏障都影响排名。正式性能须关闭全部诊断开关，用 `benchmarks/stress.ps1` 单独复测。

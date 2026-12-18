@@ -12,6 +12,7 @@ pub(super) struct Node {
     pub buffers: [vk::DescriptorBufferInfo; 4],
 }
 pub(super) struct Replay {
+    pub labels: Vec<String>,
     pub dispatches: usize,
     pub barriers: usize,
     pub copy_bytes: u64,
@@ -47,9 +48,15 @@ impl Replay {
             nodes
         };
         let count = nodes.len() as u32;
+        let timing = engine.profile.as_ref().filter(|p| p.nodes);
+        anyhow::ensure!(
+            timing.is_none() || nodes.len() + 3 <= 2 * super::BATCH,
+            "too many graph nodes for timestamps"
+        );
         let ranges = std::env::var("IRO_VULKAN_GRAPH_RANGES").as_deref() == Ok("1");
         unsafe {
             let mut result = Self {
+                labels: Vec::new(),
                 dispatches: nodes.len(),
                 barriers: 0,
                 copy_bytes: if engine.profile.is_some() {
@@ -97,6 +104,9 @@ impl Replay {
             )?;
             let mut batch = 0;
             let mut barriers = 0;
+            if let Some(p) = timing {
+                p.boundary(dev, result.cmd, 0);
+            }
             for (index, (node, set)) in nodes.iter().zip(sets).enumerate() {
                 if !optimize
                     || nodes[batch..index]
@@ -108,6 +118,10 @@ impl Replay {
                     barriers += 1;
                 }
                 node.record(engine, result.cmd, set);
+                if let Some(p) = timing {
+                    p.boundary(dev, result.cmd, index + 1);
+                    result.labels.push(super::profile::label(&node.grid, true));
+                }
             }
             if std::env::var_os("IRO_VULKAN_GRAPH_STATS").is_some() {
                 let whole = plan::critical(&nodes, false);
