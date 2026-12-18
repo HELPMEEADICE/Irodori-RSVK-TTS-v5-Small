@@ -544,3 +544,15 @@ foreach ($seconds in 2,60) {
 ~~~
 
 保留完整追踪时可用 `--verify-raw` 重验 Rust 运行参数及张量、WAV 摘要。仅保留 report.json 时去掉此参数。默认采集方案输出 12 行汇总和 156 行层级明细。每个输入目录的 `strict_vs_allowed` 是 Python 自对照，相同输入的两种 Rust 模式会重复列出这一行。60 秒组的层数为零，层级指标留空。层级明细的 `run` 和 `test` 可关联汇总表中的版本、模式及 SHA256。
+
+### 离线分析 GPU 诊断日志
+
+每个文件只收录一次进程的完整标准错误输出。CUDA 使用 `IRO_CUDA_EVENTS=shapes`，Vulkan 使用 `IRO_VULKAN_TIMESTAMPS=shape` 或 `serial`。要定位图内算子，另设 `IRO_NO_GRAPH=1` 采集展开路径。回放仅有整张图的事件，无法从它还原各算子次数和耗时，展开路径也可能缺少图内融合。
+
+~~~powershell
+python -B tools/golden/rank_events.py cuda.log --by kernel --top 15
+python -B tools/golden/rank_events.py vulkan.log --by shape > shapes.csv
+python -B tools/golden/test_rank_events.py
+~~~
+
+`--by op` 按算子合并，`kernel` 保留算子和内核，默认 `shape` 再保留原日志形状。形状表示打点处的参数，融合算子内的多次投影可能共用标签。脚本检查回放次数、CUDA 传输字节、Vulkan 时间戳个数及无回放时的调度总数。`event_pct` 的分母是进程内全部事件时长之和，含预热和传输。CUDA 的 `host_submit_ms` 可能与事件区间重叠，不能直接相加或相减。冷初始化、额外同步和时间戳屏障都影响排名。正式性能须关闭全部诊断开关，用 `benchmarks/stress.ps1` 单独复测。
