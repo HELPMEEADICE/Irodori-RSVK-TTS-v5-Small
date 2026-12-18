@@ -203,6 +203,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "prefetch_k8",
             "matrix_k8",
             "packed_matrix_k8",
+            "head_matrix_k8",
+            "head_packed_matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -274,6 +276,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
+        head_kv: sm120 && std::env::var("IRO_CUDA_HEAD_KV").as_deref() != Ok("0"),
         thin_adaln: sm120 && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
         fuse_residual: sm120 && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
         short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
@@ -706,6 +709,7 @@ struct Cuda {
     reference: bool,
     reference_flash: bool,
     short_matrix: bool,
+    head_kv: bool,
     thin_adaln: bool,
     fuse_residual: bool,
     gate_kernel: Option<&'static str>,
@@ -936,6 +940,9 @@ impl Cuda {
         }
         Ok(())
     }
+    fn head_layout(&self, rows: usize) -> bool {
+        self.head_kv && self.gate_kernel.is_none() && rows >= 1024
+    }
     fn branch_attention(
         &mut self,
         y: u64,
@@ -951,7 +958,13 @@ impl Cuda {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let name = if matches!(gate, Some((_, true))) {
+        let name = if gate.is_some() && self.head_layout(rows) {
+            if matches!(gate, Some((_, true))) {
+                "head_packed_matrix_k8"
+            } else {
+                "head_matrix_k8"
+            }
+        } else if matches!(gate, Some((_, true))) {
             "packed_matrix_k8"
         } else if gate.is_some() {
             self.gate_kernel
@@ -1056,6 +1069,11 @@ impl Cuda {
                 block_dim: (256, 1, 1),
                 shared_mem_bytes: 0,
             };
+            let head_keys = if op.batch == 1 && self.head_layout(rows) {
+                keys[0]
+            } else {
+                0
+            };
             measure!(self, "qkv_pack", Call::Kernel, unsafe {
                 self.stream
                     .launch_builder(&self.f["qkv_pack"])
@@ -1072,6 +1090,7 @@ impl Cuda {
                     .arg(&(op.start as f32))
                     .arg(&((op.max_keys * D / 2) as u32))
                     .arg(&spans)
+                    .arg(&head_keys)
                     .launch(cfg)?;
             });
             if op.batch == 1 {

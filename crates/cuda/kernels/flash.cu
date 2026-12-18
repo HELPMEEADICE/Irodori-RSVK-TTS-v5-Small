@@ -60,10 +60,16 @@ struct ContextSpans {
     struct Span { const float2 *key, *value; unsigned long long pairs; };
     Span branch[3][5];
 };
+// The contiguous layout uses the logical key count of this branch,
+// not the maximum capacity of the scratch allocation.
+__device__ __forceinline__ int kv_index(int i,int kv_pairs,int head_keys) {
+    if(!head_keys) return blockIdx.z*kv_pairs+i;
+    return ((i/32%20)*head_keys+i/640)*32+i%32;
+}
 extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
         const ushort2 *src_q,const ushort2 *src_k,const unsigned *src_v,
         const float2 *qw,const float2 *kw,int length,float theta,float start,int kv_pairs,
-        const __grid_constant__ ContextSpans ctx) {
+        const __grid_constant__ ContextSpans ctx,int head_keys) {
     // length is a whole number of heads (one full warp per 64 channels).
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=length) {
@@ -73,7 +79,7 @@ extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
             const auto &span=ctx.branch[blockIdx.z][t];
             int n=(int)span.pairs;
             if(j<n) {
-                int dst=blockIdx.z*kv_pairs+i;
+                int dst=kv_index(i,kv_pairs,head_keys);
                 float2 a=span.key[j], b=span.value[j];
                 k[dst]=pair_bits<false>(a.x,a.y);
                 v[dst]=pair_bits<false>(b.x,b.y);
@@ -85,7 +91,7 @@ extern "C" __global__ void qkv_pack(unsigned *q,unsigned *k,unsigned *v,
     }
     // RoPE restarts at the same position for each CFG branch. Keep i local
     // and offset only the storage, leaving space after K/V for context.
-    int src=blockIdx.z*length+i, dst=blockIdx.z*kv_pairs+i;
+    int src=blockIdx.z*length+i, dst=kv_index(i,kv_pairs,head_keys);
     float2 a=qkv_norm(src_q[src],qw[i%640]), b=qkv_norm(src_k[src],kw[i%640]);
     if(i/32%20<10) {
         float angle=(start+i/640)*powf(theta,-(i%32)/32.f);
@@ -120,7 +126,15 @@ __device__ __forceinline__ void mma8(float *d,const unsigned *a,unsigned b0,unsi
             : "r"(a[2*i]),"r"(a[2*i+1]),"r"(i ? b1 : b0));
 }
 
-__device__ __forceinline__ void copy_tile(unsigned tile[64][36],
+// A 32-word row uses XOR swizzling instead of padding. Each 8-row
+// ldmatrix fragment then has its eight chunks in different bank groups.
+template<int Width>
+__device__ __forceinline__ unsigned *chunk(unsigned tile[][Width], int row, int word) {
+    return &tile[row][Width==32 ? word^((row&7)*4) : word];
+}
+
+template<int Width>
+__device__ __forceinline__ void copy_tile(unsigned tile[64][Width],
         const unsigned short *src,int stride,int start,int keys) {
     // Eight lanes copy one aligned 128-byte row. Out-of-bounds lanes
     // use a valid pointer and a zero source size to zero-fill the tail.
@@ -128,7 +142,7 @@ __device__ __forceinline__ void copy_tile(unsigned tile[64][36],
     for(int t=0;t<64;t+=16) {
         int r=t+threadIdx.x/8, col=threadIdx.x%8;
         bool valid=start+r<keys;
-        unsigned shared=(unsigned)__cvta_generic_to_shared(&tile[r][4*col]);
+        unsigned shared=(unsigned)__cvta_generic_to_shared(chunk(tile,r,4*col));
         const unsigned short *p=src+(valid ? (start+r)*stride+8*col : 0);
         asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;"
                      :: "r"(shared),"l"(p),"r"(valid ? 16:0) : "memory");
@@ -164,7 +178,7 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
-         bool Matrix=false,typename Input,typename Output>
+         bool Matrix=false,bool Pipeline=false,typename Input,typename Output>
 __device__ __forceinline__ void flash(
     Output *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
@@ -172,7 +186,9 @@ __device__ __forceinline__ void flash(
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
     int first=blockIdx.x*64+(threadIdx.x/32)*16;
     int head=blockIdx.y, stride=heads*64;
-    q+=head*64; k+=head*64; v+=head*64; y+=head*64;
+    int ks=Pipeline?64:stride;
+    int offset=Pipeline?head*keys*64:head*64;
+    q+=head*64; k+=offset; v+=offset; y+=head*64;
     unsigned Q[4][4];
     #pragma unroll
     for(int i=0;i<4;i++){
@@ -185,21 +201,36 @@ __device__ __forceinline__ void flash(
     float acc[8][4]={}, den[2]={};
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
     // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
-    __shared__ __align__(16) unsigned K[64][36], V[64][36];
+    constexpr int width=Pipeline?32:36;
+    __shared__ __align__(16) unsigned tiles[Pipeline?3:2][64][width];
+    auto K=tiles[0], V=tiles[1], spare=tiles[Pipeline?2:0];
     __shared__ unsigned valid[64];
     const float log2e=1.4426950408889634f;
     static_assert(!Prefetch || sizeof(Input)==2, "prefetch requires packed inputs");
     static_assert(!(Prefetch && Masked), "prefetch requires contiguous key rows");
     static_assert(!Matrix || K8, "matrix loads require K8 MMA");
+    static_assert(!Pipeline || (Matrix && Prefetch), "pipeline requires packed matrix loads");
     if(Prefetch) {
-        copy_tile(K,(const unsigned short*)k,stride,0,keys);
+        copy_tile(K,(const unsigned short*)k,ks,0,keys);
         asm volatile("cp.async.commit_group;" ::: "memory");
+        if(Pipeline) {
+            copy_tile(V,(const unsigned short*)v,ks,0,keys);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
     }
     for(int start=0;start<keys;start+=64) {
-        __syncthreads();
-        if(Prefetch) {
+        if(!Pipeline) __syncthreads();
+        if(Pipeline) {
+            // Previous PV finished reading spare. K is now resident,
+            // V is in flight. Keep empty groups for the final iteration.
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            __syncthreads();
+            if(start+64<keys)
+                copy_tile(spare,(const unsigned short*)k,ks,start+64,keys);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if(Prefetch) {
             // Retire this tile's K. V can still be arriving during QK.
-            copy_tile(V,(const unsigned short*)v,stride,start,keys);
+            copy_tile(V,(const unsigned short*)v,ks,start,keys);
             asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
         } else {
             #pragma unroll
@@ -212,7 +243,7 @@ __device__ __forceinline__ void flash(
                 V[r][lane]=real?load_pair<HalfPV>(v+i):0;
             }
         }
-        __syncthreads();
+        if(!Pipeline) __syncthreads();
         float logits[8][4]={};
         #pragma unroll
         for(int i=0;i<4;i++){
@@ -220,7 +251,7 @@ __device__ __forceinline__ void flash(
                 #pragma unroll
                 for(int j=0;j<8;j+=2) {
                     unsigned b[4];
-                    load_k8_tiles<false>(b,&K[(j+lane/16)*8+lane%8][i*8+(lane/8%2)*4]);
+                    load_k8_tiles<false>(b,chunk(K,(j+lane/16)*8+lane%8,i*8+(lane/8%2)*4));
                     mma8(logits[j],Q[i],b[0],b[1]);
                     mma8(logits[j+1],Q[i],b[2],b[3]);
                 }
@@ -233,11 +264,11 @@ __device__ __forceinline__ void flash(
                 else mma<HalfQK>(logits[j],Q[i],b0,b1);
             }
         }
-        if(Prefetch) {
+        if(Prefetch && !Pipeline) {
             // All four warps must finish reading K before reusing it.
             __syncthreads();
             if(start+64<keys) {
-                copy_tile(K,(const unsigned short*)k,stride,start+64,keys);
+                copy_tile(K,(const unsigned short*)k,ks,start+64,keys);
                 asm volatile("cp.async.commit_group;" ::: "memory");
             }
         }
@@ -288,7 +319,15 @@ __device__ __forceinline__ void flash(
                 }
             }
         }
-        if(Prefetch) {
+        if(Pipeline) {
+            // V is resident. All warps have consumed K, so the next V
+            // can reuse its slot while the current PV executes.
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+            __syncthreads();
+            if(start+64<keys)
+                copy_tile(K,(const unsigned short*)v,ks,start+64,keys);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if(Prefetch) {
             // Retire V before PV. Only the next block's K may be pending.
             if(start+64<keys) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -306,7 +345,7 @@ __device__ __forceinline__ void flash(
                 #pragma unroll
                 for(int j=0;j<8;j+=2) {
                     unsigned b[4];
-                    load_k8_tiles<true>(b,&V[depth*16+lane%16][(j+lane/16)*4]);
+                    load_k8_tiles<true>(b,chunk(V,depth*16+lane%16,(j+lane/16)*4));
                     mma8(acc[j],P,b[0],b[1]);
                     mma8(acc[j+1],P,b[2],b[3]);
                 }
@@ -322,6 +361,12 @@ __device__ __forceinline__ void flash(
                 if(K8) mma8(acc[j],P,b0,b1);
                 else mma<HalfPV>(acc[j],P,b0,b1);
             }
+        }
+        if(Pipeline) {
+            auto old=V;
+            V=K;
+            K=spare;
+            spare=old;
         }
     }
     #pragma unroll
@@ -407,6 +452,16 @@ extern "C" __global__ void __launch_bounds__(128) packed_matrix_k8(unsigned shor
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) head_matrix_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) head_packed_matrix_k8(unsigned short *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 extern "C" __global__ void __launch_bounds__(128) cfg_matrix_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
