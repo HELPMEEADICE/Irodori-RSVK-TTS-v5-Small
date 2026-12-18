@@ -145,3 +145,7 @@ RTX 5080 Laptop，BF16、40 步、48 kHz。分块方阵与门控在 1、2、3 �
 ## RF15 CUDA 图融合（960a19a）
 
 RTX 5080 Laptop，BF16，40 步，48 kHz，带参考。3 秒图内矩阵乘与归约约占 83%，60 秒以矩阵乘和注意力为主。保持原有 GEMM 调度，复用可安全覆盖的投影与注意力缓冲区。长句图节点减少 2172 个，端到端中位数从 1688.72 降至 1658.52 ms，降低 1.79%。1–5 秒差异均不足 1 ms。13 组生产双哈希、8 份 WAV、逐层、20 组接缝及 21 组回收对照通过。详见[图内复测](PROFILING.md)、[筛选](OPTIMIZATION.md)、[正式计时](PERFORMANCE.md)和[验证](NUMERICAL_VALIDATION.md)。
+
+## RF16 SM120 BF16 GEMM 与 K8 注意力（5a1a2a0）
+
+RTX 5080 Laptop，BF16，40 步，48 kHz。50 和 150 行的零工作区投影使带参考 2 秒请求中位耗时从 96.32 降到 92.09 ms，降低 4.40%。60 秒 long 用同一程序切换按头键值和三缓冲，耗时降低 0.41%，差异小于轮间波动。其余短句变化小于 1 ms。13 组生产双哈希、8 份 WAV、同噪声逐层、20 组接缝和 21 组回收对照均通过。详见[调度开关](ARCHITECTURE.md)、[筛选](OPTIMIZATION.md)、[图内诊断](PROFILING.md)、[交替计时](PERFORMANCE.md)和[数值验收](NUMERICAL_VALIDATION.md)。
