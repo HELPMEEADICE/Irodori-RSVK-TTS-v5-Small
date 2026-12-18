@@ -7,6 +7,25 @@ fn same(a: DescriptorBufferInfo, b: DescriptorBufferInfo) -> bool {
     a.buffer == b.buffer && a.offset == b.offset
 }
 impl Node {
+    fn pack_adaln(&mut self, pack: &Node) -> bool {
+        let rows = self.grid.constants[0];
+        if self.grid.shader != crate::dispatch::ADALN
+            || self.grid.constants[10] != 0
+            || pack.grid.shader != crate::dispatch::PACK_ROWS
+            || pack.grid.constants[0] != rows
+            || !same(self.buffers[0], pack.buffers[1])
+            || self.buffers.iter().any(|&v| same(v, pack.buffers[0]))
+        {
+            return false;
+        }
+        // Keep the observable FP32 result. Extend the launch to zero-fill
+        // the last 32-row tile, exactly as PACK_ROWS would do.
+        self.grid.groups[0] = rows.div_ceil(32) * 8;
+        self.grid.constants[10] = 1;
+        self.buffers[3] = pack.buffers[0];
+        true
+    }
+
     fn rounds(&self) -> bool {
         let p = self.grid.constants;
         self.grid.shader == 0 && p[0] == 0 && p[3] == 11
@@ -81,7 +100,7 @@ pub(super) fn critical(nodes: &[Node], ranges: bool) -> usize {
 // Use binding 3 as a second output to preserve it and remove a dispatch/read.
 pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
     let mut iter = nodes.into_iter().peekable();
-    let mut result = Vec::with_capacity(iter.len());
+    let mut result = Vec::<Node>::with_capacity(iter.len());
     // Within this command buffer Q/K/V and gate can share an input pack.
     // Never carry contents across replays, or past any write to either
     // allocation. MLP_GATE, for example, reuses the same scratch buffer.
@@ -106,6 +125,9 @@ pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
                 continue;
             }
             pack = Some((dst, src, layout));
+            if result.last_mut().is_some_and(|prev| prev.pack_adaln(&node)) {
+                continue;
+            }
         } else if pack.is_some_and(|(a, b, _)| node.writes(a) || node.writes(b)) {
             pack = None;
         }
@@ -175,6 +197,37 @@ mod tests {
         .unwrap();
         Node { grid, buffers }
     }
+    #[test]
+    fn adaln_packs_full_tiles_and_reuses_the_result() {
+        let adaln = |rows| {
+            let mut n = map(2, 1, 2);
+            n.grid.shader = crate::dispatch::ADALN;
+            n.grid.constants[0] = rows;
+            n
+        };
+        let pack = |dst, src, rows| {
+            let mut n = map(dst, src, 2);
+            n.grid.shader = crate::dispatch::PACK_ROWS;
+            n.grid.constants[0] = rows;
+            n
+        };
+        for (rows, groups) in [(25, 8), (32, 8), (33, 16), (4500, 1128)] {
+            let graph = fuse(vec![
+                adaln(rows),
+                pack(3, 2, rows),
+                map(4, 3, 2),
+                pack(3, 2, rows),
+            ]);
+            assert_eq!(graph.len(), 2);
+            assert_eq!(graph[0].grid.groups[0], groups);
+            assert!(graph[0].conflicts(&graph[1]));
+            assert!(graph[0].conflicts(&map(5, 2, 2)));
+        }
+        for next in [pack(1, 2, 32), pack(3, 1, 32), pack(3, 2, 33)] {
+            assert_eq!(fuse(vec![adaln(32), next]).len(), 2);
+        }
+    }
+
     #[test]
     fn pack_reuse_observes_aliases_and_rows() {
         let pack = |rows| {

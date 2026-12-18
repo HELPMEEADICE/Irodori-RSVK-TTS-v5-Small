@@ -3,6 +3,71 @@ use iro_gpu::{Backend, Op};
 
 #[test]
 #[ignore = "requires a scheduled BF16 Vulkan GPU"]
+fn adaln_projection_replay() -> Result<()> {
+    let mut g = iro_vulkan::open(0)?;
+    g.set_bf16(true);
+    if !g.prefer_packed_adaln() {
+        eprintln!("skip adaln_projection_replay: requires compatible BF16 RF hardware");
+        return Ok(());
+    }
+    const D: usize = 1280;
+    let table = g.alloc(72 * D * 4)?;
+    let tmp = g.alloc(D * D * 4)?;
+    let weights = g.alloc(D * D * 2)?;
+    g.normal(table, 72 * D, 42, 0)?;
+    g.normal(tmp, D * D, 42, 1)?;
+    g.run(Op::Pack { len: D * D }, weights, tmp, 0, 0)?;
+    g.free(tmp)?;
+    for m in [25, 32, 33, 177, 1024, 4500] {
+        let len = m * D;
+        let x = g.alloc(len * 4)?;
+        let normalized = g.alloc(len * 4)?;
+        let projected = g.alloc(len * 4)?;
+        let run = |g: &mut dyn Backend| -> Result<()> {
+            assert!(g.packed_adaln(normalized, x, table, m, 69)?);
+            g.run(
+                Op::Linear {
+                    m,
+                    n: D,
+                    k: D,
+                    bf16: true,
+                },
+                projected,
+                normalized,
+                weights,
+                0,
+            )
+        };
+        g.normal(x, len, 43, 0)?;
+        g.graph_begin();
+        run(g.as_mut())?;
+        g.graph_end()?;
+        g.normal(x, len, 43, 1)?;
+        assert!(g.graph_replay()?);
+        let read = |g: &mut dyn Backend| -> Result<Vec<u32>> {
+            let mut values = vec![0u32; 2 * len];
+            g.download(normalized, bytemuck::cast_slice_mut(&mut values[..len]))?;
+            g.download(projected, bytemuck::cast_slice_mut(&mut values[len..]))?;
+            Ok(values)
+        };
+        let replay = read(g.as_mut())?;
+        run(g.as_mut())?;
+        let expected = read(g.as_mut())?;
+        ensure!(
+            replay == expected,
+            "AdaLN or projection mismatch for {m} rows"
+        );
+        for id in [x, normalized, projected] {
+            g.free(id)?;
+        }
+    }
+    g.free(weights)?;
+    g.free(table)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a scheduled BF16 Vulkan GPU"]
 fn packed_adaln() -> Result<()> {
     let mut g = iro_vulkan::open(0)?;
     g.set_bf16(true);
