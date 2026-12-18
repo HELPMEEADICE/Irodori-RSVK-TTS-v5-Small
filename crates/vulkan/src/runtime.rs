@@ -1,9 +1,9 @@
 use super::{
     device::{Adapter, Instance},
     dispatch::{
-        Grid, ADALN, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT, ELEMENT,
-        FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64, PACK_ROWS,
-        PREFIX, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
+        Grid, ADALN, ADALN_PACK, ATTN_GATE, ATTN_INPUT, ATTN_NORM, ATTN_PROJ, CONV96, EFFICIENT,
+        ELEMENT, FMA_MLP, JOINT, LAYER768, MASKED, MLP_DOWN, MLP_GATE, MONO, NORM, NORM64,
+        PACK_ROWS, PREFIX, PROJECTION, RES1, RES7, RMS1280, SHADERS, SHUFFLE, UP96,
     },
     memory::{Arena, Buffer, STAGE},
 };
@@ -443,7 +443,7 @@ impl Vulkan {
                 || (i == LAYER768 && (!self.adapter.shuffle || !welford))
                 || (i == RMS1280 && (!self.adapter.shuffle || !rms))
                 || (i == UP96 && (!self.reference_rf || !option("IRO_VULKAN_UP96", true)))
-                || (i == ADALN
+                || (matches!(i, ADALN | ADALN_PACK)
                     && (!self.reference_rf
                         || self.pipelines[RMS1280] == vk::Pipeline::null()
                         || !option("IRO_VULKAN_ADALN", true)))
@@ -529,6 +529,7 @@ impl Vulkan {
                             | EFFICIENT
                             | JOINT
                             | ADALN
+                            | ADALN_PACK
                             | UP96
                             | MASKED
                             | ENCODER_K16
@@ -561,9 +562,10 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         ATTN_XE | RF_K8 | MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1
-                        | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN | UP96
-                        | MASKED | SHORT_PROJ | SHORT_GATE | SHORT_DOWN | PREFIX | ATTN_INPUT
-                        | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {}
+                        | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN
+                        | ADALN_PACK | UP96 | MASKED | SHORT_PROJ | SHORT_GATE | SHORT_DOWN
+                        | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {
+                        }
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());

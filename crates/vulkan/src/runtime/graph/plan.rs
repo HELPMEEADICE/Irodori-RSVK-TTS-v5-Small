@@ -22,7 +22,8 @@ impl Node {
         }
         // Keep the observable FP32 result. Extend the launch to zero-fill
         // the last 32-row tile, exactly as PACK_ROWS would do.
-        self.grid.groups[0] = rows.div_ceil(32) * 8;
+        self.grid.shader = crate::dispatch::ADALN_PACK;
+        self.grid.groups[0] = 8;
         self.grid.constants[10] = 1;
         self.buffers[3] = pack.buffers[0];
         true
@@ -100,7 +101,7 @@ pub(super) fn critical(nodes: &[Node], ranges: bool) -> usize {
 
 // During replay the plain output is still observable through the backend API.
 // Use binding 3 as a second output to preserve it and remove a dispatch/read.
-pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
+pub(super) fn fuse_with_pack(nodes: Vec<Node>, pack_enabled: bool) -> Vec<Node> {
     let mut iter = nodes.into_iter().peekable();
     let mut result = Vec::<Node>::with_capacity(iter.len());
     // Within this command buffer Q/K/V and gate can share an input pack.
@@ -127,7 +128,7 @@ pub(super) fn fuse(nodes: Vec<Node>) -> Vec<Node> {
                 continue;
             }
             pack = Some((dst, src, layout));
-            if result.last_mut().is_some_and(|prev| prev.pack_adaln(&node)) {
+            if pack_enabled && result.last_mut().is_some_and(|prev| prev.pack_adaln(&node)) {
                 continue;
             }
         } else if pack.is_some_and(|(a, b, _)| node.writes(a) || node.writes(b)) {
@@ -181,6 +182,9 @@ pub(super) fn schedule(nodes: Vec<Node>) -> Vec<Node> {
 
 #[cfg(test)]
 mod tests {
+    fn fuse(nodes: Vec<Node>) -> Vec<Node> {
+        fuse_with_pack(nodes, true)
+    }
     use super::*;
     use crate::dispatch::Grid;
     use iro_gpu::Op;
@@ -225,6 +229,10 @@ mod tests {
             assert!(graph[0].conflicts(&graph[1]));
             assert!(graph[0].conflicts(&map(5, 2, 2)));
         }
+        assert_eq!(
+            fuse_with_pack(vec![adaln(25), pack(3, 2, 25)], false).len(),
+            2
+        );
         for rows in [33, 75, 4500] {
             assert_eq!(fuse(vec![adaln(rows), pack(3, 2, rows)]).len(), 2);
         }

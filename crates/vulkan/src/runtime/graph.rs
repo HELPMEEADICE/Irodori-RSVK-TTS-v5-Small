@@ -33,7 +33,14 @@ impl Replay {
         let dev = &engine.dev;
         let original = nodes.len();
         let optimize = std::env::var_os("IRO_VULKAN_NO_FUSION").is_none();
-        let nodes = if optimize { plan::fuse(nodes) } else { nodes };
+        let nodes = if optimize {
+            plan::fuse_with_pack(
+                nodes,
+                engine.pipelines[crate::dispatch::ADALN_PACK] != vk::Pipeline::null(),
+            )
+        } else {
+            nodes
+        };
         let nodes = if optimize && std::env::var("IRO_VULKAN_GRAPH_LEVELS").as_deref() == Ok("1") {
             plan::schedule(nodes)
         } else {

@@ -8,7 +8,9 @@ layout(local_size_x=128) in;
 layout(set=0,binding=0,std430) writeonly buffer Out { vec4 y[]; };
 layout(set=0,binding=1,std430) readonly buffer A { vec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer Table { vec4 table[]; };
+#ifdef PACK_ADALN
 layout(set=0,binding=3,std430) writeonly buffer Packed { uvec2 pairs[]; };
+#endif
 layout(push_constant) uniform Params { uint p[12]; };
 
 vec4 rounded(vec4 x) {
@@ -18,14 +20,17 @@ vec4 rounded(vec4 x) {
 }
 void main() {
     uint row=gl_WorkGroupID.x*4+gl_SubgroupID;
-    uint lane=gl_SubgroupInvocationID;
+#ifdef PACK_ADALN
     if(row>=p[0]) {
-        if(p[10]!=0u) {
-            [[unroll]] for(uint i=0;i<10;i++)
-                pairs[row*320+32*i+lane]=uvec2(0u);
-        }
+        uint lane=gl_SubgroupInvocationID;
+        [[unroll]] for(uint i=0;i<10;i++)
+            pairs[row*320+32*i+lane]=uvec2(0u);
         return;
     }
+#else
+    if(row>=p[0]) return;
+#endif
+    uint lane=gl_SubgroupInvocationID;
     vec4 x[10];
     precise vec4 ss=vec4(0.);
     [[unroll]] for(uint i=0;i<10;i++) {
@@ -40,12 +45,13 @@ void main() {
     [[unroll]] for(uint i=0;i<10;i++) {
         uint col=32*i+lane, j=p[2]*320+col;
         precise vec4 v=(x[i]*inv)*table[j+320]+table[j];
+#ifdef PACK_ADALN
         vec4 result=rounded(v);
         y[row*320+col]=result;
-        if(p[10]!=0u) {
-            // BF16 rounding and NaN canonicalization already happened above.
-            uvec4 bits=floatBitsToUint(result);
-            pairs[row*320+col]=(bits.xz>>16)|bits.yw;
-        }
+        uvec4 bits=floatBitsToUint(result);
+        pairs[row*320+col]=(bits.xz>>16)|bits.yw;
+#else
+        y[row*320+col]=rounded(v);
+#endif
     }
 }

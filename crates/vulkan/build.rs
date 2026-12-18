@@ -22,6 +22,15 @@ fn main() {
             || path.ends_with("attn_proj.comp")
             || path.ends_with("attention_mma.comp");
         let api = if mma { "vulkan1.2" } else { "vulkan1.1" };
+        if path.ends_with("adaln.comp") {
+            let status = Command::new(&compiler)
+                .args(["-V", "--target-env", api, "-DPACK_ADALN=1", "-o"])
+                .arg(out.join("adaln_pack.spv"))
+                .arg(&path)
+                .status()
+                .expect("unable to compile packed AdaLN");
+            assert!(status.success(), "packed AdaLN compilation failed");
+        }
         let status = Command::new(&compiler)
             .args(["-V", "--target-env", api, "-o"])
             .arg(&dest)
