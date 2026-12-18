@@ -61,31 +61,34 @@ extern "C" __global__ void __launch_bounds__(128) up_swiglu(
         ws.copy(stages[s].w,s*32);
         asm volatile("cp.async.commit_group;" ::: "memory");
     }
+
+    unsigned aa[4][4],bb[4][4],a1[4][4],b1[4][4];
+    asm volatile("cp.async.wait_group 1;" ::: "memory");
+    __syncthreads();
+    up_load(aa,stages[0].x,wm,0);
+    up_load(bb,stages[0].w,wn,0);
     #pragma unroll 1
     for(int s=0;s<40;s++) {
-        asm volatile("cp.async.wait_group 1;" ::: "memory");
-        __syncthreads();
         UpStage &cur=stages[s%3], &next=stages[(s+2)%3];
-        // Slot s-1 has been consumed by all warps. Empty groups at
-        // the end keep wait_group 1 valid through the final stage.
+        if(s<38) xs.copy(next.x,(s+2)*32);
+        up_load(a1,cur.x,wm,1);
+        up_load(b1,cur.w,wn,1);
         #pragma unroll
-        for(int h=0;h<2;h++) {
-            unsigned a[4][4], b[4][4];
-            up_load(a,cur.x,wm,h);
-            up_load(b,cur.w,wn,h);
-            if(s<38) {
-                if(h==0) xs.copy(next.x,(s+2)*32);
-                else ws.copy(next.w,(s+2)*32);
-            }
-            if(h==1) asm volatile("cp.async.commit_group;" ::: "memory");
+        for(int i=0;i<4;i++) {
             #pragma unroll
-            for(int i=0;i<4;i++) {
-                #pragma unroll
-                for(int j=0;j<8;j++) {
-                    unsigned *v=b[j/2];
-                    mma<false>(acc[i][j],a[i],v[j%2],v[j%2+2]);
-                }
-            }
+            for(int j=0;j<8;j++) mma<false>(acc[i][j],aa[i],bb[j/2][j%2],bb[j/2][j%2+2]);
+        }
+        if(s<38) ws.copy(next.w,(s+2)*32);
+        asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
+        __syncthreads();
+        if(s<39){
+            up_load(aa,stages[(s+1)%3].x,wm,0);
+            up_load(bb,stages[(s+1)%3].w,wn,0);
+        }
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            #pragma unroll
+            for(int j=0;j<8;j++) mma<false>(acc[i][j],a1[i],b1[j/2][j%2],b1[j/2][j%2+2]);
         }
     }
     // Reuse the released staging buffer to coalesce gate I/O.
