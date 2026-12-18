@@ -43,16 +43,18 @@ impl Pool {
     }
     // Destroying a buffer can invalidate an executable graph. Only age out
     // idle allocations at a request boundary, after the preceding readback.
-    fn next_request(&mut self) -> Result<()> {
+    fn next_request(&mut self, duplicate_weights: usize) -> Result<()> {
         const MIB: usize = 1024 * 1024;
         self.request += 1;
-        if self.stats.reserved <= 2304 * MIB || self.request < 3 {
+        // Count both layouts against the hard budget, but keep the same
+        // idle working set when mixed lengths have loaded both copies.
+        if self.stats.reserved <= 2304 * MIB + duplicate_weights || self.request < 3 {
             return Ok(());
         }
         self.idle
             .sort_unstable_by_key(|&(_, n, last)| (std::cmp::Reverse(last), n));
         let mut synced = false;
-        while self.stats.reserved > 2100 * MIB {
+        while self.stats.reserved > 2100 * MIB + duplicate_weights {
             let Some(&(id, n, last)) = self.idle.last() else {
                 break;
             };
@@ -259,7 +261,15 @@ impl Device {
     }
     pub fn age_idle_buffers(&self) -> Result<()> {
         if std::env::var("IRO_POOL_TRIM").map_or_else(|_| self.reference_schedule(), |s| s == "1") {
-            self.pool.borrow_mut().next_request()?;
+            let cache = self.cache.borrow();
+            let duplicates = cache
+                .iter()
+                .filter_map(|(key, t)| {
+                    let name = key.strip_prefix("tile16:")?;
+                    cache.contains_key(name).then(|| t.capacity())
+                })
+                .sum();
+            self.pool.borrow_mut().next_request(duplicates)?;
         }
         Ok(())
     }
