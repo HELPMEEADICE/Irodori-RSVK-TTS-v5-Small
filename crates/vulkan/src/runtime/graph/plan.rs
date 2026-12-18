@@ -9,7 +9,9 @@ fn same(a: DescriptorBufferInfo, b: DescriptorBufferInfo) -> bool {
 impl Node {
     fn pack_adaln(&mut self, pack: &Node) -> bool {
         let rows = self.grid.constants[0];
-        if self.grid.shader != crate::dispatch::ADALN
+        // Limit the fused write to a single 32-row projection tile.
+        if rows > 32
+            || self.grid.shader != crate::dispatch::ADALN
             || self.grid.constants[10] != 0
             || pack.grid.shader != crate::dispatch::PACK_ROWS
             || pack.grid.constants[0] != rows
@@ -211,7 +213,7 @@ mod tests {
             n.grid.constants[0] = rows;
             n
         };
-        for (rows, groups) in [(25, 8), (32, 8), (33, 16), (4500, 1128)] {
+        for (rows, groups) in [(25, 8), (32, 8)] {
             let graph = fuse(vec![
                 adaln(rows),
                 pack(3, 2, rows),
@@ -222,6 +224,9 @@ mod tests {
             assert_eq!(graph[0].grid.groups[0], groups);
             assert!(graph[0].conflicts(&graph[1]));
             assert!(graph[0].conflicts(&map(5, 2, 2)));
+        }
+        for rows in [33, 75, 4500] {
+            assert_eq!(fuse(vec![adaln(rows), pack(3, 2, rows)]).len(), 2);
         }
         for next in [pack(1, 2, 32), pack(3, 1, 32), pack(3, 2, 33)] {
             assert_eq!(fuse(vec![adaln(32), next]).len(), 2);
