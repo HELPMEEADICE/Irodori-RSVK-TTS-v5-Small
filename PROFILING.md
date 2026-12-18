@@ -261,3 +261,10 @@ Nsight Systems 使用 --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-tr
 | pack16 / expand_bf16 | 1659 / 2221 | 1443 / 925 |
 
 三类 CUTLASS BF16 TensorOp 主投影仍分别调用 1536、432、1140 次，另有 444 次 nvjet_sm120_tst_mma。此次减少了大矩阵投影间的格式转换和逐元素读写。新图中耗时居前的仍是 BF16 矩阵乘与 matrix_k8。不能用两次冷追踪的单核累计时间推断稳态加速比。
+
+## 采样图融合的调度计数（81104c6）
+
+RTX 5080 Laptop，驱动 621.47，3 秒带参考，外部噪声，40 步，48 kHz，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off。8b1d249 和 81104c6 各跑一次冷请求。下列诊断与生产计时独立。
+
+- CUDA 使用 IRO_CUDA_EVENTS=shapes。两版均录图 2 次、回放 37 次，内核启动从 29305 降到 28861，每次回放少 12 次。BLAS 调用均为 10249，工作区均为 64 MiB，设备间复制次数和字节数不变。
+- Vulkan 使用 IRO_VULKAN_GRAPH_STATS=1。423 个操作的图从 354 降到 330 次调度，内部屏障从 339 降到 315。333 个操作的图从 258 降到 234 次调度，内部屏障从 234 降到 210。两张图各减少 24 次管线切换。
