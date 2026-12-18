@@ -33,11 +33,24 @@ KERNEL pack16(unsigned short *y, const float *x, int length,int fp16) {
 __device__ __forceinline__ float round_mixed(int fp16,float x) {
     return unpack_value(pack_value(x,fp16),fp16);
 }
-__device__ __forceinline__ unsigned short swiglu_component(unsigned short gate,unsigned short up) {
+__device__ __forceinline__ unsigned short silu_bits(unsigned short gate) {
     float v=unpack_value(gate,0);
-    float act=round_mixed(0,v/(1.f+expf(-v)));
-    return to_bf(act*unpack_value(up,0));
+    return to_bf(v/(1.f+expf(-v)));
 }
+__device__ __forceinline__ unsigned short swiglu_component(unsigned short gate,unsigned short up) {
+    return to_bf(unpack_value(silu_bits(gate),0)*unpack_value(up,0));
+}
+#if __CUDA_ARCH__ >= 800
+// Evaluate the same SiLU once per possible BF16 input on this GPU.
+KERNEL init_silu(unsigned short *lut) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    lut[i]=silu_bits(i);
+}
+__device__ __forceinline__ unsigned short silu_product(const unsigned short *lut,
+        unsigned short gate,unsigned short up) {
+    return to_bf(unpack_value(lut[gate],0)*unpack_value(up,0));
+}
+#endif
 // A thread reads and rewrites exactly one vector of the gate matrix.
 // Preserve the independent round after SiLU and after multiplication.
 KERNEL packed_swiglu(ushort4 *gate,const ushort4 *up,int length) {

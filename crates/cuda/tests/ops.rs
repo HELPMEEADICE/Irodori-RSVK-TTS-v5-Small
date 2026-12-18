@@ -478,7 +478,11 @@ fn nvrtc_build() -> Result<()> {
         concat!(
             include_str!("../kernels/ops.cu"),
             "\n",
-            include_str!("../kernels/flash.cu")
+            include_str!("../kernels/flash.cu"),
+            "\n",
+            include_str!("../kernels/dual.cu"),
+            "\n",
+            include_str!("../kernels/up.cu")
         ),
         CompileOptions {
             arch: Some("compute_80"),

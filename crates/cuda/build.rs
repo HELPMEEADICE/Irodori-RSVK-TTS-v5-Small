@@ -10,6 +10,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=IRO_CUDA_EMBED_SM120");
     println!("cargo:rerun-if-changed=kernels/ops.cu");
     println!("cargo:rerun-if-changed=kernels/flash.cu");
+    println!("cargo:rerun-if-changed=kernels/dual.cu");
+    println!("cargo:rerun-if-changed=kernels/up.cu");
     if env::var("IRO_CUDA_EMBED_PTX").as_deref() != Ok("1") {
         return;
     }
@@ -19,7 +21,11 @@ fn main() {
             concat!(
                 include_str!("kernels/ops.cu"),
                 "\n",
-                include_str!("kernels/flash.cu")
+                include_str!("kernels/flash.cu"),
+                "\n",
+                include_str!("kernels/dual.cu"),
+                "\n",
+                include_str!("kernels/up.cu")
             ),
             CompileOptions {
                 arch: Some(arch),

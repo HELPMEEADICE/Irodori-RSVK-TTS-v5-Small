@@ -124,7 +124,11 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         concat!(
             include_str!("../kernels/ops.cu"),
             "\n",
-            include_str!("../kernels/flash.cu")
+            include_str!("../kernels/flash.cu"),
+            "\n",
+            include_str!("../kernels/dual.cu"),
+            "\n",
+            include_str!("../kernels/up.cu")
         ),
         nvrtc::CompileOptions {
             name: Some("ops.cu".into()),
@@ -203,6 +207,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "prefetch_k8",
             "matrix_k8",
             "packed_matrix_k8",
+            "init_silu",
+            "dual_swiglu",
+            "up_swiglu",
             "head_matrix_k8",
             "head_packed_matrix_k8",
         ] {
@@ -242,6 +249,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mem: vec![None],
         free: Vec::new(),
         scratch: None,
+        silu: None,
+        fused_swiglu: sm120
+            && reference
+            && std::env::var("IRO_CUDA_FUSED_SWIGLU").as_deref() != Ok("0"),
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
@@ -700,6 +711,8 @@ struct Cuda {
     mem: Vec<Option<CudaSlice<u8>>>,
     free: Vec<Id>,
     scratch: Option<CudaSlice<u8>>,
+    silu: Option<CudaSlice<u16>>,
+    fused_swiglu: bool,
     // Only one cached projection input. No extra storage. Invalidate before
     // writing its source ID, reusing scratch, or changing graph execution.
     packed: Option<(Id, usize)>,
@@ -1143,6 +1156,33 @@ impl Cuda {
         }
         Ok(())
     }
+    // The eager pass runs before capture and owns this immutable table
+    // until after all graphs on the backend have been released.
+    fn silu_table(&mut self) -> Result<Option<u64>> {
+        if self.silu.is_none() {
+            let Ok(mut table) = (unsafe { self.stream.alloc::<u16>(65536) }) else {
+                self.fused_swiglu = false;
+                return Ok(None);
+            };
+            let cfg = LaunchConfig {
+                grid_dim: (256, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                self.stream
+                    .launch_builder(&self.f["init_silu"])
+                    .arg(&mut table)
+                    .launch(cfg)?;
+            }
+            if let Some(p) = &mut self.profile {
+                p.allocations += 1;
+                p.workspace += 131072;
+            }
+            self.silu = Some(table);
+        }
+        Ok(self.silu.as_ref().map(|t| t.device_ptr(&self.stream).0))
+    }
     fn run_mlp(
         &mut self,
         op: PackedMlp,
@@ -1184,26 +1224,46 @@ impl Cuda {
         if ada.is_none() {
             launch!(self, "pack16", len, y, input, len as u32, 0u32);
         }
-        for (n, k, w, src, dst) in [(H, D, w1, y, gate), (H, D, w3, y, up), (D, H, w2, gate, up)] {
-            if n == D {
-                launch!(
-                    self,
-                    "packed_swiglu",
-                    hidden / 4,
-                    gate,
-                    up,
-                    (hidden / 4) as u32
-                );
+        let table = if self.fused_swiglu && matches!(rows, 1500 | 4500) {
+            self.silu_table()?
+        } else {
+            None
+        };
+        if let Some(lut) = table {
+            let dual = rows == 1500;
+            let name = if dual { "dual_swiglu" } else { "up_swiglu" };
+            let tile = if dual { 64 } else { 128 };
+            if !dual {
+                self.packed_projection("gemm_up", [rows, H, D], w1, y, gate, work)?;
             }
-            self.packed_projection(
-                if n == D { "gemm_down" } else { "gemm_up" },
-                [rows, n, k],
-                w,
-                src,
-                dst,
-                work,
-            )?;
+            let cfg = LaunchConfig {
+                grid_dim: (H.div_ceil(tile) as u32, rows.div_ceil(128) as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // The partial fusion reads and replaces gate. The full fusion
+            // writes the same BF16 layout without materializing either GEMM.
+            measure!(self, name, Call::Kernel, unsafe {
+                let mut call = self.stream.launch_builder(&self.f[name]);
+                call.arg(&gate).arg(&y);
+                if dual {
+                    call.arg(&w1);
+                }
+                call.arg(&w3).arg(&(rows as u32)).arg(&lut).launch(cfg)?;
+            });
+        } else {
+            self.packed_projection("gemm_up", [rows, H, D], w1, y, gate, work)?;
+            self.packed_projection("gemm_up", [rows, H, D], w3, y, up, work)?;
+            launch!(
+                self,
+                "packed_swiglu",
+                hidden / 4,
+                gate,
+                up,
+                (hidden / 4) as u32
+            );
         }
+        self.packed_projection("gemm_down", [rows, D, H], w2, gate, up, work)?;
         if let Some(r) = residual {
             let dst = self.fp(r.out, len)?;
             let x = self.fp(r.x, len)?;
@@ -1559,7 +1619,8 @@ impl Cuda {
             self.scratch = Some(unsafe { self.stream.alloc(bytes.next_power_of_two())? });
             if let Some(p) = &mut self.profile {
                 p.allocations += 1;
-                p.workspace = bytes.next_power_of_two();
+                p.workspace =
+                    bytes.next_power_of_two() + self.silu.as_ref().map_or(0, |t| t.len() * 2);
             }
         }
         Ok(self.scratch.as_ref().unwrap().device_ptr(&self.stream).0)
