@@ -164,9 +164,9 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
-         bool Matrix=false,typename Input>
+         bool Matrix=false,typename Input,typename Output>
 __device__ __forceinline__ void flash(
-    float *y,const Input *q,const Input *k,const Input *v,
+    Output *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
@@ -350,7 +350,9 @@ __device__ __forceinline__ void flash(
                         value.y=round_mixed(0,value.y*gy);
                     }
                 }
-                *(float2*)(y+row*stride+8*j+2*c)=value;
+                Output *dst=y+row*stride+8*j+2*c;
+                if(sizeof(Output)==2) *(unsigned*)dst=pair_bits<false>(value.x,value.y);
+                else *(float2*)dst=value;
             }
         }
     }
@@ -397,6 +399,11 @@ extern "C" __global__ void __launch_bounds__(128) prefetch_k8(float *y,
     flash<false,false,true,true,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 extern "C" __global__ void __launch_bounds__(128) matrix_k8(float *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate) {
+    flash<false,false,true,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) packed_matrix_k8(unsigned short *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);

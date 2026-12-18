@@ -202,6 +202,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "cfg_matrix_k8",
             "prefetch_k8",
             "matrix_k8",
+            "packed_matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -402,6 +403,23 @@ impl Recording {
             }
     }
 
+    // Only the immediately following Wo may consume this packed value.
+    // Prove the gate or a later operation replaces the entire float buffer.
+    fn feeds_projection(&self, i: usize, id: Id, rows: usize) -> bool {
+        let Some((span, Fused::AdaLn(next))) = self.groups.get(i) else {
+            return false;
+        };
+        let &[(Op::Linear { m, .. }, tmp, input, weight, _), (_, out, x, table, _)] =
+            span.as_slice()
+        else {
+            return false;
+        };
+        (input, m) == (id, rows)
+            && ![tmp, weight, x, table].contains(&input)
+            && fuse::match_projection(span, true).is_some()
+            && (out == input || self.replaced(i, next, input, m))
+    }
+
     fn dead_projection(&self, i: usize) -> Option<Residual> {
         let (span, Fused::AdaLn(next)) = self.groups.get(i)? else {
             return None;
@@ -506,6 +524,21 @@ fn residual_needs_a_complete_overwrite_before_any_read() {
         index: 3,
     };
     graph.groups.push((vec![linear, gate], Fused::AdaLn(ada)));
+    assert!(graph.feeds_projection(0, 1, 1500));
+    assert!(!graph.feeds_projection(0, 1, 1499));
+    assert!(!graph.feeds_projection(0, 2, 1500));
+    graph.groups[0].0[1].1 = 7;
+    // The AdaLN still reads the original attention buffer.
+    assert!(!graph.feeds_projection(0, 1, 1500));
+    graph.groups[0].1 = Fused::AdaLn(PackedAdaLn {
+        x: 7,
+        out: 1,
+        ..ada
+    });
+    assert!(graph.feeds_projection(0, 1, 1500));
+    graph.groups[0].0[1].2 = 1;
+    assert!(!graph.feeds_projection(0, 1, 1500));
+    graph.groups[0] = (vec![linear, gate], Fused::AdaLn(ada));
     assert!(graph.dead_projection(0).is_none());
     graph
         .groups
@@ -910,7 +943,7 @@ impl Cuda {
         rows: usize,
         keys: usize,
         ctx: &[(Id, Id, usize)],
-        gate: Option<u64>,
+        gate: Option<(u64, bool)>,
     ) -> Result<()> {
         self.pack_context(pk, pv, rows, ctx)?;
         let cfg = LaunchConfig {
@@ -918,7 +951,9 @@ impl Cuda {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let name = if gate.is_some() {
+        let name = if matches!(gate, Some((_, true))) {
+            "packed_matrix_k8"
+        } else if gate.is_some() {
             self.gate_kernel
                 .unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
                     "matrix_k8"
@@ -937,7 +972,7 @@ impl Cuda {
                 .arg(&pv)
                 .arg(&rows)
                 .arg(&keys);
-            if let Some(g) = &gate {
+            if let Some((g, _)) = &gate {
                 call.arg(g);
             }
             call.launch(cfg)?;
@@ -958,7 +993,12 @@ impl Cuda {
         let base = self.workspace(bytes + prefix)?;
         Ok((base + prefix as u64, base))
     }
-    fn run_qkv(&mut self, op: &PackedAttention, ada: Option<PackedAdaLn>) -> Result<()> {
+    fn run_qkv(
+        &mut self,
+        op: &PackedAttention,
+        ada: Option<PackedAdaLn>,
+        packed_out: bool,
+    ) -> Result<()> {
         const D: usize = 1280;
         self.stream.context().bind_to_thread()?;
         let m = op.rows;
@@ -1036,12 +1076,16 @@ impl Cuda {
             });
             if op.batch == 1 {
                 self.branch_attention(
-                    y + 2 * shift,
+                    if packed_out {
+                        q0 + shift
+                    } else {
+                        y + 2 * shift
+                    },
                     [pq, pk, pv],
                     rows,
                     keys[0] as usize,
                     &[],
-                    Some(g0 + shift),
+                    Some((g0 + shift, packed_out)),
                 )?;
                 continue;
             }
@@ -1072,6 +1116,11 @@ impl Cuda {
                     .arg(&keys[2])
                     .launch(cfg)?;
             });
+        }
+        if packed_out {
+            // qkv_pack has consumed each Q slice before attention replaces
+            // it. With no Lt prefix q0 is the packed input at workspace base.
+            self.packed = Some((op.out, len));
         }
         Ok(())
     }
@@ -2094,7 +2143,7 @@ impl Backend for Cuda {
             start,
             max_keys,
         };
-        self.run_qkv(&op, None)?;
+        self.run_qkv(&op, None, false)?;
         if let Some(r) = &mut self.recording {
             r.groups
                 .push((std::mem::take(&mut r.commands), Fused::Qkv(op)));
@@ -2252,7 +2301,16 @@ impl Backend for Cuda {
                         } && cmds.overwritten(i + 2, a.out, a.rows);
                         match next {
                             Fused::Qkv(q) if (q.x, q.rows) == (a.out, a.rows) => {
-                                self.run_qkv(q, Some(a))?;
+                                let packed_out = self.fuse_residual
+                                    && self.reuse_input
+                                    && self.bf16_output
+                                    && self.mixed
+                                    && !self.fp16
+                                    && self.gate_kernel.is_none()
+                                    && q.batch == 1
+                                    && q.rows / q.branches.len() >= 1024
+                                    && cmds.feeds_projection(i + 2, q.out, q.rows);
+                                self.run_qkv(q, Some(a), packed_out)?;
                                 groups.next();
                                 continue;
                             }
@@ -2272,7 +2330,7 @@ impl Backend for Cuda {
                 }
                 match op {
                     Fused::Masked(op) => self.run_masked(*op)?,
-                    Fused::Qkv(qkv) => self.run_qkv(qkv, None)?,
+                    Fused::Qkv(qkv) => self.run_qkv(qkv, None, false)?,
                     Fused::AdaLn(ada) => self.run_adaln(*ada, 0)?,
                     Fused::Mlp(mlp) => self.run_mlp(*mlp, None, None)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
