@@ -273,6 +273,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
+        thin_adaln: sm120 && std::env::var("IRO_CUDA_THIN_ADALN").as_deref() != Ok("0"),
+        fuse_residual: sm120 && std::env::var("IRO_CUDA_FUSE_RESIDUAL").as_deref() != Ok("0"),
         short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
             Ok("2") => Some("matrix_k8"),
@@ -381,6 +383,7 @@ impl PackedAttention {
     }
 }
 struct Residual {
+    discard: bool,
     out: Id,
     x: Id,
     table: Id,
@@ -388,8 +391,28 @@ struct Residual {
 }
 
 impl Recording {
-    // Only consume a branch whose storage is replaced by the next AdaLN.
-    fn residual(&self, after: usize, m: PackedMlp) -> Option<Residual> {
+    // The span has already been checked. AdaLN is the first remaining
+    // operation and may itself be elided only after proving a later overwrite.
+    fn replaced(&self, i: usize, next: &PackedAdaLn, id: Id, rows: usize) -> bool {
+        ![next.x, next.table].contains(&id)
+            && if next.out == id {
+                next.rows >= rows
+            } else {
+                self.overwritten(i + 1, id, rows)
+            }
+    }
+
+    fn dead_projection(&self, i: usize) -> Option<Residual> {
+        let (span, Fused::AdaLn(next)) = self.groups.get(i)? else {
+            return None;
+        };
+        let &[(Op::Linear { m, .. }, tmp, ..), _] = span.as_slice() else {
+            return None;
+        };
+        fuse::match_projection(span, true).filter(|_| self.replaced(i, next, tmp, m))
+    }
+
+    fn residual(&self, after: usize, m: PackedMlp, look_ahead: bool) -> Option<Residual> {
         let (span, Fused::AdaLn(next)) = self.groups.get(after)? else {
             return None;
         };
@@ -408,13 +431,14 @@ impl Recording {
             return None;
         };
         if (branch, rows) != (m.out, m.rows)
-            || next.out != branch
-            || next.rows < rows
-            || [x, table, next.x, next.table].contains(&branch)
+            || [out, x, table].contains(&branch)
+            || (!look_ahead && next.out != branch)
+            || !self.replaced(after, next, branch, rows)
         {
             return None;
         }
         Some(Residual {
+            discard: true,
             out,
             x,
             table,
@@ -447,6 +471,67 @@ impl Recording {
         false
     }
 }
+#[test]
+fn residual_needs_a_complete_overwrite_before_any_read() {
+    let mut graph = Recording::default();
+    let linear = (
+        Op::Linear {
+            m: 1500,
+            n: 1280,
+            k: 1280,
+            bf16: true,
+        },
+        3,
+        1,
+        2,
+        0,
+    );
+    let gate = (
+        Op::Modulate {
+            rows: 1500,
+            index: 0,
+            gated: true,
+        },
+        1,
+        4,
+        5,
+        3,
+    );
+    let ada = PackedAdaLn {
+        discard: false,
+        out: 6,
+        x: 1,
+        table: 5,
+        rows: 1500,
+        index: 3,
+    };
+    graph.groups.push((vec![linear, gate], Fused::AdaLn(ada)));
+    assert!(graph.dead_projection(0).is_none());
+    graph
+        .groups
+        .push((vec![], Fused::AdaLn(PackedAdaLn { out: 3, ..ada })));
+    assert!(graph.dead_projection(0).unwrap().discard);
+    graph.groups[0].1 = Fused::AdaLn(PackedAdaLn { x: 3, ..ada });
+    assert!(graph.dead_projection(0).is_none());
+    graph.groups[0].1 = Fused::AdaLn(PackedAdaLn {
+        out: 3,
+        rows: 1499,
+        ..ada
+    });
+    assert!(graph.dead_projection(0).is_none());
+    graph.groups[0] = (vec![gate], Fused::AdaLn(ada));
+    let mlp = PackedMlp {
+        out: 3,
+        x: 6,
+        weights: [7, 8, 9],
+        rows: 1500,
+    };
+    assert!(graph.residual(0, mlp, false).is_none());
+    assert!(graph.residual(0, mlp, true).is_some());
+    graph.groups[0].0[0].2 = 3;
+    assert!(graph.residual(0, mlp, true).is_none());
+}
+
 #[test]
 fn adaln_discard_requires_full_overwrite_before_any_read() {
     let mut graph = Recording::default();
@@ -588,6 +673,8 @@ struct Cuda {
     reference: bool,
     reference_flash: bool,
     short_matrix: bool,
+    thin_adaln: bool,
+    fuse_residual: bool,
     gate_kernel: Option<&'static str>,
     welford: Option<bool>,
     weight_norm: bool,
@@ -632,7 +719,11 @@ macro_rules! measure {
 
 macro_rules! launch {
     ($s:expr,$name:literal,$count:expr,$($arg:expr),+ $(,)?) => {{
-        let cfg=LaunchConfig{grid_dim:(($count).div_ceil(256) as u32,1,1),block_dim:(256,1,1),shared_mem_bytes:0};
+        launch!(@block $s,$name,$count,256,$($arg),+);
+    }};
+    (@block $s:expr,$name:literal,$count:expr,$block:expr,$($arg:expr),+ $(,)?) => {{
+        let block=$block;
+        let cfg=LaunchConfig{grid_dim:(($count).div_ceil(block) as u32,1,1),block_dim:(block as u32,1,1),shared_mem_bytes:0};
         // Signatures correspond to kernels/ops.cu. All device addresses are
         // owned by self until the last enqueued user on this stream finishes.
         measure!($s, $name, Call::Kernel,
@@ -664,10 +755,12 @@ impl Cuda {
         if let Some(p) = &mut self.profile {
             p.tag("AdaLN", [rows, 1280, 0]);
         }
+        // One warp owns a row. Spread small grids over more SMs.
         launch!(
-            self,
+            @block self,
             "packed_adaln",
             rows * 32,
+            if self.thin_adaln && rows <= 384 { 32 } else { 256 },
             y,
             a,
             w,
@@ -2137,7 +2230,13 @@ impl Backend for Cuda {
             let mut groups = cmds.groups.iter().enumerate().peekable();
             while let Some((i, (span, op))) = groups.next() {
                 if !std::mem::take(&mut consumed) {
-                    self.capture(span)?;
+                    if let Some(r) = cmds.dead_projection(i).filter(|_| {
+                        self.bf16_output && self.mixed && !self.fp16 && self.fuse_residual
+                    }) {
+                        self.execute(span[0], false, Some(r))?;
+                    } else {
+                        self.capture(span)?;
+                    }
                 }
                 // Adjacent projections can receive AdaLN's rounded bits directly.
                 // Keep the ordinary float output live for all later readers.
@@ -2161,7 +2260,7 @@ impl Backend for Cuda {
                                 if (m.x, m.rows) == (a.out, a.rows)
                                     && ![a.x, a.table].contains(&m.out) =>
                             {
-                                let residual = cmds.residual(i + 2, *m);
+                                let residual = cmds.residual(i + 2, *m, self.fuse_residual);
                                 consumed = residual.is_some();
                                 self.run_mlp(*m, Some(a), residual)?;
                                 groups.next();
@@ -2527,17 +2626,30 @@ impl Cuda {
                     let result = self.fp(r.out, len)?;
                     let skip = self.fp(r.x, len)?;
                     let gate = self.fp(r.table, 72 * n)? + ((r.index + 2) * n * 4) as u64;
-                    launch!(
-                        self,
-                        "projection_residual",
-                        len,
-                        result,
-                        skip,
-                        gate,
-                        dst,
-                        len as u32,
-                        y
-                    );
+                    if r.discard {
+                        launch!(
+                            self,
+                            "packed_residual",
+                            len,
+                            result,
+                            skip,
+                            gate,
+                            dst,
+                            len as u32
+                        );
+                    } else {
+                        launch!(
+                            self,
+                            "projection_residual",
+                            len,
+                            result,
+                            skip,
+                            gate,
+                            dst,
+                            len as u32,
+                            y
+                        );
+                    }
                     // The gate output often reuses the projection input.
                     if self.packed.is_some_and(|(id, _)| id == r.out) {
                         self.packed = None;

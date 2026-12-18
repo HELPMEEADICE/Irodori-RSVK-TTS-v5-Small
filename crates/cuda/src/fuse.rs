@@ -5,6 +5,10 @@ use super::{Command, Op, Residual};
 /// The projection is still visible after replay. Writing it in the residual
 /// kernel is safe only if the gate table and skip input don't read it.
 pub(super) fn projection_residual(commands: &[Command]) -> Option<Residual> {
+    match_projection(commands, false)
+}
+
+pub(super) fn match_projection(commands: &[Command], discard: bool) -> Option<Residual> {
     let &[(
         Op::Linear {
             m,
@@ -32,14 +36,14 @@ pub(super) fn projection_residual(commands: &[Command]) -> Option<Residual> {
     };
     // Keep the original expansion for large projections. The short sweep
     // covers up to three 128-row branches, with no consistent win at 60 s.
-    (m <= 3 * 128 && m == rows && tmp == branch && ![x, table, out].contains(&tmp)).then_some(
-        Residual {
+    ((discard || m <= 3 * 128) && m == rows && tmp == branch && ![x, table, out].contains(&tmp))
+        .then_some(Residual {
+            discard,
             out,
             x,
             table,
             index,
-        },
-    )
+        })
 }
 
 /// Guaranteed number of consecutive f32 values overwritten at offset zero.
