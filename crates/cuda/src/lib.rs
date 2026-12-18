@@ -200,7 +200,6 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "gated_k8",
             "cfg_gated_k8",
             "cfg_matrix_k8",
-            "dense_k8",
             "prefetch_k8",
             "matrix_k8",
         ] {
@@ -276,7 +275,6 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         reference_flash: reference && flash.is_err(),
         short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
-            Ok("3") => Some("dense_k8"),
             Ok("2") => Some("matrix_k8"),
             Ok("1") => Some("prefetch_k8"),
             Ok(_) => Some("gated_k8"),
@@ -828,9 +826,7 @@ impl Cuda {
             shared_mem_bytes: 0,
         };
         let name = if gate.is_some() {
-            self.gate_kernel.unwrap_or(if rows >= 1024 && self.sm120 {
-                "dense_k8"
-            } else if rows >= 1024 || (rows <= 256 && self.short_matrix) {
+            self.gate_kernel.unwrap_or(if rows >= 1024 || (rows <= 256 && self.short_matrix) {
                 "matrix_k8"
             } else {
                 "gated_k8"

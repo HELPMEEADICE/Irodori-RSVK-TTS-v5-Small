@@ -164,7 +164,7 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
-         bool Matrix=false,bool Dense=false,typename Input>
+         bool Matrix=false,typename Input>
 __device__ __forceinline__ void flash(
     float *y,const Input *q,const Input *k,const Input *v,
     int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
@@ -241,19 +241,6 @@ __device__ __forceinline__ void flash(
                 asm volatile("cp.async.commit_group;" ::: "memory");
             }
         }
-        // Only the last K tile of unmasked attention can need padding.
-        // Keep the same scaling before fmax, including on ties.
-        static_assert(!Dense || (Matrix && !Masked && Efficient), "dense matrix only");
-        if(Dense && start+64>keys) {
-            #pragma unroll
-            for(int j=0;j<8;j++) {
-                #pragma unroll
-                for(int u=0;u<2;u++) {
-                    if(start+j*8+c*2+u>=keys)
-                        logits[j][u]=logits[j][2+u]=-__int_as_float(0x7f800000);
-                }
-            }
-        }
         #pragma unroll
         for(int r=0;r<2;r++) {
             int query=first+g+r*8;
@@ -267,7 +254,7 @@ __device__ __forceinline__ void flash(
                     // Masked Efficient SDPA converts each scaled QK to log2
                     // units before taking the row maximum. Rounding here can
                     // change a probability's BF16 encoding at a midpoint.
-                    value=(Dense || ((Masked?valid[key-start]:key<keys) && (!window || abs(query-key)<=window)))
+                    value=((Masked?valid[key-start]:key<keys) && (!window || abs(query-key)<=window))
                         ? value*0.125f*(Efficient ? log2e : 1.f) : -__int_as_float(0x7f800000);
                     best=fmaxf(best,value);
                 }
@@ -413,11 +400,6 @@ extern "C" __global__ void __launch_bounds__(128) matrix_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true,false,true>(y,q,k,v,rows,keys,20,0,gate);
-}
-extern "C" __global__ void __launch_bounds__(128) dense_k8(float *y,
-        const unsigned short *q,const unsigned short *k,const unsigned short *v,
-        int rows,int keys,const unsigned short *gate) {
-    flash<false,false,true,true,true,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
 }
 extern "C" __global__ void __launch_bounds__(128) cfg_matrix_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
