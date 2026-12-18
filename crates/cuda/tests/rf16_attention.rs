@@ -134,12 +134,7 @@ fn matrix_k8_bitwise() -> Result<()> {
     let candidate = run("1")?;
     assert_eq!(candidate.len(), reference.len());
     for (i, (a, b)) in reference.iter().zip(&candidate).enumerate() {
-        let diff = a
-            .chunks_exact(4)
-            .zip(b.chunks_exact(4))
-            .filter(|(x, y)| x != y)
-            .count();
-        assert_eq!(diff, 0, "case {i}");
+        assert!(a == b, "case {i} differs from the original CUDA path");
     }
     Ok(())
 }
