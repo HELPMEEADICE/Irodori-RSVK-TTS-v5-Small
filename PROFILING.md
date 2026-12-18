@@ -268,3 +268,18 @@ RTX 5080 Laptop，驱动 621.47，3 秒带参考，外部噪声，40 步，48 kH
 
 - CUDA 使用 IRO_CUDA_EVENTS=shapes。两版均录图 2 次、回放 37 次，内核启动从 29305 降到 28861，每次回放少 12 次。BLAS 调用均为 10249，工作区均为 64 MiB，设备间复制次数和字节数不变。
 - Vulkan 使用 IRO_VULKAN_GRAPH_STATS=1。423 个操作的图从 354 降到 330 次调度，内部屏障从 339 降到 315。333 个操作的图从 258 降到 234 次调度，内部屏障从 234 降到 210。两张图各减少 24 次管线切换。
+
+## 3 秒和 60 秒带参考实测热点（65d3021）
+
+RTX 5080 Laptop，驱动 621.47，CUDA 13.3。BF16，codec_math=fp16_acc32，decoder_tf32_scope=off，40 步，48 kHz。沿用 RF11 的参考、短句与完整 long.txt 外部噪声，各预热 1 次、再生成 1 次。下表是[诊断明细](benchmarks/rf12-profile.csv)的累计占比。两端分母不同，均不能当作生产延迟或跨端速度比。
+
+| 后端、时长 | 主要投影与归约 | 注意力 |
+|---|---:|---:|
+| CUDA 3 秒 | 81.15% | 6.99% |
+| CUDA 60 秒 | 66.49% | 24.45% |
+| Vulkan 3 秒 | 51.55% | 4.09% |
+| Vulkan 60 秒 | 51.92% | 20.44% |
+
+CUDA 使用 Nsight Systems 2026.1.3，参数为 --trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node。以 benchmarks/nsys_report.py 的 --graph-only --demangle 过滤图外加载和解码，分别核对 20111 和 18398 个节点。3 秒 CUTLASS、nvjet 矩阵乘与 splitKreduce 分别占 56.47%、15.74%、8.94%。60 秒 matrix_k8 单一内核累计 650.15 ms，共 1752 次。作为对照，关闭图的 CUDA 事件中，短句 13×768×768 的 lt_dit 包含 308.68 ms 主机提交时间，不能由此认定文本塔是热态瓶颈。
+
+Vulkan 用 IRO_NO_GRAPH=1、IRO_VULKAN_TIMESTAMPS=serial 和 tools/golden/rank_events.py --by kernel 统计全部时间戳，包含上传、解码和额外同步。短句的 short_proj、short_gate、short_down 分别占 23.34%、16.67%、11.53%。长句 mlp_gate、projection、mlp_down 分别占 20.65%、19.33%、11.94%。另开图诊断仅能看到整图回放，不能拆到图内算子。每种输入均另跑关闭诊断的生产计时。
