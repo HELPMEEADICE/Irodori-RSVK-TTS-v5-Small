@@ -1,6 +1,7 @@
 use anyhow::{ensure, Result};
 use regex::Regex;
 use std::{path::Path, sync::LazyLock};
+use tokenizers::{models::ModelWrapper, Model};
 use unicode_normalization::UnicodeNormalization;
 
 static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[^\[\]]*\]|<[^<>]*>").unwrap());
@@ -98,6 +99,28 @@ pub fn normalize(text: &str) -> String {
     s
 }
 
+// tokenizers 0.22 builds an owned copy of the full vocabulary for
+// get_vocab_size(true). Count the union without cloning any token strings.
+fn vocab_size(t: &tokenizers::Tokenizer) -> usize {
+    let model = t.get_model();
+    let ModelWrapper::Unigram(unigram) = model else {
+        return t.get_vocab_size(true);
+    };
+    // Unigram's raw length includes duplicate pieces. Count only the row
+    // selected by its lookup table for each distinct spelling.
+    let base = unigram
+        .iter()
+        .enumerate()
+        .filter(|(i, (piece, _))| unigram.token_to_id(piece) == Some(*i as u32))
+        .count();
+    base + t
+        .get_added_vocabulary()
+        .get_vocab()
+        .keys()
+        .filter(|piece| model.token_to_id(piece).is_none())
+        .count()
+}
+
 pub struct Tokenizer(tokenizers::Tokenizer);
 impl Tokenizer {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -105,7 +128,7 @@ impl Tokenizer {
         t.with_padding(None);
         t.with_truncation(None).map_err(anyhow::Error::from_boxed)?;
         ensure!(
-            t.get_vocab_size(true) == 102414
+            vocab_size(&t) == 102414
                 && t.token_to_id("<s>") == Some(1)
                 && t.token_to_id("<pad>") == Some(3),
             "expected v5 Small tokenizer"
@@ -157,6 +180,17 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn vocab_counts_unique_base_and_added_pieces() {
+        use tokenizers::{models::unigram::Unigram, AddedToken};
+        let pieces = vec![("a".into(), 0.), ("b".into(), -1.), ("a".into(), -2.)];
+        let mut t = tokenizers::Tokenizer::new(Unigram::from(pieces, None, false).unwrap());
+        assert_eq!(vocab_size(&t), t.get_vocab_size(true));
+        t.add_special_tokens(&[AddedToken::from("a", true), AddedToken::from("<new>", true)]);
+        assert_eq!(vocab_size(&t), 3);
+        assert_eq!(vocab_size(&t), t.get_vocab_size(true));
+    }
+
     #[test]
     fn reading_text() {
         assert_eq!(
