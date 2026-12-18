@@ -204,3 +204,11 @@ RTX 5080 Laptop，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off，40 步
 ## 短投影融合复测（5510f79）
 
 在 81104c6 的完整逐层验收后，收窄 CUDA 和 Vulkan 的匹配范围。CUDA 重新执行 joint 和 projections 的 4 项实卡测试，Vulkan 拆分管线后重新执行 modulate 的 3 项实卡测试。两端各重跑上述 13 个生产请求，浮点和 WAV 摘要仍与 8b1d249 一致。未重复整套逐层追踪。
+
+## RF12 双端热点优化（741adb5）
+
+RTX 5080 Laptop，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off，40 步，48 kHz。与 65d3021 独立程序对照，各端连续 12 个带参考变长请求和 1 个带参考 long.txt 完整外部噪声请求的浮点及 WAV 哈希逐项相等。全表与 [RF11 双哈希](benchmarks/rf11-hashes.csv) 逐字节相同。诊断和正式计时分开。
+
+两端 2 秒与 7.08 秒各 192 对、三句时长 4 对、60 秒 17 个张量和 288 万个 PCM 样本均通过原阈值。三句实际 177 帧。参考、标签、续写、描述和交替分别通过 34、36、37、32、32 对。两端共 16 个生产 WAV 与上轮同模式留档相同。60 秒追踪与生产 PCM 完全相同，对 Python 的生产 SNR 分别为 CUDA 67.04、Vulkan 67.15 dB，未消除已有的短句差异。
+
+实卡脚本通过双端算子与接缝回归。另用 IRO_CUDA_PROFILE=1 执行 packed_mlp，覆盖 1500、3000、4500 行及长短交替。独立日志确认 CUDA 60 秒实际使用 lt_long_down，Vulkan 4 秒使用 short_split_100x1280x3680。Vulkan 图回放对照包含 96/97、128/129 行边界。

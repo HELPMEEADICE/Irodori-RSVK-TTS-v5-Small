@@ -129,3 +129,7 @@ SM120 BF16 打包投影覆盖短句和带参考的三分支 60 秒输入，复�
 ## 短投影融合（5510f79）
 
 CUDA 仅融合至 384 行，减少 GPU 启动，端到端提升尚不稳定。Vulkan 通过独立管线融合单个 32 行块，带参考 1 秒请求从 187.93 降至 184.66 ms。两端各 13 个生产请求与 8b1d249 的双哈希相同。见[筛选和复测](PERFORMANCE.md)、[图调度](PROFILING.md)与[数值验收](NUMERICAL_VALIDATION.md)。
+
+## RF12 长短句热点优化（741adb5）
+
+CUDA 短句使用矩阵加载，长句切换两种行数的 MLP 下投影。Vulkan 仅对六段下投影并行。RTX 5080 Laptop 带参考 4、5 秒 Vulkan 热态耗时分别降低 8.76%、6.18%，CUDA 1–5 秒降低 0.75%–1.74%。60 秒两端尚无稳定端到端收益。见[热点占比](PROFILING.md)、[筛选过程](OPTIMIZATION.md)、[两组交替实测](PERFORMANCE.md)及[逐层、接缝与生产回放](NUMERICAL_VALIDATION.md)。
