@@ -16,8 +16,16 @@ layout(set=0,binding=1,std430) readonly buffer A { uvec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer B { uvec4 b[]; };
 layout(set=0,binding=3,std430) readonly buffer C { uvec4 up[]; };
 layout(push_constant) uniform Params { uint p[12]; };
-// 32 BF16 values plus one vector of padding per row.
-shared uvec4 X[128*5], W[128*5];
+// K64 applies only to 1280-wide projection and gate. The K=3680
+// down projection remains on K32, with no extra arithmetic at the tail.
+#ifdef PANEL64
+#define PANEL 8
+#define PITCH 9
+#else
+#define PANEL 4
+#define PITCH 5
+#endif
+shared uvec4 X[128*PITCH], W[128*PITCH];
 shared float S[4*512];
 #define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
 uint bf(float value){
@@ -33,29 +41,29 @@ void main(){
     uint lane=gl_SubgroupInvocationID, sg=gl_SubgroupID;
     uint row=gl_WorkGroupID.y*128, col=gl_WorkGroupID.x*(gated?64:128);
     uint rm=sg/2*64, cn=sg%2*64;
-    uint r=gl_LocalInvocationIndex/4, v=gl_LocalInvocationIndex%4;
+    uint r=gl_LocalInvocationIndex/PANEL, v=gl_LocalInvocationIndex%PANEL;
     ACC acc[16];
     [[unroll]] for(uint i=0;i<16;i++) acc[i]=ACC(0.);
-    for(uint t=0;t<K;t+=32){
-        [[unroll]] for(uint i=0;i<4;i++){
-            uint j=r+i*32;
-            X[j*5+v]=row+j<p[0]?a[((row+j+(gated?p[3]:0u))*K+t)/8+v]:uvec4(0);
+    for(uint t=0;t<K;t+=8*PANEL){
+        [[unroll]] for(uint i=0;i<PANEL;i++){
+            uint j=r+i*(128/PANEL);
+            X[j*PITCH+v]=row+j<p[0]?a[((row+j+(gated?p[3]:0u))*K+t)/8+v]:uvec4(0);
             if(gated){
                 // Pair 32 gate and 32 up columns per subgroup.
                 uint n=col+j/64*32+j%32;
                 uint offset=(n*K+t)/8+v;
-                W[j*5+v]=n>=3680?uvec4(0):(j%64<32?b[offset]:up[offset]);
-            } else W[j*5+v]=b[((col+j)*K+t)/8+v];
+                W[j*PITCH+v]=n>=3680?uvec4(0):(j%64<32?b[offset]:up[offset]);
+            } else W[j*PITCH+v]=b[((col+j)*K+t)/8+v];
         }
         barrier();
-        [[unroll]] for(uint h=0;h<4;h+=2){
+        [[unroll]] for(uint h=0;h<PANEL;h+=2){
             coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x[4];
             [[unroll]] for(uint i=0;i<4;i++){
-                coopMatLoad(x[i],X,(rm+i*16)*5+h,5,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x[i],X,(rm+i*16)*PITCH+h,PITCH,gl_CooperativeMatrixLayoutRowMajor);
             }
             [[unroll]] for(uint j=0;j<4;j++){
                 coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
-                coopMatLoad(w,W,(cn+j*16)*5+h,5,gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(w,W,(cn+j*16)*PITCH+h,PITCH,gl_CooperativeMatrixLayoutColumnMajor);
                 [[unroll]] for(uint i=0;i<4;i++){
                     acc[i*4+j]=coopMatMulAdd(x[i],w,acc[i*4+j]);
                 }

@@ -18,8 +18,9 @@ mod residual;
 #[cfg(test)]
 mod tail;
 use super::dispatch::{
-    dit_interval, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, RF_K8, RF_PACK, RF_TILED, SHORT_DOWN,
-    SHORT_GATE, SHORT_PROJ, VAE7, VAE_LINEAR, VAE_RES1, VAE_RES7,
+    dit_interval, split_shader, ATTN_XE, CONV_PACK, CONV_XE, ENCODER_K16, RF_K8, RF_PACK, RF_TILED,
+    SHORT_DOWN, SHORT_GATE, SHORT_PROJ, SPLIT3, SPLIT4, SPLIT6, VAE7, VAE_LINEAR, VAE_RES1,
+    VAE_RES7,
 };
 use graph::{Node, Replay};
 
@@ -419,6 +420,13 @@ impl Vulkan {
                             },
                             true,
                         )))
+                || (matches!(i, SPLIT3 | SPLIT4 | SPLIT6)
+                    && (!self.reference_rf
+                        || !self.dit_split
+                        || bytes.is_empty()
+                        || self.adapter.props.limits.max_compute_shared_memory_size < 30720
+                        || self.adapter.props.limits.max_compute_work_group_invocations < 192
+                        || !option("IRO_VULKAN_PARALLEL_K", true)))
                 || (i == PREFIX
                     && (!self.reference_rf
                         || bytes.is_empty()
@@ -477,6 +485,9 @@ impl Vulkan {
                 {
                     7
                 }
+                SPLIT3 => 3,
+                SPLIT4 => 4,
+                SPLIT6 => 6,
                 SHORT_GATE => 1,
                 SHORT_DOWN | JOINT => 2,
                 ATTN_GATE => 3,
@@ -501,7 +512,26 @@ impl Vulkan {
                 && self.adapter.props.limits.max_compute_shared_memory_size >= 28672
                 && option("IRO_VULKAN_CTA", true)
             {
-                match self.create_pipeline(CTA, if i == MLP_GATE { 2 } else { mode }) {
+                const WIDE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlp_cta64.spv"));
+                let mode = if i == MLP_GATE { 2 } else { mode };
+                let wide = i != MLP_DOWN
+                    && !WIDE.is_empty()
+                    && self.adapter.props.limits.max_compute_shared_memory_size >= 45056
+                    && option(
+                        if i == MLP_GATE {
+                            "IRO_VULKAN_GATE64"
+                        } else {
+                            "IRO_VULKAN_PROJ64"
+                        },
+                        true,
+                    );
+                let pipeline = if wide {
+                    self.create_pipeline(WIDE, mode)
+                        .or_else(|_| self.create_pipeline(CTA, mode))
+                } else {
+                    self.create_pipeline(CTA, mode)
+                };
+                match pipeline {
                     Ok(pipeline) => {
                         self.cta_gate |= i == MLP_GATE;
                         self.cta_down |= i == MLP_DOWN;
@@ -534,6 +564,9 @@ impl Vulkan {
                             | MASKED
                             | ENCODER_K16
                             | SHORT_PROJ
+                            | SPLIT3
+                            | SPLIT4
+                            | SPLIT6
                             | SHORT_GATE
                             | SHORT_DOWN
                             | PREFIX
@@ -562,10 +595,10 @@ impl Vulkan {
                         NORM64 => self.norm64 = false,
                         SHUFFLE => self.adapter.shuffle = false,
                         ATTN_XE | RF_K8 | MONO | CONV96 | LAYER768 | RMS1280 | RES7 | RES1
-                        | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN
-                        | ADALN_PACK | UP96 | MASKED | SHORT_PROJ | SHORT_GATE | SHORT_DOWN
-                        | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM | ATTN_GATE | ENCODER_K16 => {
-                        }
+                        | MLP_GATE | MLP_DOWN | PACK_ROWS | PROJECTION | JOINT | ADALN | SPLIT3
+                        | SPLIT4 | SPLIT6 | ADALN_PACK | UP96 | MASKED | SHORT_PROJ
+                        | SHORT_GATE | SHORT_DOWN | PREFIX | ATTN_INPUT | ATTN_PROJ | ATTN_NORM
+                        | ATTN_GATE | ENCODER_K16 => {}
                         _ => self.adapter.mma = false,
                     }
                     self.pipelines.push(vk::Pipeline::null());
@@ -633,6 +666,15 @@ impl Vulkan {
             [packed, w, w, w],
         )?;
         Ok(packed)
+    }
+    fn short_projection(&self, grid: &mut Grid, m: usize, k: usize) {
+        let interval = dit_interval(m, 1280, k);
+        grid.constants[7] = interval as u32;
+        if let Some(i) = split_shader(k, interval) {
+            if self.pipelines[i] != vk::Pipeline::null() {
+                grid.shader = i;
+            }
+        }
     }
     fn gemv_mode(&self, n: usize, k: usize) -> u32 {
         match (self.gemv_pair, n, k) {
@@ -994,7 +1036,7 @@ impl Backend for Vulkan {
             gate_grid.constants[7] = dit_interval(rows, 3680, 1280) as u32;
             self.enqueue(gate_grid, [hidden, gate_input, gate, up])?;
             let mut down_grid = grid(SHORT_DOWN, 1280, 3680, 1280 / 32);
-            down_grid.constants[7] = dit_interval(rows, 1280, 3680) as u32;
+            self.short_projection(&mut down_grid, rows, 3680);
             self.enqueue(down_grid, [output, hidden, down, down])?;
             return Ok(true);
         }
@@ -1579,7 +1621,7 @@ impl Backend for Vulkan {
                     if m <= 288 {
                         grid.shader = SHORT_PROJ;
                         grid.groups = [1280 / 32, tiles, 1];
-                        grid.constants[7] = dit_interval(m, n, k) as u32;
+                        self.short_projection(&mut grid, m, k);
                         buffers[1] = packed;
                         return self.enqueue(grid, buffers);
                     }

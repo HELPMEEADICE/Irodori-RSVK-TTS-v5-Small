@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+// One subgroup per existing BF16 reduction interval. No new split points.
+// The final stores visit the rounded partials in increasing K order.
+layout(local_size_x=32,local_size_y_id=0) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
+layout(set=0,binding=1,std430) readonly buffer A { uint a[]; };
+layout(set=0,binding=2,std430) readonly buffer B { uint b[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+shared float S[1024*gl_WorkGroupSize.y];
+shared uint X[256*gl_WorkGroupSize.y];
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+#define MAT_A coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+uint rounded(float value){
+    uint u=floatBitsToUint(value);
+    return isnan(value)?0x7fc00000u:(u+0x7fffu+((u>>16)&1u))&0xffff0000u;
+}
+void main(){
+    uint lane=gl_SubgroupInvocationID, sg=gl_SubgroupID;
+    uint row=gl_WorkGroupID.y*32, col=gl_WorkGroupID.x*32;
+    uint K=p[2], t=sg*p[7], stop=min(t+p[7],K);
+    ACC acc[4];
+    [[unroll]] for(uint i=0;i<4;i++) acc[i]=ACC(0.);
+    if(((stop-t)&8u)!=0){
+        // The original short-down path consumes K8 before any full K16.
+        [[unroll]] for(uint i=0;i<8;i++){
+            uint j=i*32+lane;
+            X[sg*256+j]=j%8<4?a[((row+j/8)*K+t)/2+j%8]:0;
+        }
+        subgroupBarrier();
+        MAT_A x0,x1;
+        coopMatLoad(x0,X,sg*256,8,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(x1,X,sg*256+128,8,gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for(uint j=0;j<2;j++){
+            MAT_B w;
+            coopMatLoad(w,b,((col+16*j)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+            acc[j]=coopMatMulAdd(x0,w,acc[j]);
+            acc[j+2]=coopMatMulAdd(x1,w,acc[j+2]);
+        }
+        t+=8;
+    }
+    for(;t<stop;t+=16){
+        MAT_A x0,x1;
+        MAT_B w0,w1;
+        coopMatLoad(x0,a,(row*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(x1,a,((row+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(w0,b,(col*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(w1,b,((col+16)*K+t)/2,K/2,gl_CooperativeMatrixLayoutColumnMajor);
+        acc[0]=coopMatMulAdd(x0,w0,acc[0]);
+        acc[1]=coopMatMulAdd(x0,w1,acc[1]);
+        acc[2]=coopMatMulAdd(x1,w0,acc[2]);
+        acc[3]=coopMatMulAdd(x1,w1,acc[3]);
+    }
+    [[unroll]] for(uint i=0;i<4;i++)
+        coopMatStore(acc[i],S,sg*1024+i/2*512+i%2*16,32,gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for(uint i=sg;i<32 && row+i<p[0];i+=gl_WorkGroupSize.y){
+        precise float sum=0.;
+        [[unroll]] for(uint j=0;j<gl_WorkGroupSize.y;j++)
+            sum+=uintBitsToFloat(rounded(S[1024*j+i*32+lane]));
+        y[(row+i)*1280+col+lane]=rounded(sum);
+    }
+}
