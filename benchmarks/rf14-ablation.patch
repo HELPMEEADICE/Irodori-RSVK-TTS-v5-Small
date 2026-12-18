@@ -1,0 +1,56 @@
+diff --git a/crates/vulkan/src/lib.rs b/crates/vulkan/src/lib.rs
+index d95365c..d6e11e4 100644
+--- a/crates/vulkan/src/lib.rs
++++ b/crates/vulkan/src/lib.rs
+@@ -6,3 +6,5 @@ pub use device::devices;
+ mod dispatch;
+ mod runtime;
+ pub use runtime::open;
++
++pub static TRIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+diff --git a/crates/vulkan/src/runtime.rs b/crates/vulkan/src/runtime.rs
+index 4397179..98dba7e 100644
+--- a/crates/vulkan/src/runtime.rs
++++ b/crates/vulkan/src/runtime.rs
+@@ -1102,6 +1102,10 @@ impl Backend for Vulkan {
+             && self.pipelines[MLP_DOWN] != vk::Pipeline::null()
+     }
+     fn prefer_tiled_weight(&self, m: usize, n: usize) -> bool {
++        let mask = if n == 1280 { 1 } else { 2 };
++        if crate::TRIAL.load(std::sync::atomic::Ordering::Relaxed) & mask == 0 {
++            return false;
++        }
+         (16..=225).contains(&m)
+             && self.reference_schedule()
+             && self.pipelines[PACK_ROWS] != vk::Pipeline::null()
+@@ -1661,7 +1665,8 @@ impl Backend for Vulkan {
+                 grid.shader = EFFICIENT;
+                 grid.groups[0] = rows.div_ceil(64) as u32;
+                 let keys = grid.constants[1] as usize;
+-                if heads == 20
++                if crate::TRIAL.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
++                    && heads == 20
+                     && (1024..=1500).contains(&rows)
+                     && (1..=2048).contains(&keys)
+                     && self.pipelines[PACK_KV] != vk::Pipeline::null()
+diff --git a/src/main.rs b/src/main.rs
+index 3d3b0ca..b550d55 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -229,6 +229,8 @@ fn main() -> Result<()> {
+             for group in 0..if mixed { 1 } else { seconds.len() } {
+                 let mut metrics = vec![];
+                 for i in 0..warmup + runs {
++                    let trial=[0,1,3,2,2,3,1,0,3,0,2,1,1,2,0,3][(i/seconds.len())%16];
++                    iro_vulkan::TRIAL.store(trial,std::sync::atomic::Ordering::Relaxed);
+                     let sec = seconds[if mixed { i % seconds.len() } else { group }];
+                     let req = Request {
+                         text: text.clone(),
+@@ -255,6 +257,7 @@ fn main() -> Result<()> {
+                         info["wav_sha256"] =
+                             json!(format!("{:x}", Sha256::digest(audio::wav(&y)?)));
+                     }
++                    info["trial"]=json!(trial);
+                     info["warmup"] = json!(i < warmup);
+                     info["seconds"] = json!(sec);
+                     println!("{info}");

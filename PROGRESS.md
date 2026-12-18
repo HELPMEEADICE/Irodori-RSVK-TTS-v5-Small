@@ -133,3 +133,11 @@ CUDA 仅融合至 384 行，减少 GPU 启动，端到端提升尚不稳定。Vu
 ## RF12 长短句热点优化（741adb5）
 
 CUDA 短句使用矩阵加载，长句切换两种行数的 MLP 下投影。Vulkan 仅对六段下投影并行。RTX 5080 Laptop 带参考 4、5 秒 Vulkan 热态耗时分别降低 8.76%、6.18%，CUDA 1–5 秒降低 0.75%–1.74%。60 秒两端尚无稳定端到端收益。见[热点占比](PROFILING.md)、[筛选过程](OPTIMIZATION.md)、[两组交替实测](PERFORMANCE.md)及[逐层、接缝与生产回放](NUMERICAL_VALIDATION.md)。
+
+## RF13 Vulkan 图内定位与优化（8bde6b6）
+
+新增 Vulkan 图回放逐节点计时和调度数量校验。RTX 5080 Laptop 带参考 BF16、40 步、48 kHz 实测，投影调度的同进程开关对照中，4、5 秒端到端中位耗时降低 2.80%、2.11%。单独切换注意力的原生 BF16 打包及窗口判断后，60 秒 long 从 2150.38 降到 2116.02 ms。详见[热点](PROFILING.md)、[选择依据](OPTIMIZATION.md)、[交替复测](PERFORMANCE.md)与[回归](NUMERICAL_VALIDATION.md)。
+
+## RF14 Vulkan 权重布局与长句键值（203d291）
+
+RTX 5080 Laptop，BF16、40 步、48 kHz。分块方阵与门控在 1、2、3 秒独立进程中位耗时分别降低 4.37%、5.72%、10.28%，同进程四路交替降低 16.61%、17.51%、19.45%。60 秒 long 的 K/V 提前打包分别降低 1.15%、1.42%。双布局同时驻留多占 403.125 MiB，首次切换有额外上传。已核对 13 组生产双哈希、8 份 WAV、20 组接缝与 26 次回收对照。见[图内定位](PROFILING.md)、[实验与限制](PERFORMANCE.md)、[逐位回归](NUMERICAL_VALIDATION.md)。

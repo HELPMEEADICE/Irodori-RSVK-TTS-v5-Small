@@ -1,0 +1,43 @@
+diff --git a/crates/vulkan/src/lib.rs b/crates/vulkan/src/lib.rs
+index d95365c..c1cac5a 100644
+--- a/crates/vulkan/src/lib.rs
++++ b/crates/vulkan/src/lib.rs
+@@ -6,3 +6,5 @@ pub use device::devices;
+ mod dispatch;
+ mod runtime;
+ pub use runtime::open;
++
++pub static MID_ABBA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+diff --git a/src/main.rs b/src/main.rs
+index 3d3b0ca..3b1c9fc 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -229,6 +229,8 @@ fn main() -> Result<()> {
+             for group in 0..if mixed { 1 } else { seconds.len() } {
+                 let mut metrics = vec![];
+                 for i in 0..warmup + runs {
++                    let mid = matches!((i / seconds.len()) % 4, 1 | 2);
++                    iro_vulkan::MID_ABBA.store(mid, std::sync::atomic::Ordering::Relaxed);
+                     let sec = seconds[if mixed { i % seconds.len() } else { group }];
+                     let req = Request {
+                         text: text.clone(),
+@@ -255,6 +257,7 @@ fn main() -> Result<()> {
+                         info["wav_sha256"] =
+                             json!(format!("{:x}", Sha256::digest(audio::wav(&y)?)));
+                     }
++                    info["mid_projection"] = json!(mid);
+                     info["warmup"] = json!(i < warmup);
+                     info["seconds"] = json!(sec);
+                     println!("{info}");
+diff --git a/crates/vulkan/src/runtime.rs b/crates/vulkan/src/runtime.rs
+index 2f18966..a07a473 100644
+--- a/crates/vulkan/src/runtime.rs
++++ b/crates/vulkan/src/runtime.rs
+@@ -719,6 +719,7 @@ impl Vulkan {
+     // Keep the wider gate on CTA and preserve all split-K boundaries.
+     fn use_mid_projection(&self, rows: usize, shader: usize) -> bool {
+         self.mid_projection
++            && crate::MID_ABBA.load(std::sync::atomic::Ordering::Relaxed)
+             && (289..=384).contains(&rows)
+             && self.pipelines[shader] != vk::Pipeline::null()
+     }
