@@ -44,6 +44,11 @@ fn packed_qkv() -> Result<()> {
         (1, 1, 0),
         (1024, 2, 0),
         (1026, 3, 31),
+        // 113 context tokens make the dense tail empty, then one key.
+        (1039, 1, 0),
+        (1040, 1, 0),
+        // Three short branches with distinct masks at a tile boundary.
+        (192, 3, 0),
         (1500, 1, 0),
         (3000, 2, 0),
         (291, 3, 0),

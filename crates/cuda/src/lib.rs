@@ -199,6 +199,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "qkv_pack",
             "gated_k8",
             "cfg_gated_k8",
+            "cfg_matrix_k8",
+            "dense_k8",
             "prefetch_k8",
             "matrix_k8",
         ] {
@@ -272,7 +274,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
+        short_matrix: sm120 && std::env::var("IRO_CUDA_SHORT_MATRIX").as_deref() != Ok("0"),
         gate_kernel: match std::env::var("IRO_CUDA_PREFETCH").as_deref() {
+            Ok("3") => Some("dense_k8"),
             Ok("2") => Some("matrix_k8"),
             Ok("1") => Some("prefetch_k8"),
             Ok(_) => Some("gated_k8"),
@@ -585,6 +589,7 @@ struct Cuda {
     bf16_rf_bias: bool,
     reference: bool,
     reference_flash: bool,
+    short_matrix: bool,
     gate_kernel: Option<&'static str>,
     welford: Option<bool>,
     weight_norm: bool,
@@ -823,7 +828,9 @@ impl Cuda {
             shared_mem_bytes: 0,
         };
         let name = if gate.is_some() {
-            self.gate_kernel.unwrap_or(if rows >= 1024 {
+            self.gate_kernel.unwrap_or(if rows >= 1024 && self.sm120 {
+                "dense_k8"
+            } else if rows >= 1024 || (rows <= 256 && self.short_matrix) {
                 "matrix_k8"
             } else {
                 "gated_k8"
@@ -955,9 +962,14 @@ impl Cuda {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
-            measure!(self, "cfg_gated_k8", Call::Kernel, unsafe {
+            let name = if self.short_matrix && self.gate_kernel.is_none() {
+                "cfg_matrix_k8"
+            } else {
+                "cfg_gated_k8"
+            };
+            measure!(self, name, Call::Kernel, unsafe {
                 self.stream
-                    .launch_builder(&self.f["cfg_gated_k8"])
+                    .launch_builder(&self.f[name])
                     .arg(&y)
                     .arg(&pq)
                     .arg(&pk)
