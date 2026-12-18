@@ -30,12 +30,16 @@ pub(super) fn projection_residual(commands: &[Command]) -> Option<Residual> {
     else {
         return None;
     };
-    (m == rows && tmp == branch && ![x, table, out].contains(&tmp)).then_some(Residual {
-        out,
-        x,
-        table,
-        index,
-    })
+    // Keep the original expansion for large projections. The short sweep
+    // covers up to three 128-row branches, with no consistent win at 60 s.
+    (m <= 3 * 128 && m == rows && tmp == branch && ![x, table, out].contains(&tmp)).then_some(
+        Residual {
+            out,
+            x,
+            table,
+            index,
+        },
+    )
 }
 
 /// Guaranteed number of consecutive f32 values overwritten at offset zero.
@@ -112,6 +116,16 @@ mod tests {
         };
         let valid = gate(32, 4, 5, 3);
         assert!(projection_residual(&[linear, valid]).is_some());
+        for rows in [384, 385, 1500, 4500] {
+            let mut projection = linear;
+            if let Op::Linear { m, .. } = &mut projection.0 {
+                *m = rows;
+            }
+            assert_eq!(
+                projection_residual(&[projection, gate(rows, 4, 5, 3)]).is_some(),
+                rows <= 384
+            );
+        }
         for rejected in [
             gate(31, 4, 5, 3),
             gate(32, 3, 5, 3),

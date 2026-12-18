@@ -151,6 +151,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
     let mut f = HashMap::new();
     for name in [
         "pack16",
+        "projection_residual",
         "packed_residual",
         "packed_swiglu",
         "expand_bf16",
@@ -1037,17 +1038,7 @@ impl Cuda {
             let dst = self.fp(r.out, len)?;
             let x = self.fp(r.x, len)?;
             let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
-            launch!(
-                self,
-                "packed_residual",
-                len,
-                dst,
-                x,
-                gate,
-                up,
-                len as u32,
-                0u64
-            );
+            launch!(self, "packed_residual", len, dst, x, gate, up, len as u32);
         } else {
             launch!(self, "expand_bf16", len, y, up, 0u64, len as u32, D as u32);
         }
@@ -2519,7 +2510,7 @@ impl Cuda {
                     let gate = self.fp(r.table, 72 * n)? + ((r.index + 2) * n * 4) as u64;
                     launch!(
                         self,
-                        "packed_residual",
+                        "projection_residual",
                         len,
                         result,
                         skip,
