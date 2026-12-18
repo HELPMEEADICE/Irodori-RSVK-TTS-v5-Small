@@ -1204,14 +1204,21 @@ impl Cuda {
         dst: u64,
         work: u64,
     ) -> Result<()> {
-        if (n, k) == (1280, 3680) {
-            if let Some(lt) = &mut self.velocity {
-                if lt.prepare_down(rows) {
-                    measure!(self, "lt_long_down", Call::Blas, unsafe {
+        if let Some(lt) = &mut self.velocity {
+            if lt.prepare_packed([rows, n, k]) {
+                measure!(
+                    self,
+                    if rows >= 1500 {
+                        "lt_long_down"
+                    } else {
+                        "lt_short_packed"
+                    },
+                    Call::Blas,
+                    unsafe {
                         lt.run(&self.stream, [rows, n, k], w, src, dst, 0, 0, 0)?;
-                    });
-                    return Ok(());
-                }
+                    }
+                );
+                return Ok(());
             }
         }
         if Self::projection_prefix(rows) != 0 {

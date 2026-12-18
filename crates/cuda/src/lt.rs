@@ -11,6 +11,7 @@ pub const DIT_WORKSPACE: usize = 2 << 20;
 
 #[derive(Clone, Copy)]
 struct Config {
+    custom: u32,
     algorithm: i32,
     tile: cublasLtMatmulTile_t,
     stages: cublasLtMatmulStages_t,
@@ -130,6 +131,7 @@ fn projection(rows: usize, n: usize, k: usize, short: bool) -> Option<Config> {
         _ => return None,
     };
     Some(Config {
+        custom: 0,
         algorithm: if n == 1996 || k == 1996 { 23 } else { 21 },
         tile,
         stages,
@@ -446,8 +448,52 @@ impl Encoder {
     }
 }
 
+// SM120 BF16 only. Preserve every split-K plan: the 150-row down
+// projection in particular must still reduce four rounded partials.
+fn packed_config([rows, n, k]: [usize; 3]) -> Option<Config> {
+    use cublasLtMatmulStages_t::*;
+    use cublasLtMatmulTile_t::*;
+    let (algorithm, tile, stages, custom) = match (rows, n, k) {
+        (50, 1280, 1280 | 3680) => (
+            67,
+            CUBLASLT_MATMUL_TILE_64x24,
+            CUBLASLT_MATMUL_STAGES_128xAUTO,
+            142,
+        ),
+        (150, 1280, 1280) => (
+            21,
+            CUBLASLT_MATMUL_TILE_64x64,
+            CUBLASLT_MATMUL_STAGES_32x10,
+            0,
+        ),
+        (150, 3680, 1280) => (
+            67,
+            CUBLASLT_MATMUL_TILE_128x80,
+            CUBLASLT_MATMUL_STAGES_64xAUTO,
+            31,
+        ),
+        (1500 | 4500, 1280, 3680) => (
+            21,
+            CUBLASLT_MATMUL_TILE_128x256,
+            CUBLASLT_MATMUL_STAGES_32x3,
+            0,
+        ),
+        _ => return None,
+    };
+    Some(Config {
+        algorithm,
+        tile,
+        stages,
+        custom,
+        splits: 0,
+    })
+}
+
 pub struct Velocity {
-    plans: std::collections::HashMap<(usize, usize), Plan>,
+    // Zero-workspace packed products alternate 50 and 150 rows.
+    // Keep these few shapes separate from the ordinary workspace plans.
+    plans: std::collections::HashMap<(usize, usize, usize), Plan>,
+    short_packed: bool,
     long_down: bool,
     dit: bool,
     text: bool,
@@ -499,6 +545,9 @@ impl Velocity {
             };
             set(CUBLASLT_ALGO_CONFIG_TILE_ID, config.tile as u32)?;
             set(CUBLASLT_ALGO_CONFIG_STAGES_ID, config.stages as u32)?;
+            if config.custom != 0 {
+                set(CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION, config.custom)?;
+            }
             if config.splits > 0 {
                 set(CUBLASLT_ALGO_CONFIG_SPLITK_NUM, config.splits)?;
                 set(
@@ -548,6 +597,7 @@ impl Velocity {
         Ok(Self {
             plans: std::collections::HashMap::new(),
             dit: matches!(mode, "bf16dit" | "bf16text"),
+            short_packed: std::env::var("IRO_CUDA_SHORT_PACKED").as_deref() != Ok("0"),
             long_down: std::env::var("IRO_CUDA_LONG_DOWN").as_deref() != Ok("0"),
             text: mode == "bf16text",
             prefix: std::env::var("IRO_CUDA_PREFIX_LT").as_deref() == Ok("1"),
@@ -559,18 +609,24 @@ impl Velocity {
 
     // Only use the measured zero-workspace algorithm. If it isn't available,
     // keep the caller's original cuBLAS GEMM rather than an arbitrary Lt plan.
-    pub fn prepare_down(&mut self, rows: usize) -> bool {
-        if !(self.reference && self.dit && self.long_down && matches!(rows, 1500 | 4500)) {
+    pub fn prepare_packed(&mut self, shape: [usize; 3]) -> bool {
+        let [rows, n, k] = shape;
+        let enabled = if rows <= 150 {
+            self.short_packed && !self.short
+        } else {
+            self.long_down
+        };
+        if !self.reference || !self.dit || !enabled || packed_config(shape).is_none() {
             return false;
         }
-        let key = (1280, 3680);
-        if !self
-            .plans
-            .get(&key)
-            .is_some_and(|p| p.rows == rows && p.bias == 0)
-        {
-            let Ok(plan) = self.prepare([rows, key.0, key.1], 0, 0) else {
-                self.long_down = false;
+        let key = (n, k, rows);
+        if !self.plans.contains_key(&key) {
+            let Ok(plan) = self.prepare(shape, 0, 0) else {
+                if rows <= 150 {
+                    self.short_packed = false;
+                } else {
+                    self.long_down = false;
+                }
                 return false;
             };
             self.plans.insert(key, plan);
@@ -645,13 +701,9 @@ impl Velocity {
             );
             heuristic.algo
         };
-        let algo = if workspace == 0 && (n, k) == (1280, 3680) {
-            let config = Config {
-                algorithm: 21,
-                tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_128x256,
-                stages: cublasLtMatmulStages_t::CUBLASLT_MATMUL_STAGES_32x3,
-                splits: 0,
-            };
+        let algo = if workspace == 0 {
+            let config = packed_config([rows, n, k])
+                .ok_or_else(|| anyhow::anyhow!("unsupported packed projection"))?;
             self.candidate(&desc, &w, &x, &y, config, 0)?
         } else if self.reference {
             use cublasLtMatmulStages_t::*;
@@ -659,6 +711,7 @@ impl Velocity {
                 projection(rows, n, k, self.short).unwrap()
             } else {
                 Config {
+                    custom: 0,
                     algorithm: 21,
                     tile: cublasLtMatmulTile_t::CUBLASLT_MATMUL_TILE_32x32,
                     stages: if split {
@@ -700,15 +753,16 @@ impl Velocity {
         workspace: usize,
     ) -> Result<()> {
         let [rows, n, k] = shape;
+        let key = (n, k, if workspace == 0 { rows } else { 0 });
         if self
             .plans
-            .get(&(n, k))
+            .get(&key)
             .is_none_or(|p| p.rows != rows || p.bias != bias)
         {
             self.plans
-                .insert((n, k), self.prepare(shape, bias, workspace)?);
+                .insert(key, self.prepare(shape, bias, workspace)?);
         }
-        let p = &self.plans[&(n, k)];
+        let p = &self.plans[&key];
         lt::matmul(
             self.handle.0,
             p.desc.0,
@@ -728,5 +782,25 @@ impl Velocity {
             stream.cu_stream() as _,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_plans_preserve_reference_splits() {
+        for rows in 1..=4500 {
+            for (n, k) in [(1280, 1280), (1280, 3680), (3680, 1280)] {
+                if let Some(c) = packed_config([rows, n, k]) {
+                    assert_eq!(c.splits, 0);
+                    assert!(projection(rows, n, k, false).is_none_or(|p| p.splits == 0));
+                    assert_eq!(c.algorithm == 67, c.custom != 0);
+                }
+            }
+        }
+        assert!(packed_config([150, 1280, 3680]).is_none());
+        assert_eq!(projection(150, 1280, 3680, false).unwrap().splits, 4);
     }
 }
