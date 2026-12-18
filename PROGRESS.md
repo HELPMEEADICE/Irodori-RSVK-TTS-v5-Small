@@ -149,3 +149,7 @@ RTX 5080 Laptop，BF16，40 步，48 kHz，带参考。3 秒图内矩阵乘与�
 ## RF16 SM120 BF16 GEMM 与 K8 注意力（5a1a2a0）
 
 RTX 5080 Laptop，BF16，40 步，48 kHz。50 和 150 行的零工作区投影使带参考 2 秒请求中位耗时从 96.32 降到 92.09 ms，降低 4.40%。60 秒 long 用同一程序切换按头键值和三缓冲，耗时降低 0.41%，差异小于轮间波动。其余短句变化小于 1 ms。13 组生产双哈希、8 份 WAV、同噪声逐层、20 组接缝和 21 组回收对照均通过。详见[调度开关](ARCHITECTURE.md)、[筛选](OPTIMIZATION.md)、[图内诊断](PROFILING.md)、[交替计时](PERFORMANCE.md)和[数值验收](NUMERICAL_VALIDATION.md)。
+
+## RF17 · SM120 长句融合（0e8f0ae、7d0f0d9）
+
+三名子任务分别验证双投影、单投影和数值对照。RTX 5080 Laptop，BF16，40 步，48 kHz。1500 行融合两个投影与 SwiGLU，4500 行保留门投影并融合上投影与激活。其他行数不变。设置 IRO_CUDA_FUSED_SWIGLU=0 可关闭。60 秒长句热态中位耗时较 RF16 降低 2.37%，同一内嵌 PTX 程序开关对照降低 2.08%。13 组生产双哈希和 8 份 WAV 匹配，接缝、逐层和回收检查通过。详见 [性能](PERFORMANCE.md)、[原始计时](benchmarks/rf17.csv)、[内核筛选](OPTIMIZATION.md)、[图内占比](PROFILING.md)、[精度](NUMERICAL_VALIDATION.md)。
