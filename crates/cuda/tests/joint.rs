@@ -184,14 +184,25 @@ fn packed_qkv() -> Result<()> {
                 table,
                 tmp,
             )?;
+            // Repack the reused y. Reusing its pre-residual BF16 bits would
+            // produce the wrong second projection even if y itself matches.
+            g.run(linear, q, y, weights[1], 0)?;
             assert!(g.packed_adaln(buf, y, table, m, 3)?);
             g.graph_end()?;
+            let mut projected = expected.clone();
+            g.download(q, &mut projected)?;
             g.download(tmp, &mut intermediate)?;
             g.download(y, &mut expected)?;
             got.fill(0);
+            g.upload(q, &got)?;
             g.upload(tmp, &got)?;
             g.upload(y, &got)?;
             assert!(g.graph_replay()?);
+            g.download(q, &mut got)?;
+            assert!(
+                got == projected,
+                "projection after attention residual M={m}"
+            );
             g.download(tmp, &mut got)?;
             assert!(got == intermediate, "packed attention projection M={m}");
             g.download(y, &mut got)?;

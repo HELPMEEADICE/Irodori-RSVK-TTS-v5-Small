@@ -58,11 +58,13 @@ KERNEL bias_round(float *y, const float *bias, int length, int d,int fp16) {
     y[i]=round_mixed(fp16,bias ? y[i]+bias[i%d] : y[i]);
 }
 
-// Consume the rounded down projection directly from the MLP workspace.
+// Keep the visible Wo projection when folding its expansion into the gate.
 KERNEL packed_residual(float *y, const float *x, const float *gate,
-                       const unsigned short *branch, int length) {
+                       const unsigned short *branch, int length, float *projection) {
     INDEX;
-    float t=__fmul_rn(unpack_value(branch[i],0),gate[i%1280]);
+    float value=unpack_value(branch[i],0);
+    if(projection) projection[i]=value;
+    float t=__fmul_rn(value,gate[i%1280]);
     y[i]=round_mixed(0,__fadd_rn(x[i],round_mixed(0,t)));
 }
 

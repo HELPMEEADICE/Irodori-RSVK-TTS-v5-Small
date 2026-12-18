@@ -1,6 +1,42 @@
 //! A small graph-only peephole pass. Every candidate has already been
 //! shape-checked by the eager execution that recorded this command list.
-use super::{Command, Op};
+use super::{Command, Op, Residual};
+
+/// The projection is still visible after replay. Writing it in the residual
+/// kernel is safe only if the gate table and skip input don't read it.
+pub(super) fn projection_residual(commands: &[Command]) -> Option<Residual> {
+    let &[(
+        Op::Linear {
+            m,
+            n: 1280,
+            k: 1280,
+            bf16: true,
+        },
+        tmp,
+        _,
+        _,
+        0,
+    ), (
+        Op::Modulate {
+            rows,
+            index,
+            gated: true,
+        },
+        out,
+        x,
+        table,
+        branch,
+    ), ..] = commands
+    else {
+        return None;
+    };
+    (m == rows && tmp == branch && ![x, table, out].contains(&tmp)).then_some(Residual {
+        out,
+        x,
+        table,
+        index,
+    })
+}
 
 /// Guaranteed number of consecutive f32 values overwritten at offset zero.
 /// Unknown or partial writes are conservative barriers.
@@ -47,6 +83,47 @@ pub(super) fn fold(commands: &[Command]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn projection_residual_requires_an_independent_skip_and_gate() {
+        let linear = (
+            Op::Linear {
+                m: 32,
+                n: 1280,
+                k: 1280,
+                bf16: true,
+            },
+            3,
+            1,
+            2,
+            0,
+        );
+        let gate = |rows, x, table, branch| {
+            (
+                Op::Modulate {
+                    rows,
+                    index: 69,
+                    gated: true,
+                },
+                1,
+                x,
+                table,
+                branch,
+            )
+        };
+        let valid = gate(32, 4, 5, 3);
+        assert!(projection_residual(&[linear, valid]).is_some());
+        for rejected in [
+            gate(31, 4, 5, 3),
+            gate(32, 3, 5, 3),
+            gate(32, 4, 3, 3),
+            gate(32, 4, 5, 6),
+        ] {
+            assert!(projection_residual(&[linear, rejected]).is_none());
+        }
+        let mut biased = linear;
+        biased.4 = 6;
+        assert!(projection_residual(&[biased, valid]).is_none());
+    }
     fn map(kind: u32, out: usize, x: usize) -> Command {
         (
             Op::Map {

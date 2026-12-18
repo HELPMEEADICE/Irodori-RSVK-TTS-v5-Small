@@ -1037,7 +1037,17 @@ impl Cuda {
             let dst = self.fp(r.out, len)?;
             let x = self.fp(r.x, len)?;
             let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
-            launch!(self, "packed_residual", len, dst, x, gate, up, len as u32);
+            launch!(
+                self,
+                "packed_residual",
+                len,
+                dst,
+                x,
+                gate,
+                up,
+                len as u32,
+                0u64
+            );
         } else {
             launch!(self, "expand_bf16", len, y, up, 0u64, len as u32, D as u32);
         }
@@ -2287,13 +2297,20 @@ impl Backend for Cuda {
     }
 
     fn run(&mut self, op: Op, out: Id, a: Id, b: Id, c: Id) -> Result<()> {
-        self.execute((op, out, a, b, c), false)
+        self.execute((op, out, a, b, c), false, None)
     }
 }
 
 impl Cuda {
     fn capture(&mut self, mut cmds: &[Command]) -> Result<()> {
         while let Some(mut command) = cmds.first().copied() {
+            if self.bf16_output && self.mixed && !self.fp16 {
+                if let Some(r) = fuse::projection_residual(cmds) {
+                    self.execute(command, false, Some(r))?;
+                    cmds = &cmds[2..];
+                    continue;
+                }
+            }
             let fold = self.fold_rounds && self.mixed && fuse::fold(cmds);
             if fold {
                 command.1 = cmds[1].1;
@@ -2301,12 +2318,17 @@ impl Cuda {
             } else {
                 cmds = &cmds[1..];
             }
-            self.execute(command, fold)?;
+            self.execute(command, fold, None)?;
         }
         Ok(())
     }
 
-    fn execute(&mut self, (op, out, a, b, c): Command, round: bool) -> Result<()> {
+    fn execute(
+        &mut self,
+        (op, out, a, b, c): Command,
+        round: bool,
+        residual: Option<Residual>,
+    ) -> Result<()> {
         let rounding = if round { 1 + self.fp16 as u32 } else { 0 };
         if self.packed.is_some_and(|(id, _)| id == out) {
             self.packed = None;
@@ -2489,7 +2511,28 @@ impl Cuda {
                         )?;
                     });
                 }
-                if direct {
+                if let Some(r) = residual {
+                    // The eager pair already validated the gate index and shapes.
+                    ensure!(direct && bias == 0, "expected direct BF16 projection");
+                    let result = self.fp(r.out, len)?;
+                    let skip = self.fp(r.x, len)?;
+                    let gate = self.fp(r.table, 72 * n)? + ((r.index + 2) * n * 4) as u64;
+                    launch!(
+                        self,
+                        "packed_residual",
+                        len,
+                        result,
+                        skip,
+                        gate,
+                        dst,
+                        len as u32,
+                        y
+                    );
+                    // The gate output often reuses the projection input.
+                    if self.packed.is_some_and(|(id, _)| id == r.out) {
+                        self.packed = None;
+                    }
+                } else if direct {
                     let post_bias = if fused_bias { 0 } else { bias };
                     launch!(
                         self,
