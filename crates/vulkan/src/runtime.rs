@@ -61,6 +61,7 @@ struct Vulkan {
     cta_down: bool,
     cta_projection: bool,
     short_mlp: bool,
+    mid_projection: bool,
     mlp_scratch: Option<Id>,
     residual_scratch: Option<Id>,
     mma_tail: bool,
@@ -226,6 +227,7 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             cta_gate: false,
             cta_down: false,
             cta_projection: false,
+            mid_projection: option("IRO_VULKAN_MID_PROJECTION", reference_rf),
             short_mlp: option("IRO_VULKAN_MLP_SHORT", reference_rf),
             mlp_scratch: None,
             residual_scratch: None,
@@ -713,6 +715,14 @@ impl Vulkan {
         }
     }
 
+    // Three 128-row tiles give the 1280-wide CTA only 30 workgroups.
+    // Keep the wider gate on CTA and preserve all split-K boundaries.
+    fn use_mid_projection(&self, rows: usize, shader: usize) -> bool {
+        self.mid_projection
+            && (289..=384).contains(&rows)
+            && self.pipelines[shader] != vk::Pipeline::null()
+    }
+
     // Only one command buffer is in flight. Each dispatch has its own immutable
     // descriptor set until the batch fence signals. Host writes use disjoint
     // slices of a persistent staging mapping and are visible upon submission.
@@ -1031,7 +1041,12 @@ impl Backend for Vulkan {
             }
             self.enqueue(expand, [hidden, gate_input, gate, up])?;
             let mut project = grid(MLP_DOWN, 1280, 3680, 1280 / 64);
-            if self.cta_down {
+            if self.cta_down && self.use_mid_projection(rows, SHORT_DOWN) {
+                // The gate writes packed BF16. Only the final tile reads
+                // padding in scratch, and short.comp masks those stores.
+                project.shader = SHORT_DOWN;
+                project.groups[0] = 1280 / 32;
+            } else if self.cta_down {
                 project.constants[0] = count as u32;
                 project.constants[3] = offset as u32;
                 project.groups = [10, count.div_ceil(128) as u32, 1];
@@ -1597,7 +1612,7 @@ impl Backend for Vulkan {
                         constants: grid.constants,
                     };
                     self.enqueue(pack, [packed, buffers[1], buffers[1], buffers[1]])?;
-                    if m <= 288 {
+                    if m <= 288 || (self.use_mid_projection(m, SHORT_PROJ) && self.cta_projection) {
                         grid.shader = SHORT_PROJ;
                         grid.groups = [1280 / 32, tiles, 1];
                         grid.constants[7] = dit_interval(m, n, k) as u32;
@@ -1693,6 +1708,77 @@ impl Backend for Vulkan {
         self.failed = false;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "scheduled BF16 Vulkan GPU required"]
+fn compare_mid_projection() -> Result<()> {
+    let mut gpu = open_device(0, true)?;
+    gpu.set_bf16(true);
+    if !(gpu.reference_schedule() && gpu.cta_projection && gpu.cta_down && gpu.prefer_short_mlp())
+        || [SHORT_PROJ, SHORT_DOWN]
+            .iter()
+            .any(|&s| gpu.pipelines[s] == vk::Pipeline::null())
+    {
+        eprintln!("skip compare_mid_projection: both projection paths required");
+        return Ok(());
+    }
+    let mut weights = [0; 4];
+    for (i, id) in weights.iter_mut().enumerate() {
+        let len = 1280 * if i == 0 { 1280 } else { 3680 };
+        let tmp = gpu.alloc(len * 4)?;
+        *id = gpu.alloc(len * 2)?;
+        gpu.normal(tmp, len, 47, i as u32)?;
+        gpu.run(Op::Pack { len }, *id, tmp, 0, 0)?;
+        gpu.free(tmp)?;
+    }
+    let [square, gate, up, down] = weights;
+    for m in [289, 300, 320, 354, 375, 384] {
+        let len = m * 1280;
+        let x = gpu.alloc(len * 4)?;
+        let out = gpu.alloc(len * 4)?;
+        gpu.normal(x, len, 48, m as u32)?;
+        for mlp in [false, true] {
+            let mut run = |enabled| -> Result<Vec<u32>> {
+                gpu.mid_projection = enabled;
+                gpu.graph_begin();
+                if mlp {
+                    assert!(gpu.packed_mlp(out, x, [gate, up, down], m)?);
+                } else {
+                    gpu.run(
+                        Op::Linear {
+                            m,
+                            n: 1280,
+                            k: 1280,
+                            bf16: true,
+                        },
+                        out,
+                        x,
+                        square,
+                        0,
+                    )?;
+                }
+                gpu.graph_end()?;
+                gpu.upload(out, &vec![0; len * 4])?;
+                assert!(gpu.graph_replay()?);
+                let mut values = vec![0u32; len];
+                gpu.download(out, bytemuck::cast_slice_mut(&mut values))?;
+                Ok(values)
+            };
+            let baseline = run(false)?;
+            let actual = run(true)?;
+            ensure!(
+                baseline == actual,
+                "projection mismatch at {m} rows, mlp={mlp}"
+            );
+        }
+        gpu.free(x)?;
+        gpu.free(out)?;
+    }
+    for id in weights {
+        gpu.free(id)?;
+    }
+    Ok(())
 }
 
 #[test]

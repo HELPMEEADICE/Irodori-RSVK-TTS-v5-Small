@@ -18,7 +18,7 @@ fn adaln_projection_replay() -> Result<()> {
     g.normal(tmp, D * D, 42, 1)?;
     g.run(Op::Pack { len: D * D }, weights, tmp, 0, 0)?;
     g.free(tmp)?;
-    for m in [25, 32, 33, 177, 1024, 4500] {
+    for m in [25, 32, 33, 177, 288, 289, 300, 375, 384, 385, 1024, 4500] {
         let len = m * D;
         let x = g.alloc(len * 4)?;
         let normalized = g.alloc(len * 4)?;
