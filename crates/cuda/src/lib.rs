@@ -21,6 +21,8 @@ use cudarc::{
 use iro_gpu::{Backend, Id, Op};
 use std::{collections::HashMap, sync::Arc};
 mod fuse;
+#[cfg(test)]
+mod long_tests;
 mod lt;
 mod profile;
 #[cfg(test)]
@@ -219,6 +221,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "conv7_fused_half",
             "short_qkv",
             "short_swiglu",
+            "long_qkv",
+            "long_wo",
+            "long_down",
             "head_matrix_k8",
             "head_packed_matrix_k8",
             "prefix_packed_matrix_k8",
@@ -268,6 +273,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             && reference
             && std::env::var("IRO_CUDA_SHARED_QKV").as_deref() != Ok("0"),
         prefix_k8: std::env::var("IRO_CUDA_PREFIX_K8").as_deref() != Ok("0"),
+        long_gemm: sm120 && reference && std::env::var("IRO_CUDA_LONG_GEMM").as_deref() != Ok("0"),
         short_swiglu: sm120
             && reference
             && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
@@ -830,6 +836,7 @@ struct Cuda {
     short_qkv: bool,
     shared_qkv: bool,
     prefix_k8: bool,
+    long_gemm: bool,
     short_swiglu: bool,
     // Only one cached projection input. No extra storage. Invalidate before
     // writing its source ID, reusing scratch, or changing graph execution.
@@ -1183,30 +1190,38 @@ impl Cuda {
         if ada.is_none() {
             launch!(self, "pack16", len, pq, x, len as u32, 0u32);
         }
-        // The four contiguous slots are the z slices of the same grid.
-        // Only replace the DiT plan with its matching three K partitions.
-        if self.short_qkv
+        // Four weights share the same input. Keep the three split-K
+        // partitions for short DiT and the original K order for long DiT.
+        let short = self.short_qkv
             && (193..=240).contains(&m)
-            && self.velocity.as_ref().is_some_and(|lt| lt.dit(m, D, D))
-        {
+            && self.velocity.as_ref().is_some_and(|lt| lt.dit(m, D, D));
+        if short || (self.long_gemm && matches!(m, 1500 | 4500)) {
             let [q, k, v, g] = [q, k, v, g].map(|id| self.ptr(id, 2 * D * D));
             let (q, k, v, g) = (q?, k?, v?, g?);
+            let (name, width, height) = if short {
+                ("short_qkv", 64, 80)
+            } else {
+                ("long_qkv", 128, 128)
+            };
             let cfg = LaunchConfig {
-                grid_dim: ((D / 64) as u32, m.div_ceil(80) as u32, 4),
+                grid_dim: ((D / width) as u32, projected.div_ceil(height) as u32, 4),
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
-            measure!(self, "short_qkv", Call::Kernel, unsafe {
-                self.stream
-                    .launch_builder(&self.f["short_qkv"])
-                    .arg(&q0)
+            measure!(self, name, Call::Kernel, unsafe {
+                let mut call = self.stream.launch_builder(&self.f[name]);
+                let (dst, count, stride) = (q0 + raw, projected as u32, m as u32);
+                call.arg(&dst)
                     .arg(&pq)
                     .arg(&q)
                     .arg(&k)
                     .arg(&v)
                     .arg(&g)
-                    .arg(&(m as u32))
-                    .launch(cfg)?;
+                    .arg(&count);
+                if !short {
+                    call.arg(&stride);
+                }
+                call.launch(cfg)?;
             });
         } else {
             for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
@@ -1438,6 +1453,11 @@ impl Cuda {
                 (hidden / 4) as u32
             );
         }
+        if let Some(r) = residual.as_ref().filter(|r| {
+            self.long_gemm && matches!(rows, 1500 | 4500) && r.discard && r.out != weights[2]
+        }) {
+            return self.long_residual("long_down", rows, gate, w2, r);
+        }
         self.packed_projection("gemm_down", [rows, D, H], w2, gate, up, work)?;
         if let Some(r) = residual {
             let dst = self.fp(r.out, len)?;
@@ -1449,6 +1469,42 @@ impl Cuda {
         }
         Ok(())
     }
+    // Both projections consume packed workspace input. Only fuse when
+    // the float projection is dead and the final output cannot alias W.
+    fn long_residual(
+        &mut self,
+        name: &'static str,
+        rows: usize,
+        input: u64,
+        weight: u64,
+        r: &Residual,
+    ) -> Result<()> {
+        const D: usize = 1280;
+        let dst = self.fp(r.out, rows * D)?;
+        let skip = self.fp(r.x, rows * D)?;
+        let gate = self.fp(r.table, 72 * D)? + ((r.index + 2) * D * 4) as u64;
+        let cfg = LaunchConfig {
+            grid_dim: ((D / 128) as u32, rows.div_ceil(128) as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        measure!(self, name, Call::Kernel, unsafe {
+            self.stream
+                .launch_builder(&self.f[name])
+                .arg(&dst)
+                .arg(&input)
+                .arg(&weight)
+                .arg(&skip)
+                .arg(&gate)
+                .arg(&(rows as u32))
+                .launch(cfg)?;
+        });
+        if self.packed.is_some_and(|(id, _)| id == r.out) {
+            self.packed = None;
+        }
+        Ok(())
+    }
+
     fn packed_projection(
         &mut self,
         name: &'static str,
@@ -2886,6 +2942,16 @@ impl Cuda {
                 } else {
                     CUDA_R_32F
                 };
+                if let Some(r) = residual.as_ref().filter(|r| {
+                    self.long_gemm
+                        && direct
+                        && bias == 0
+                        && (m, n, k) == (4500, 1280, 1280)
+                        && r.discard
+                        && r.out != b
+                }) {
+                    return self.long_residual("long_wo", m, x, w, r);
+                }
                 // Row-major x * W^T, expressed as the transposed problem.
                 let half_product = self.decoder_fp16
                     && !bf16
