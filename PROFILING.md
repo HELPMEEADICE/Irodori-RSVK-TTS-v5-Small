@@ -349,3 +349,22 @@ Vulkan 用 IRO_NO_GRAPH=1、IRO_VULKAN_TIMESTAMPS=serial 和 tools/golden/rank_e
 沿用 RF15 的 Nsight Systems 节点采集方法，使用 PERFORMANCE.md 的 a 和 c 两份程序及同一 long 输入。每个进程预热一次、采集一次，只统计 CUDA 图。RF16 共 16226 个节点，内核累计 2491.20 ms。4500 行的门和上投影 864 次共 533.54 ms，1500 行 912 次共 189.20 ms。独立 packed_swiglu 的 432 和 456 次合计 45.65 ms。这部分共占 30.84%，另一个大项 head_packed_matrix_k8 占 25.20%。
 
 7d0f0d9 图中保留 432 次门投影，另有 432 次 up_swiglu（网格 29×36）与 456 次 dual_swiglu（58×12）。两者每块 128 线程、49152 字节共享内存，每线程各 236 个寄存器。独立 packed_swiglu 清零，总计 14882 个节点，减少 1344 个。此次采集的累计时间为 2942.08 ms，注意力代码未改但累计从 627.67 变到 765.14 ms。采集间波动明显，仅用来确认调度和定位占比，端到端计时另见 PERFORMANCE.md。
+
+## RF18 · CUDA 采样图和热态解码
+
+RTX 5080 Laptop，驱动 621.47，CUDA 13.3，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。固定 RF17 的参考音频、外部噪声和请求文本。每个独立进程预热一次、再执行一次。沿用 RF15 的 Nsight Systems 节点采集选项。按 SQLite 的 shortName 分组，graph 统计两次请求中 graphId 大于零的内核，decode 统计最后一个图内核结束后的全部计算内核，不含内存复制。两者的采集范围不同，不能相除推算请求占比。
+
+[逐类计数和纳秒数](benchmarks/rf18-profile.csv) 中 base 为 RF17，full 为 3b494a8，final 为 e0aba65。长句在短注意力改动前采集，短句使用最终构建。机器有频率波动，采集仅用于定位和核实调度。
+
+|输入与范围|RF17 启动数|RF18 启动数|主要变化|
+|---|---:|---:|---|
+|3 秒采样图|19704|14772|444 次 short_qkv 和 456 次 short_swiglu，独立 splitKreduce 从 4107 次降为 1419 次|
+|3 秒热态解码|376|208|24 个残差块各省 7 次启动|
+|60 秒 long 采样图|14882|14882|保留长句矩阵乘和 K8 调度|
+|60 秒 long 热态解码|5640|3120|360 次 conv7_fused_half 替代 2520 次 Lt 和 360 次独立 Snake|
+
+3 秒基线的图内核累计 258.17 ms。Kernel2、两种 nvjet 和 splitKreduce 合计 216.20 ms，约占 83.7%。改动后两种短投影合计 60.29 ms，归约从 24.08 降至 7.14 ms。单分支及多分支矩阵注意力合计从 14.88 降至 13.13 ms。
+
+long 基线图内核累计 2528.38 ms。Kernel2 占 49.47%，head_packed_matrix_k8 占 26.20%，up_swiglu 和 dual_swiglu 合计占 18.81%。相同长句注意力的累计耗时在两次采集中从 662.36 变为 782.09 ms，说明不能将跨进程内核时间差当作实际提速。
+
+按每次 conv7_input_half 之后、conv7_snake_half 之前的内核识别七点矩阵乘。基线 60 秒热态解码内核共 249.48 ms，七点乘法与后续 Snake 占 129.19 ms，约为 51.8%。96、192、384、768 通道各占 35.34、48.39、30.85、14.62 ms。新内核分别为 20.93、38.31、21.72、11.45 ms。热态没有重复上传权重，RF17 的 H2D 仅为 192160 字节，对应外部噪声和 40 个步长。
