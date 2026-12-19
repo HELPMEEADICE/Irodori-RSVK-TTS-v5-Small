@@ -128,7 +128,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "\n",
             include_str!("../kernels/dual.cu"),
             "\n",
-            include_str!("../kernels/up.cu")
+            include_str!("../kernels/up.cu"),
+            "\n",
+            include_str!("../kernels/conv7.cu")
         ),
         nvrtc::CompileOptions {
             name: Some("ops.cu".into()),
@@ -210,6 +212,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "init_silu",
             "dual_swiglu",
             "up_swiglu",
+            "conv7_fused_half",
             "head_matrix_k8",
             "head_packed_matrix_k8",
         ] {
@@ -284,6 +287,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         half_lt: None,
         tf32_lt: None,
         fast_decode: sm120 && std::env::var("IRO_CUDA_DECODE").as_deref() != Ok("0"),
+        fused_conv7: sm120 && std::env::var("IRO_CUDA_FUSED_CONV7").as_deref() != Ok("0"),
         mixed: false,
         fp16: major < 8,
         reference_flash: reference && flash.is_err(),
@@ -735,6 +739,7 @@ struct Cuda {
     decoder_tf32: DecoderTf32,
     default_tf32: DecoderTf32,
     fast_decode: bool,
+    fused_conv7: bool,
     mixed: bool,
     fp16: bool,
     flash: Option<&'static str>,
@@ -1411,7 +1416,9 @@ impl Cuda {
         self.packed = None;
         let half = self.decoder_fp16;
         let bytes = if half { 2 } else { 4 };
-        let weights = self.workspace(bytes * (wlen + input) + 4 * output)?;
+        let fused = snake.filter(|_| half && self.fused_conv7);
+        let temp_bytes = if fused.is_some() { 0 } else { 4 * output };
+        let weights = self.workspace(bytes * (wlen + input) + temp_bytes)?;
         let packed = weights + (wlen * bytes) as u64;
         let temp = packed + (input * bytes) as u64;
         let c = channels as i32;
@@ -1470,6 +1477,31 @@ impl Cuda {
                     pitch as u32,
                     dilation as u32
                 );
+            }
+            if let Some([_, alpha]) = fused {
+                // The padded phase pack contains six additional rows, so
+                // every window can read all 7*C elements without im2col.
+                let cfg = LaunchConfig {
+                    grid_dim: ((pitch * dilation).div_ceil(64) as u32, (channels / 96) as u32, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let target = y + (start * channels * 2) as u64;
+                measure!(self, "conv7_fused_half", Call::Kernel, unsafe {
+                    self.stream
+                        .launch_builder(&self.f["conv7_fused_half"])
+                        .arg(&target)
+                        .arg(&packed)
+                        .arg(&weights)
+                        .arg(&bias)
+                        .arg(&alpha)
+                        .arg(&((n / channels) as u32))
+                        .arg(&c)
+                        .arg(&(pitch as u32))
+                        .arg(&(dilation as u32))
+                        .launch(cfg)?;
+                });
+                continue;
             }
             // Seven interleaved output columns share W. A reads [out,K,C],
             // B_k starts k rows later and advances seven at a time. C writes

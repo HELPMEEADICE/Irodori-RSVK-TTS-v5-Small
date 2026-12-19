@@ -121,6 +121,73 @@ fn decoder_tf32() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires CUDA SM120"]
+fn fp16_sliding_windows() -> Result<()> {
+    if cudarc::driver::CudaContext::new(0)?.compute_capability()? != (12, 0) {
+        return Ok(());
+    }
+    // Run serially like the other environment-controlled CUDA tests.
+    let key = "IRO_CUDA_FUSED_CONV7";
+    let saved = std::env::var_os(key);
+    let [reference, candidate] = ["0", "1"].map(|mode| {
+        std::env::set_var(key, mode);
+        iro_cuda::open(0)
+    });
+    if let Some(v) = saved {
+        std::env::set_var(key, v);
+    } else {
+        std::env::remove_var(key);
+    }
+    let (mut reference, mut candidate) = (reference?, candidate?);
+    for g in [&mut *reference, &mut *candidate] {
+        g.set_decoder_fp16(true)?;
+    }
+    // Partial CTAs, uneven phases, a full-size tail and multiple scratch
+    // chunks. Check the packed FP16 result before the 1x1 GEMM as well.
+    for (rows, c) in [
+        (13, 96),
+        (1441, 768),
+        (14400, 384),
+        (33025, 192),
+        (90001, 96),
+    ] {
+        let len = rows * c;
+        let run = |g: &mut dyn Backend| -> Result<Vec<Vec<u8>>> {
+            let mut seed = 0x525318;
+            let x = random(g, len, &mut seed)?;
+            let mut weights = [0; 6];
+            for (id, count) in weights.iter_mut().zip([c, c * c * 7, c, c, c * c, c]) {
+                *id = random(g, count, &mut seed)?;
+            }
+            let y = g.alloc(len * 4)?;
+            let h = g.alloc(len * 4)?;
+            let mut values = vec![];
+            for dilation in [1, 3, 9] {
+                assert!(g.residual7(y, h, x, weights, rows, c, dilation)?);
+                let mut packed = vec![0; len * 2];
+                g.download(h, &mut packed)?;
+                values.push(packed);
+                values.push(download(g, y, len)?);
+                if g.reuse_residual7_output(rows, c) {
+                    assert!(g.residual7(y, y, x, weights, rows, c, dilation)?);
+                    assert!(download(g, y, len)? == *values.last().unwrap());
+                }
+            }
+            for id in weights.into_iter().chain([x, y, h]) {
+                g.free(id)?;
+            }
+            Ok(values)
+        };
+        let expected = run(&mut *reference)?;
+        let actual = run(&mut *candidate)?;
+        for (i, (a, b)) in expected.iter().zip(&actual).enumerate() {
+            assert!(a == b, "FP16 residual T={rows} C={c} result={i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires CUDA"]
 fn fused_residual() -> Result<()> {
     std::env::set_var("IRO_CUDA_CONV7", "1");
