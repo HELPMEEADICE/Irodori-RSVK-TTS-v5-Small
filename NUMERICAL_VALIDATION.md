@@ -321,3 +321,14 @@ CUDA SM120，RF19 的 217682c 对照 RF20 的 d4fd158。60 秒 long、相同参�
 CUDA 单端和双端 Release 构建、无 SDK 路径 CUDA 合成、API 的 16 项任务、WebSocket 取消及超长消息、服务和 IPC 退出均通过。单端程序 SHA256 为 `DF079ACEEB9D7975AF3E023FCEBB0F556163F7D6C286220537DF207D77C30EF3`，与长句对照的程序相同。
 
 RF20 的 CUDA ZIP 采用与 RF19 相同的 73 项发布清单。逐项读回比对 SHA256 通过，不含模型、声音样本或生成音频。ZIP 共 403593408 字节，SHA256 为 `B522D3B566D2C9FD7AC4BD7824A30562FE177AD688F2C2979CF292A582C8A251`。本轮原始基准数据和诊断源码保存在仓库中。
+
+## RF21 Vulkan 同噪声验证
+
+RTX 5080 Laptop，驱动 621.47。7d53da1 与 f311da1 两个固定的 Vulkan 单端程序，BF16 主模型、codec=fp32、codec_math=fp16_acc32、decoder_tf32_scope=off，40 步，48 kHz。仅改变调度和存储布局。没有放宽阈值。所有哈希、追踪和接缝数据都排除在正式计时之外。
+
+- [长句摘要](benchmarks/rf21-checks.csv)记录两个程序、输入、采样步骤、速度、潜变量与生产音频。使用 long.txt、两秒参考音频、同一份外部噪声、种子 42。两版 1312 次有序写入覆盖 588 个张量名，逐项匹配，包括重复出现的解码分块。逐行保留原顺序、追加浮点波形和 WAV 两行摘要、用 LF 结束每行后，SHA256 为 `d6e1f58f6d33068b2ce4b1c5258dbf6273cbf2af4075ec05247c924b0b2d8ada`。可用 [check-long.ps1](benchmarks/check-long.ps1) 加 `-Backend vulkan -Base <旧程序> -Exe <新程序> -Voice <参考> -Noise <噪声> -Out <新目录>` 复测。
+- 打开追踪会展开联合注意力。单独在生产模式下通过回放复查两种输出。两版及其对应追踪的 2880000 个浮点样本和 WAV 逐位一致。另有 12 个混合时长请求，合计 13 组双哈希均与 [RF11 Vulkan](benchmarks/rf11-hashes.csv) 一致。
+- [Golden 汇总](benchmarks/rf21-golden.csv)按用例统计，共 575 项检查及 4 项时长检查。两版的参考和实际摘要分别相同，8 份回放 WAV 也都匹配各自的追踪。三句预测 177.433422 帧，实际 177 帧，7.08 秒。Golden 的 long 与上面带参考的 long 分开运行。前者对 Python 参考的最终 latent 逐位一致，回放 WAV 信噪比 67.15 dB。短句、标签、续写等用例的信噪比见表。抽听短句、三句、续写及带参考长句的 0–4、28–32、56–60 秒，未听到明显爆音或中断。
+- [长度切换](benchmarks/rf21-switch.csv)用两套程序各执行 1–5 秒正序和倒序，无外部噪声。10 组浮点波形及 WAV 双哈希完全匹配。每个新进程只在主命令缓冲执行 60 次方阵及 36 次 MLP 权重重排。10 次捕获、185 次回放中没有任何重排被录入。可运行 [check-vulkan-cache.ps1](benchmarks/check-vulkan-cache.ps1) 并传入同样的 Base、Exe、Voice 和一个新 Out 目录。测试预期使用本机已验证的参考调度。
+- 通过 [check-reuse.ps1](benchmarks/check-reuse.ps1) 在 Vulkan 依次运行 1、2、3、31、32、33、34、35、36、40、60、1、31、41–50、60、3、31 秒共 26 个请求。开启回收实际淘汰 141 个空闲缓冲区，每个请求的两种摘要与关闭回收一致。[回收明细](benchmarks/rf21-reuse.csv)中 evictions 是累计计数。
+- Vulkan 单端 GPU 算子及回放套件通过。关闭 IRO_VULKAN_REGISTER_ATTN 和 IRO_VULKAN_TILED_DOWN 后另跑 compare_ 组，旧路径通过，依赖新管线的微测按条件跳过。主模型分别使用 FP32 和 BF16、解码使用 FP32 的 20 组接缝检查，以及显式启用 fp16_acc32 的 10 组检查，从 103 到 1500 帧，整段最大误差和接缝最大误差都为零。
