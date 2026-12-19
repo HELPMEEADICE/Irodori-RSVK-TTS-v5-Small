@@ -159,3 +159,9 @@ RTX 5080 Laptop，BF16，40 步，48 kHz。50 和 150 行的零工作区投影�
 RTX 5080 Laptop，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。合并短句投影的分段归约，集中读取门控，直接计算解码器的七点滑窗和后续激活。相对 RF17，带参考 1 秒和 3 秒的热态中位总耗时分别下降 10.68%、11.03%。60 秒 long 解码从 277.03 降至 238.08 ms，端到端从 1729.18 降至 1683.51 ms。长句采样仍由矩阵乘和 K8 注意力主导，未观察到稳定的采样提速。笔记本频率波动及额外 GPU 进程的处理见[正式计时](PERFORMANCE.md)。
 
 CUDA 算子、20 组严格解码接缝、10 组混合解码接缝、13 组生产双哈希、8 份同噪声 WAV 与 21 组回收对照通过。详见[热点](PROFILING.md)、[调度开关](ARCHITECTURE.md)、[内核筛选](OPTIMIZATION.md)和[数值验收](NUMERICAL_VALIDATION.md)。
+
+## RF19 · CUDA 长句 RF 采样（74d9a09、1ffb574、c637e63、217682c）
+
+RTX 5080 Laptop，带参考 60 秒，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。共享首层相同输入的四投影与前 1472 个键的 K8 状态，长矩阵共用三段流水，融合部分门控残差写回。相对 RF18，热态采样中位数从 1355.19 到 1324.18 ms（−2.29%），总计从 1584.02 到 1553.10 ms（−1.95%）。两版 1312 次有序追踪、13 组生产双哈希和 21 组跨请求回收对照一致。
+
+复测见[正式计时](PERFORMANCE.md)、[内核筛选](OPTIMIZATION.md)、[热点](PROFILING.md)与[数值验收](NUMERICAL_VALIDATION.md)。三路首层前缀需要完全相同的潜变量输入，详见[调度条件](ARCHITECTURE.md)。普通按头 K8 和四投影仍是两个最大单项。
