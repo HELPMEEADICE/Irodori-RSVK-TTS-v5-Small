@@ -83,6 +83,8 @@ struct Vulkan {
     vae_weights: Option<Id>,
     group_modulations: bool,
     joint_limit: usize,
+    register_attention: bool,
+    long_joint: bool,
     efficient: bool,
     split_k: bool,
     capture: Option<Vec<Node>>,
@@ -255,6 +257,8 @@ fn open_config(index: usize, small_mma: bool, requested_rf: bool) -> Result<Box<
             } else {
                 128
             },
+            register_attention: false,
+            long_joint: option("IRO_VULKAN_LONG_JOINT", true),
             gemv_pair: option("IRO_VULKAN_GEMV_PAIR", reference_rf),
             efficient: matches!(sdpa.as_str(), "efficient" | "efficient8"),
             split_k: sdpa == "efficient8",
@@ -535,6 +539,13 @@ impl Vulkan {
                 }
                 _ => u32::from(specialize),
             };
+            if i == ATTN_KV
+                && option("IRO_VULKAN_REGISTER_ATTN", true)
+                && self.try_register_attention()?
+            {
+                self.register_attention = true;
+                continue;
+            }
             const CTA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mlp_cta.spv"));
             if (matches!(i, MLP_DOWN | PROJECTION)
                 || (i == MLP_GATE && self.pack_gate && option("IRO_VULKAN_GATE_CTA", true)))
@@ -717,6 +728,57 @@ impl Vulkan {
         };
         let view = self.arena.view(id)?;
         Ok((view.range >= bytes as u64).then_some(view))
+    }
+
+    // Cooperative matrix component order is implementation-dependent.
+    // Run the probe in the actual candidate pipeline, before recording any
+    // user graph. A zero row count is reserved for this single dispatch.
+    unsafe fn try_register_attention(&mut self) -> Result<bool> {
+        const CODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/attention_register.spv"));
+        if CODE.is_empty() {
+            return Ok(false);
+        }
+        let pipeline = match self.create_pipeline(CODE, 0) {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                eprintln!("Vulkan register attention unavailable: {error}");
+                return Ok(false);
+            }
+        };
+        let mut flags = [0u32; 128];
+        let id = match self.alloc(std::mem::size_of_val(&flags)) {
+            Ok(id) => id,
+            Err(error) => {
+                self.dev.destroy_pipeline(pipeline, None);
+                eprintln!("Vulkan fragment probe allocation failed: {error}");
+                return Ok(false);
+            }
+        };
+        self.pipelines.push(pipeline);
+        let view = self.arena.view(id)?;
+        self.upload(id, bytemuck::cast_slice(&flags))?;
+        self.enqueue(
+            Grid {
+                shader: ATTN_KV,
+                groups: [1; 3],
+                constants: [0; 12],
+            },
+            [view; 4],
+        )?;
+        // Propagate queue failures. Only a completed probe can select a layout.
+        self.download(id, bytemuck::cast_slice_mut(&mut flags))?;
+        self.free(id)?;
+        if flags == [1; 128] {
+            return Ok(true);
+        }
+        self.pipelines.pop();
+        self.dev.destroy_pipeline(pipeline, None);
+        eprintln!("Vulkan register attention disabled: incompatible fragment layout");
+        Ok(false)
+    }
+
+    fn use_long_joint(&self, rows: usize) -> bool {
+        self.long_joint && self.register_attention && (1024..=1500).contains(&rows)
     }
 
     unsafe fn create_pipeline(&self, bytes: &[u8], mode: u32) -> Result<vk::Pipeline> {
@@ -994,6 +1056,9 @@ impl Backend for Vulkan {
     fn prefer_joint_attention(&self) -> bool {
         self.reference_schedule() && self.pipelines[JOINT] != vk::Pipeline::null()
     }
+    fn prefer_joint_attention_rows(&self, rows: usize) -> bool {
+        self.prefer_joint_attention() && (rows <= self.joint_limit || self.use_long_joint(rows))
+    }
     fn prefer_packed_attention(&self) -> bool {
         self.reference_schedule()
             && [ATTN_INPUT, ATTN_PROJ, ATTN_NORM, ATTN_GATE]
@@ -1031,7 +1096,11 @@ impl Backend for Vulkan {
         let keys = ctx
             .iter()
             .fold(rows, |acc, &(_, _, n)| acc.saturating_add(n));
-        if keys > (MLP_BYTES / (1280 * 2) - rows) / 2 {
+        if rows > MLP_BYTES / (1280 * 2) || keys > (MLP_BYTES / (1280 * 2) - rows) / 2 {
+            return Ok(false);
+        }
+        let register = self.use_long_joint(rows) && keys <= 2048;
+        if self.use_long_joint(rows) && !register && rows > self.joint_limit {
             return Ok(false);
         }
         let end = rows
@@ -1052,7 +1121,16 @@ impl Backend for Vulkan {
             return Ok(false);
         };
         self.enqueue(
-            Grid::element(&[13, rows * 640, rows, keys, start, row_offset, 0])?,
+            Grid::element(&[
+                13,
+                rows * 640,
+                rows,
+                keys,
+                start,
+                row_offset,
+                0,
+                register as usize,
+            ])?,
             [scratch, q, k, v],
         )?;
         let mut offset = rows;
@@ -1067,16 +1145,17 @@ impl Backend for Vulkan {
                 "undersized CFG context"
             );
             self.enqueue(
-                Grid::element(&[13, n * 640, rows, keys, 0, 0, offset])?,
+                Grid::element(&[13, n * 640, rows, keys, 0, 0, offset, register as usize])?,
                 [scratch, key, key, value],
             )?;
             offset += n;
         }
         let mut constants = [0; 12];
         constants[..5].copy_from_slice(&[rows as u32, keys as u32, 20, 0, row_offset as u32]);
+        constants[5] = u32::from(register);
         self.enqueue(
             Grid {
-                shader: JOINT,
+                shader: if register { ATTN_KV } else { JOINT },
                 groups: [rows.div_ceil(64) as u32, 20, 1],
                 constants,
             },

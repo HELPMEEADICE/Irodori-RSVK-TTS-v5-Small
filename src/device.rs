@@ -671,8 +671,7 @@ impl Device {
     pub(crate) fn direct_branch(&self, rows: usize) -> bool {
         let pool = self.pool.borrow();
         self.trace.is_none()
-            && ((pool.backend.prefer_joint_attention()
-                && rows <= pool.backend.joint_attention_limit())
+            && (pool.backend.prefer_joint_attention_rows(rows)
                 || pool.backend.prefer_packed_attention())
     }
     pub(crate) fn joint_branch(

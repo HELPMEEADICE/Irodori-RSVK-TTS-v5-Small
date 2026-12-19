@@ -244,9 +244,12 @@ void main(){
                     query=vec2(re.x,im.x);
                     key=vec2(re.y,im.y);
                 }
-                y[i]=uintBitsToFloat(bf16(query.x)|(bf16(query.y)<<16));
+                // The register kernel reads head-major K/V followed by Q.
+                uint qpos=p[7]!=0?p[3]*1280+i:i;
+                y[qpos]=uintBitsToFloat(bf16(query.x)|(bf16(query.y)<<16));
             }
             uint base=(d+p[6])*640+i;
+            if(p[7]!=0) base=((i/32%20)*p[3]+p[6]+i/640)*32+i%32;
             y[base]=uintBitsToFloat(bf16(key.x)|(bf16(key.y)<<16));
             y[base+p[3]*640]=uintBitsToFloat(bf16(c[src])|(bf16(c[src+1])<<16));
             break;

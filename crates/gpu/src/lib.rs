@@ -207,6 +207,9 @@ pub trait Backend {
     fn prefer_joint_attention(&self) -> bool {
         false
     }
+    fn prefer_joint_attention_rows(&self, rows: usize) -> bool {
+        self.prefer_joint_attention() && rows <= self.joint_attention_limit()
+    }
     fn prefer_packed_attention(&self) -> bool {
         false
     }

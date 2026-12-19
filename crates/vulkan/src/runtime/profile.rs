@@ -93,6 +93,7 @@ pub(super) fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::RMS1280 => "rms1280",
         crate::dispatch::RES7 => "residual7",
         crate::dispatch::RES1 => "residual1",
+        crate::dispatch::ATTN_KV if p[5] != 0 => "attn_joint_register",
         crate::dispatch::ATTN_KV => "attn_kv",
         crate::dispatch::PACK_KV => "pack_kv",
         crate::dispatch::TILED_PROJ => "tiled_proj",
