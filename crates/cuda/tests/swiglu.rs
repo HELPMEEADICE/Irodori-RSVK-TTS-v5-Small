@@ -11,7 +11,10 @@ use cudarc::{
         },
         CudaBlas,
     },
-    driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg},
+    driver::{
+        sys::{CUgraphInstantiate_flags, CUstreamCaptureMode},
+        CudaContext, DevicePtr, LaunchConfig, PushKernelArg,
+    },
     nvrtc::{compile_ptx_with_opts, CompileOptions},
 };
 use std::ptr::from_ref;
@@ -34,8 +37,6 @@ fn swiglu_before_down_projection() -> Result<()> {
         include_str!("../kernels/ops.cu"),
         "\n",
         include_str!("../kernels/flash.cu"),
-        "\n",
-        include_str!("../kernels/dual.cu"),
         "\n",
         include_str!("../kernels/up.cu"),
         r#"
@@ -141,21 +142,21 @@ KERNEL reference_silu(unsigned short *out) {
         let reference = s.clone_dtoh(&out)?;
         // Overwrite all reference values before checking the M and N tails.
         gemm(g, yp)?;
-        let dual = m == 1500;
-        let kernel = module.load_function(if dual { "dual_swiglu" } else { "up_swiglu" })?;
+        let kernel = module.load_function("dual_swiglu")?;
         let cfg = LaunchConfig {
-            grid_dim: (if dual { 58 } else { 29 }, m.div_ceil(128) as u32, 1),
+            grid_dim: (58, m.div_ceil(128) as u32, 1),
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        unsafe {
-            let mut call = s.launch_builder(&kernel);
-            call.arg(&yp).arg(&xp);
-            if dual {
-                call.arg(&g);
+        let launch = || -> Result<()> {
+            unsafe {
+                let mut call = s.launch_builder(&kernel);
+                call.arg(&yp).arg(&xp).arg(&g);
+                call.arg(&u).arg(&(m as u32)).arg(&lut).launch(cfg)?;
             }
-            call.arg(&u).arg(&(m as u32)).arg(&lut).launch(cfg)?;
-        }
+            Ok(())
+        };
+        launch()?;
         let actual = s.clone_dtoh(&out)?;
         if let Some(i) = actual.iter().zip(&reference).position(|(a, b)| a != b) {
             anyhow::bail!(
@@ -166,6 +167,12 @@ KERNEL reference_silu(unsigned short *out) {
                 reference[i]
             );
         }
+        gemm(u, yp)?;
+        s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        launch()?;
+        let graph = s.end_capture(CUgraphInstantiate_flags(0))?.unwrap();
+        graph.launch()?;
+        assert!(s.clone_dtoh(&out)? == reference, "SwiGLU graph M={m}");
     }
     Ok(())
 }

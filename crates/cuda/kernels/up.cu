@@ -22,6 +22,18 @@ struct UpSource {
             asm("mov.b64 %0, %0;" : "+l"(p[i]));
         }
     }
+    // Interleave eight gate and eight up rows. Each ldmatrix now loads
+    // both contractions for the same eight output columns.
+    __device__ __forceinline__ void init_dual(const unsigned short *w1,const unsigned short *w3,int n) {
+        int lane=threadIdx.x%32, warp=threadIdx.x/32;
+        const unsigned short *w=warp%2 ? w3 : w1;
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            int row=n+16*i+8*(warp/2)+lane/4;
+            p[i]=w+(row<3680 ? row : 0)*1280+8*(lane%4);
+            asm("mov.b64 %0, %0;" : "+l"(p[i]));
+        }
+    }
     __device__ __forceinline__ void copy(uint4 tile[][4],int k) const {
         int r=threadIdx.x/4;
         unsigned dst=(unsigned)__cvta_generic_to_shared(&tile[r][up_slot(r,threadIdx.x%4)]);
@@ -50,13 +62,14 @@ __device__ __forceinline__ void up_load(unsigned frag[4][4],
 // The packed square, gate, up and down projections all use the same K16
 // contraction order. Each caller supplies its own epilogue and reuses the
 // shared staging space after all asynchronous copies have been consumed.
-template<int K,int N>
+template<int K,int N,bool Dual=false>
 __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages,
         const unsigned short *x,const unsigned short *w,int rows,
-        int m,int n,int wm,int wn) {
+        int m,int n,int wm,int wn,const unsigned short *w3=nullptr) {
     UpSource xs, ws;
     xs.init(x,m,rows,K);
-    ws.init(w,n,N,K);
+    if(Dual) ws.init_dual(w,w3,n);
+    else ws.init(w,n,N,K);
     #pragma unroll
     for(int s=0;s<2;s++) {
         xs.copy(stages[s].x,s*32);
@@ -99,56 +112,41 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128) up_swiglu(
-        unsigned short *gate,const unsigned short *x,const unsigned short *w3,int rows,const unsigned short *lut) {
-    union Temporary {
-        UpStage gemm[3];
-        ushort2 gate[128][64];
-    };
-    __shared__ Temporary tmp;
-    int m=128*blockIdx.y, n=128*blockIdx.x;
+extern "C" __global__ void __launch_bounds__(128)
+dual_swiglu(unsigned short *out,const unsigned short *x,const unsigned short *w1,
+            const unsigned short *w3,int rows,const unsigned short *lut) {
+    __shared__ UpStage tmp[3];
+    // Both grids have 58 column tiles and a multiple of six row tiles
+    // (12 or 36). Reuse the same two weight panels across each group.
+    int id=58*(blockIdx.y%6)+blockIdx.x;
+    int m=128*((blockIdx.y/6)*6+id%6), n=64*(id/6);
     int warp=threadIdx.x/32, lane=threadIdx.x%32;
     int wm=64*(warp/2), wn=64*(warp%2);
     float acc[4][8][4]={};
-    up_product<1280,3680>(acc,tmp.gemm,x,w3,rows,m,n,wm,wn);
-    // Reuse the released staging buffer to coalesce gate I/O.
+    up_product<1280,3680,true>(acc,tmp,x,w1,rows,m,n,wm,wn,w3);
     __syncthreads();
-    int c=threadIdx.x%16, r=threadIdx.x/16;
-    unsigned slot=4*(c^r);
-    int col=n+c*8;
-    #pragma unroll
-    for(int i=0;i<16;i++) {
-        int row=m+r+i*8;
-        unsigned dst=(unsigned)__cvta_generic_to_shared(&tmp.gate[r+i*8][slot]);
-        bool valid=row<rows && col<3680;
-        asm volatile("cp.async.cg.shared.global [%0],[%1],16,%2;"
-                 :: "r"(dst),"l"(gate+(valid ? row*3680+col : 0)),"r"(valid?16:0) : "memory");
-    }
-    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
+    if(n+wn/2>=3680) return;
+    unsigned *buf=(unsigned*)tmp+1024*warp;
     #pragma unroll
     for(int i=0;i<4;i++) {
         #pragma unroll
         for(int h=0;h<2;h++) {
-            int row=wm+16*i+8*h+lane/4;
+            int row=16*i+8*h+lane/4;
             #pragma unroll
-            for(int j=0;j<8;j++) {
-                int pair=wn/2+((j^(lane/4))*4)+lane%4;
-                ushort2 *dst=&tmp.gate[row][pair];
-                ushort2 g=*dst;
-                float *v=&acc[i][j][2*h];
-                *dst=make_ushort2(silu_product(lut,g.x,to_bf(v[0])),
-                                  silu_product(lut,g.y,to_bf(v[1])));
+            for(int j=0;j<4;j++) {
+                float *g=acc[i][2*j]+2*h;
+                float *u=acc[i][2*j+1]+2*h;
+                unsigned lo=silu_product(lut,to_bf(g[0]),to_bf(u[0]));
+                unsigned hi=silu_product(lut,to_bf(g[1]),to_bf(u[1]));
+                buf[row*16+up_slot(row,j)*4+lane%4]=lo|(hi<<16);
             }
         }
     }
-    __syncthreads();
-    if(col<3680) {
-        #pragma unroll
-        for(int i=0;i<16;i++) {
-            int row=m+r+i*8;
-            if(row<rows) *(uint4*)(gate+row*3680+col)=*(uint4*)&tmp.gate[r+i*8][slot];
-        }
+    __syncwarp();
+    #pragma unroll
+    for(int i=0;i<8;i++) {
+        int r=8*i+lane/4, row=m+wm+r;
+        if(row<rows) *(uint4*)(out+row*3680+n+wn/2+lane%4*8)=((uint4*)buf)[4*r+up_slot(r,lane%4)];
     }
 }
 

@@ -130,8 +130,6 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "\n",
             include_str!("../kernels/flash.cu"),
             "\n",
-            include_str!("../kernels/dual.cu"),
-            "\n",
             include_str!("../kernels/up.cu"),
             "\n",
             include_str!("../kernels/conv7.cu"),
@@ -217,7 +215,6 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "packed_matrix_k8",
             "init_silu",
             "dual_swiglu",
-            "up_swiglu",
             "conv7_fused_half",
             "short_qkv",
             "short_swiglu",
@@ -1415,31 +1412,27 @@ impl Cuda {
             None
         };
         if let Some(lut) = table {
-            let dual = short || rows == 1500;
             let (name, tile, height, threads) = if short {
                 ("short_swiglu", 32, 80, 64)
-            } else if dual {
-                ("dual_swiglu", 64, 128, 128)
             } else {
-                ("up_swiglu", 128, 128, 128)
+                ("dual_swiglu", 64, 128, 128)
             };
-            if !dual {
-                self.packed_projection("gemm_up", [rows, H, D], w1, y, gate, work)?;
-            }
             let cfg = LaunchConfig {
                 grid_dim: (H.div_ceil(tile) as u32, rows.div_ceil(height) as u32, 1),
                 block_dim: (threads, 1, 1),
                 shared_mem_bytes: 0,
             };
-            // The partial fusion reads and replaces gate. The full fusion
-            // writes the same BF16 layout without materializing either GEMM.
+            // Both kernels round each product before the SiLU lookup and
+            // emit just the BF16 input for the down projection.
             measure!(self, name, Call::Kernel, unsafe {
                 let mut call = self.stream.launch_builder(&self.f[name]);
-                call.arg(&gate).arg(&y);
-                if dual {
-                    call.arg(&w1);
-                }
-                call.arg(&w3).arg(&(rows as u32)).arg(&lut).launch(cfg)?;
+                call.arg(&gate)
+                    .arg(&y)
+                    .arg(&w1)
+                    .arg(&w3)
+                    .arg(&(rows as u32))
+                    .arg(&lut)
+                    .launch(cfg)?;
             });
         } else {
             self.packed_projection("gemm_up", [rows, H, D], w1, y, gate, work)?;

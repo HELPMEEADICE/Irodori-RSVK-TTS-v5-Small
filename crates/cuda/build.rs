@@ -10,7 +10,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=IRO_CUDA_EMBED_SM120");
     println!("cargo:rerun-if-changed=kernels/ops.cu");
     println!("cargo:rerun-if-changed=kernels/flash.cu");
-    println!("cargo:rerun-if-changed=kernels/dual.cu");
     println!("cargo:rerun-if-changed=kernels/up.cu");
     println!("cargo:rerun-if-changed=kernels/conv7.cu");
     println!("cargo:rerun-if-changed=kernels/short.cu");
@@ -24,8 +23,6 @@ fn main() {
                 include_str!("kernels/ops.cu"),
                 "\n",
                 include_str!("kernels/flash.cu"),
-                "\n",
-                include_str!("kernels/dual.cu"),
                 "\n",
                 include_str!("kernels/up.cu"),
                 "\n",

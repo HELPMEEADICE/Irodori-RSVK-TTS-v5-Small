@@ -480,8 +480,6 @@ fn nvrtc_build() -> Result<()> {
             "\n",
             include_str!("../kernels/flash.cu"),
             "\n",
-            include_str!("../kernels/dual.cu"),
-            "\n",
             include_str!("../kernels/up.cu")
         ),
         CompileOptions {
