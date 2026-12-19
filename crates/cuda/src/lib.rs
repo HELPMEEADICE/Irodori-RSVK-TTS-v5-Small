@@ -2939,7 +2939,7 @@ impl Cuda {
                     self.long_gemm
                         && direct
                         && bias == 0
-                        && (m, n, k) == (4500, 1280, 1280)
+                        && matches!((m, n, k), (1500 | 4500, 1280, 1280))
                         && r.discard
                         && r.out != b
                 }) {

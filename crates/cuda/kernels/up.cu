@@ -197,13 +197,25 @@ __device__ __forceinline__ void project(bf *packed,float *out,const bf *x,const 
         // Graph-only Wo or MLP down projection: preserve the separate gate and skip roundings.
         int c=threadIdx.x%32;
         float4 g=*(const float4*)(gate+n+c*4);
-        #pragma unroll 4
-        for(int i=0;i<128;i+=4) {
-            int r=threadIdx.x/32+i;
-            if(m+r<rows) {
+        constexpr int Batch=8;
+        // Start several independent skip loads before consuming the first
+        // one. The scratch tile already holds the rounded matrix product.
+        #pragma unroll 1
+        for(int i=0;i<128;i+=4*Batch) {
+            float4 cached[Batch];
+            int first=threadIdx.x/32+i;
+            #pragma unroll
+            for(int j=0;j<Batch;j++) {
+                int row=m+first+4*j;
+                if(row<rows) cached[j]=*(const float4*)(skip+row*1280+n+c*4);
+            }
+            #pragma unroll
+            for(int j=0;j<Batch;j++) {
+                int r=first+4*j;
+                if(m+r>=rows) break;
                 int offset=(m+r)*1280+n+c*4;
                 ushort4 v=*(ushort4*)&tmp.pairs[r][2*(c^((r%8)*2))];
-                float4 z=*(const float4*)(skip+offset);
+                float4 z=cached[j];
                 z.x=round_mixed(0,__fadd_rn(z.x,round_mixed(0,__fmul_rn(g.x,unpack_value(v.x,0)))));
                 z.y=round_mixed(0,__fadd_rn(z.y,round_mixed(0,__fmul_rn(g.y,unpack_value(v.y,0)))));
                 z.z=round_mixed(0,__fadd_rn(z.z,round_mixed(0,__fmul_rn(g.z,unpack_value(v.z,0)))));
