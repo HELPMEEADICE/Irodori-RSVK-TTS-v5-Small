@@ -220,6 +220,13 @@ mod tests {
             n
         };
         for (rows, groups) in [(25, 8), (32, 8)] {
+            let mut tiled = pack(3, 2, rows);
+            tiled.grid.constants[11] = 1;
+            let mixed = fuse(vec![adaln(rows), tiled, pack(3, 2, rows)]);
+            assert_eq!(mixed.len(), 2);
+            assert_eq!(mixed[0].grid.shader, crate::dispatch::ADALN_PACK);
+            assert_eq!(mixed[0].grid.constants[11], 1);
+            assert_eq!(mixed[1].grid.constants[11], 0);
             let graph = fuse(vec![
                 adaln(rows),
                 pack(3, 2, rows),

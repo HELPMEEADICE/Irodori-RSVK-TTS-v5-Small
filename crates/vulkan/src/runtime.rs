@@ -13,6 +13,8 @@ use iro_gpu::{Backend, Id, Op};
 use std::{io::Cursor, ptr};
 mod attention;
 mod graph;
+#[cfg(test)]
+mod joint_probe;
 mod profile;
 mod residual;
 #[cfg(test)]
