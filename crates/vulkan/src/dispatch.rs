@@ -48,7 +48,8 @@ pub const TILED_PROJ: usize = 46;
 pub const TILED_GATE: usize = 47;
 pub const PACK_KV: usize = 48;
 pub const ATTN_KV: usize = 49;
-pub const SHADERS: [&[u8]; 50] = [
+pub const TILED_DOWN: usize = 50;
+pub const SHADERS: [&[u8]; 51] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/element.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/norm.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm.spv")),
@@ -99,6 +100,7 @@ pub const SHADERS: [&[u8]; 50] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/pack_kv.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/attention_mma.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/short.spv")),
 ];
 pub struct Grid {
     pub shader: usize,

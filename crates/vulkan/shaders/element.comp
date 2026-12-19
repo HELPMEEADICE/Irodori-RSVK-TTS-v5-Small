@@ -3,6 +3,9 @@
 #include "common.glsl"
 layout(local_size_x=128) in;
 #include "snake.glsl"
+// Integer aliases for exact copies of already rounded BF16 weights.
+layout(set=0,binding=0,std430) writeonly buffer Repacked { uvec4 weightOut[]; };
+layout(set=0,binding=1,std430) readonly buffer Packed { uvec4 weightIn[]; };
 layout(constant_id=0) const bool referenceSnake=false;
 
 // GELU(x)=x*Phi(x), using the A&S 7.1.26 approximation for erf.
@@ -134,7 +137,11 @@ void main(){
         case 0: emitValue(i,mapValue(i,d,p[3],uintBitsToFloat(p[4])));break;
         case 1: {
             vec2 pair=vec2(a[i*2],i*2+1<d?a[i*2+1]:0.);
-            uint pos=p[7]==0?i:(i/10240)*10240+(i%640)/8*128+(i/640%16)*8+i%8;
+            uint pos=i;
+            if(p[7]!=0){
+                uint stride=p[7], block=16*stride;
+                pos=i/block*block+(i%stride)/8*128+(i/stride%16)*8+i%8;
+            }
             y[pos]=uintBitsToFloat(p[9]!=0?(fp16(pair.x)|(fp16(pair.y)<<16)):(bf16(pair.x)|(bf16(pair.y)<<16)));
             break;
         }
@@ -237,9 +244,12 @@ void main(){
                     query=vec2(re.x,im.x);
                     key=vec2(re.y,im.y);
                 }
-                y[i]=uintBitsToFloat(bf16(query.x)|(bf16(query.y)<<16));
+                // The register kernel reads head-major K/V followed by Q.
+                uint qpos=p[7]!=0?p[3]*1280+i:i;
+                y[qpos]=uintBitsToFloat(bf16(query.x)|(bf16(query.y)<<16));
             }
             uint base=(d+p[6])*640+i;
+            if(p[7]!=0) base=((i/32%20)*p[3]+p[6]+i/640)*32+i%32;
             y[base]=uintBitsToFloat(bf16(key.x)|(bf16(key.y)<<16));
             y[base+p[3]*640]=uintBitsToFloat(bf16(c[src])|(bf16(c[src+1])<<16));
             break;
@@ -249,6 +259,14 @@ void main(){
             if(i<d) y[p[4]+i]=a[i];
             else if(i<p[3]) y[p[4]+i]=b[i-d];
             else y[p[4]+i]=c[i-p[3]];
+            break;
+        }
+        case 15: {
+            // Eight values per vector, two vectors per 16-column row.
+            uint block=16*d;
+            uint pos=i/block*block+(i%d)/2*32+(i/d%16)*2+i%2;
+            if(p[3]!=0) weightOut[pos]=weightIn[i];
+            else weightOut[i]=weightIn[pos];
             break;
         }
     }

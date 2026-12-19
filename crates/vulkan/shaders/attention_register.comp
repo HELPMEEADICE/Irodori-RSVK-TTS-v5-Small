@@ -1,0 +1,180 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// Long 20-head SDPA on verified 32-lane subgroups. PACK_KV stores
+// consecutive keys of a head together, then the same layout for V.
+layout(local_size_x=128) in;
+layout(set=0,binding=0,std430) writeonly buffer Out { vec2 y[]; };
+layout(set=0,binding=1,std430) readonly buffer Query { vec2 q[]; };
+layout(set=0,binding=2,std430) readonly buffer Packed { uvec4 kv4[]; };
+layout(push_constant) uniform Params { uint p[12]; };
+// Each 64-wide BF16 row needs eight vectors plus four words of padding.
+shared uvec4 k4[64*9],v4[64*9];
+#include "fragment_layout.glsl"
+#define MAT_A coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+
+bf16vec2 rounded(vec2 pair){
+    return bf16vec2(mix(pair,vec2(uintBitsToFloat(0x7fc00000u)),isnan(pair)));
+}
+
+// A joint branch writes head-major K, head-major V and row-major Q
+// consecutively. Standalone attention receives Q separately in FP32.
+vec2 queryPair(uint offset){
+    if(p[5]==0) return q[offset];
+    uint pair=kv4[p[1]*320+offset/4][offset%4];
+    return uintBitsToFloat(uvec2(pair<<16,pair&0xffff0000u));
+}
+
+// fragment_layout.glsl checks A and accumulator element order.
+// For each of two rows, elements 0..1 and 2..3 hold pairs from
+// columns 2*c and 2*c+8. Preserve both K8 products of every K16 tile.
+void main() {
+    if(p[0]==0){
+        checkFragmentLayout();
+        return;
+    }
+    uint n=p[0], keys=p[1], window=p[3], head=gl_WorkGroupID.y;
+    uint lane=gl_SubgroupInvocationID, g=lane/4, c=lane%4;
+    uint first=gl_WorkGroupID.x*64+gl_SubgroupID*16;
+    uvec2 rows=uvec2(first+g)+uvec2(0,8);
+    uint radius=window==0 ? 0x7fffffffu : min(window,0x7fffffffu);
+    uvec2 left=rows-min(rows,uvec2(radius));
+    uvec2 right=min(rows+radius+1u,uvec2(keys));
+    uvec2 span=max(right,left)-left;
+    MAT_A Q[4],Qhi[4];
+    ACC acc[4];
+    [[unroll]] for(uint i=0;i<4;i++){
+        Q[i]=MAT_A(bfloat16_t(0.));
+        Qhi[i]=MAT_A(bfloat16_t(0.));
+        [[unroll]] for(uint r=0;r<2;r++){
+            uint offset=(rows[r]*20+head)*32+i*8+c;
+            bf16vec2 a=rounded(rows[r]<n?queryPair(offset):vec2(0.));
+            bf16vec2 b=rounded(rows[r]<n?queryPair(offset+4):vec2(0.));
+            Q[i][4*r]=a.x;
+            Q[i][4*r+1]=a.y;
+            Qhi[i][4*r+2]=b.x;
+            Qhi[i][4*r+3]=b.y;
+        }
+        acc[i]=ACC(0.);
+    }
+    const float low=-3.402823466e38;
+    const float scale=.125*1.4426950408889634;
+    vec2 peak=vec2(low);
+    precise vec2 den=vec2(0.);
+    for(uint t=0;t<keys;t+=64){
+        // Last iteration's second barrier retired QK before K is replaced.
+        [[unroll]] for(uint i=0;i<4;i++){
+            uint r=i*16+gl_LocalInvocationIndex/8;
+            uint v=gl_LocalInvocationIndex%8;
+            uint pos=(head*keys+t+r)*8+v;
+            k4[r*9+v]=t+r<keys?kv4[pos]:uvec4(0);
+        }
+        // Publish K and retire all reads of the previous V.
+        barrier();
+        [[unroll]] for(uint i=0;i<4;i++){
+            uint r=i*16+gl_LocalInvocationIndex/8;
+            uint v=gl_LocalInvocationIndex%8;
+            uint pos=(head*keys+t+r)*8+v;
+            v4[r*9+v]=t+r<keys?kv4[pos+keys*160]:uvec4(0);
+        }
+        ACC logits[4];
+        [[unroll]] for(uint j=0;j<4;j++) logits[j]=ACC(0.);
+        [[unroll]] for(uint i=0;i<4;i++){
+            [[unroll]] for(uint j=0;j<4;j++){
+                MAT_B kt;
+                coopMatLoad(kt,k4,j*16*9+i*2,9,gl_CooperativeMatrixLayoutColumnMajor);
+                logits[j]=coopMatMulAdd(Q[i],kt,logits[j]);
+                logits[j]=coopMatMulAdd(Qhi[i],kt,logits[j]);
+            }
+        }
+        MAT_A lo[4],hi[4];
+        [[unroll]] for(uint i=0;i<4;i++){
+            lo[i]=MAT_A(bfloat16_t(0.));
+            hi[i]=MAT_A(bfloat16_t(0.));
+        }
+        [[unroll]] for(uint r=0;r<2;r++){
+            float best=peak[r];
+            precise vec2 score[8];
+            [[unroll]] for(uint j=0;j<8;j++){
+                uint e=4*r+2*(j%2);
+                score[j]=vec2(logits[j/2][e],logits[j/2][e+1])*scale;
+            }
+            if(window!=0 || t+64>keys){
+                [[unroll]] for(uint j=0;j<8;j++){
+                    uint key=t+8*j+2*c;
+                    if(key-left[r]>=span[r]) score[j].x=low;
+                    if(key+1-left[r]>=span[r]) score[j].y=low;
+                }
+            }
+            [[unroll]] for(uint j=0;j<8;j++){
+                best=max(best,score[j].x);
+                best=max(best,score[j].y);
+            }
+            best=max(best,subgroupShuffleXor(best,2));
+            best=max(best,subgroupShuffleXor(best,1));
+            float factor=exp2(peak[r]-best);
+            peak[r]=best;
+            den[r]*=factor;
+            // Keep the FP32 denominator in two 32-column pieces.
+            // The matrix product alone consumes the rounded probabilities.
+            precise vec2 partial=vec2(0.);
+            [[unroll]] for(uint j=0;j<8;j++){
+                uint e=4*r+2*(j%2);
+                acc[j/2][e]*=factor;
+                acc[j/2][e+1]*=factor;
+                vec2 prob=mix(vec2(0.),exp2(score[j]-best),greaterThan(score[j],vec2(low)));
+                partial[j/4]+=prob.x;
+                partial[j/4]+=prob.y;
+                bf16vec2 u=rounded(prob);
+                if(j%2==0){
+                    lo[j/2][e]=u.x;
+                    lo[j/2][e+1]=u.y;
+                } else {
+                    hi[j/2][e]=u.x;
+                    hi[j/2][e+1]=u.y;
+                }
+            }
+            partial+=subgroupShuffleXor(partial,1);
+            partial+=subgroupShuffleXor(partial,2);
+            den[r]+=partial.x;
+            den[r]+=partial.y;
+        }
+        // Publish V and keep the next K overwrite after all QK reads.
+        barrier();
+        [[unroll]] for(uint i=0;i<4;i++){
+            [[unroll]] for(uint j=0;j<4;j++){
+                MAT_B values;
+                coopMatLoad(values,v4,i*16*9+j*2,9,gl_CooperativeMatrixLayoutRowMajor);
+                acc[j]=coopMatMulAdd(lo[i],values,acc[j]);
+                acc[j]=coopMatMulAdd(hi[i],values,acc[j]);
+            }
+        }
+    }
+    [[unroll]] for(uint r=0;r<2;r++){
+        // Match the corrected FP32 reciprocal of attention_mma.comp.
+        precise float inv=den[r]>0.?1./den[r]:0.;
+        precise float error=fma(-den[r],inv,1.);
+        inv=fma(error,inv,inv);
+        if(rows[r]<n){
+            [[unroll]] for(uint j=0;j<8;j++){
+                uint e=4*r+2*(j%2);
+                // Joint attention includes the branch's BF16 output map.
+                // Keep the standalone result in FP32 for its caller.
+                vec2 result=vec2(acc[j/2][e],acc[j/2][e+1])*inv;
+                uint row=rows[r];
+                if(p[5]!=0){
+                    result=vec2(rounded(result));
+                    row+=p[4];
+                }
+                y[(row*20+head)*32+4*j+c]=result;
+            }
+        }
+    }
+}

@@ -11,11 +11,21 @@ fn joint_branch() -> Result<()> {
         eprintln!("skip joint_branch: requires IRO_VULKAN_JOINT=1 and compatible RF hardware");
         return Ok(());
     }
-    for (rows, start, lengths) in [(63, 123, [0, 0]), (177, 9, [14, 17]), (1500, 0, [110, 0])] {
+    // Vary the source branch independently of the RoPE origin. Cover
+    // partial query blocks, all three long CFG shapes, and both limits.
+    for (rows, offset, start, lengths) in [
+        (63, 63, 123, [0, 0]),
+        (177, 177, 9, [14, 17]),
+        (1024, 0, 0, [0, 0]),
+        (1025, 2050, 127, [1, 15]),
+        (1500, 1500, 0, [110, 0]),
+        (1500, 3000, 0, [14, 0]),
+        (1500, 0, 6692, [110, 14]),
+        (1500, 3000, 37, [1, 547]),
+    ] {
         let keys = rows + lengths.iter().sum::<usize>();
         let len = rows * 1280;
-        let offset = rows;
-        let total = (2 * rows + 3) * 1280;
+        let total = (offset + rows + 3) * 1280;
         let mut ids = Vec::new();
         let mut alloc = |len| -> Result<_> {
             let id = g.alloc(len * 4)?;
@@ -97,11 +107,14 @@ fn joint_branch() -> Result<()> {
                 0,
             )
         };
-        let blank = vec![0u8; total * 4];
+        // A nonzero sentinel catches writes past the branch, even zero-fill.
+        let blank = vec![0x5a; total * 4];
         let mut expected = vec![0u32; total];
         let mut got = expected.clone();
         for pass in 0..3 {
             g.normal(q, total, 37, pass)?;
+            g.normal(k, total, 38, pass)?;
+            g.normal(v, total, 39, pass)?;
             g.upload(out, &blank)?;
             run(g.as_mut(), false)?;
             g.download(out, bytemuck::cast_slice_mut(&mut expected))?;
@@ -117,7 +130,7 @@ fn joint_branch() -> Result<()> {
             }
             g.download(out, bytemuck::cast_slice_mut(&mut got))?;
             let diff = expected.iter().zip(&got).filter(|(a, b)| a != b).count();
-            println!("rows={rows} keys={keys} pass={pass} diff={diff}/{total}");
+            println!("rows={rows} keys={keys} offset={offset} pass={pass} diff={diff}/{total}");
             assert_eq!(diff, 0);
             assert!(got.iter().all(|&v| f32::from_bits(v).is_finite()));
         }

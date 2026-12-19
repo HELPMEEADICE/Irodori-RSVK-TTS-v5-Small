@@ -39,7 +39,11 @@ fn packed_mlp() -> Result<()> {
         .into_iter()
         .filter(|&m| m >= min)
         .chain(cases.iter().copied())
-        .chain([3001, 4096, 4499, 4500].into_iter().filter(|&m| m <= limit))
+        .chain(
+            [3001, 3072, 3073, 4096, 4499, 4500]
+                .into_iter()
+                .filter(|&m| m <= limit),
+        )
     {
         let len = m * 3680;
         let x = g.alloc(m * 1280 * 4)?;

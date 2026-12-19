@@ -40,6 +40,13 @@ try {
         $item="benchmarks/phase2-$report.csv"
         if(Test-Path -LiteralPath $item){$files+=$item}
     }
+    if ($Backend -ne 'cuda') {
+        foreach ($report in 'nodes','micro','joint','switch','checks','golden','reuse',
+                            'clean','clean-clocks','repeat','repeat-clocks','reverse','reverse-clocks',
+                            'verify','verify-clocks') {
+            $files+="benchmarks/rf21-$report.csv"
+        }
+    }
     foreach($item in $files) {
         New-Item -Force -ItemType Directory -Path (Split-Path "$dest/$item") | Out-Null
         Copy-Item -LiteralPath $item -Destination "$dest/$item"

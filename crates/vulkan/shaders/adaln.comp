@@ -18,13 +18,21 @@ vec4 rounded(vec4 x) {
     bits+=0x7fffu+((bits>>16)&1u);
     return uintBitsToFloat(mix(bits,uvec4(0x7fc00000u),isnan(x))&0xffff0000u);
 }
+#ifdef PACK_ADALN
+// Match pack_rows.comp, including padding. One uvec2 holds four values.
+uint packedIndex(uint row,uint col) {
+    if(p[11]!=0)
+        return (row/32)*10240+(col/4)*128+(row%32)*4+col%4;
+    return row*320+col;
+}
+#endif
 void main() {
     uint row=gl_WorkGroupID.x*4+gl_SubgroupID;
 #ifdef PACK_ADALN
     if(row>=p[0]) {
         uint lane=gl_SubgroupInvocationID;
         [[unroll]] for(uint i=0;i<10;i++)
-            pairs[row*320+32*i+lane]=uvec2(0u);
+            pairs[packedIndex(row,32*i+lane)]=uvec2(0u);
         return;
     }
 #else
@@ -49,7 +57,7 @@ void main() {
         vec4 result=rounded(v);
         y[row*320+col]=result;
         uvec4 bits=floatBitsToUint(result);
-        pairs[row*320+col]=(bits.xz>>16)|bits.yw;
+        pairs[packedIndex(row,col)]=(bits.xz>>16)|bits.yw;
 #else
         y[row*320+col]=rounded(v);
 #endif

@@ -11,47 +11,55 @@ layout(constant_id=0) const uint mode=0;
 const bool projection=mode==1;
 const bool gated=mode==2;
 const uint K=(projection || gated)?1280u:3680u;
-layout(set=0,binding=0,std430) writeonly buffer Out { uint y[]; };
+layout(set=0,binding=0,std430) writeonly buffer Out { uvec2 y[]; };
+layout(set=0,binding=0,std430) writeonly buffer Projection { vec4 proj[]; };
 layout(set=0,binding=1,std430) readonly buffer A { uvec4 a[]; };
 layout(set=0,binding=2,std430) readonly buffer B { uvec4 b[]; };
 layout(set=0,binding=3,std430) readonly buffer C { uvec4 up[]; };
 layout(push_constant) uniform Params { uint p[12]; };
 // 32 BF16 values plus one vector of padding per row.
-shared uvec4 X[128*5], W[128*5];
-shared float S[4*512];
+// The epilogue reuses the input tile only after the final barrier.
+// Each subgroup then has 16 rows of ten vec4s, including padding.
+shared uvec4 S[128*5], W[128*5];
 #define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
-uint bf(float value){
-    uint u=floatBitsToUint(value);
-    return isnan(value)?0x7fc0u:(u+0x7fffu+((u>>16)&1u))>>16;
+// Match canonical BF16 NaNs at each rounded SwiGLU boundary.
+vec4 rounded(vec4 x){
+    return mix(vec4(bf16vec4(x)),vec4(uintBitsToFloat(0x7fc00000u)),isnan(x));
 }
-float rounded(float value) {return uintBitsToFloat(bf(value)<<16);}
-uint activation(uint i){
-    float x=rounded(S[i]),v=rounded(S[256+i]);
-    return bf(rounded(x/(1.+exp(-x)))*v);
+uvec2 activation(uint i){
+    vec4 x=rounded(uintBitsToFloat(S[i])),v=rounded(uintBitsToFloat(S[i+4]));
+    uvec4 value=floatBitsToUint(rounded(rounded(x/(1.+exp(-x)))*v));
+    return (value.xz>>16)|(value.yw&0xffff0000u);
 }
 void main(){
     uint lane=gl_SubgroupInvocationID, sg=gl_SubgroupID;
     uint row=gl_WorkGroupID.y*128, col=gl_WorkGroupID.x*(gated?64:128);
     uint rm=sg/2*64, cn=sg%2*64;
-    uint r=gl_LocalInvocationIndex/4, v=gl_LocalInvocationIndex%4;
+    // Each group of eight consecutive threads copies two 64-byte
+    // rows. A four-row gap places them 4*5 = 4 (mod 8) vectors apart,
+    // so the two half-rows touch disjoint sets of shared banks.
+    uint id=gl_LocalInvocationIndex, v=id%4;
+    uint r=id/32*8+(id&4u)+(id/8)%4;
     ACC acc[16];
     [[unroll]] for(uint i=0;i<16;i++) acc[i]=ACC(0.);
-    for(uint t=0;t<K;t+=32){
+    // Only valid rows and channels reach the epilogue. Redirect unused
+    // tile lanes to the final valid source row before entering the loop.
+    // This also handles the second CFG segment's packed input offset.
+    uvec4 rows=min(row+r+uvec4(0,32,64,96),uvec4(p[0]-1u));
+    uvec4 ia=(rows+(gated?p[3]:0u))*(K/8)+v;
+    uvec4 cols=col+r+(gated?uvec4(0,0,32,32):uvec4(0,32,64,96));
+    uvec4 iw=min(cols,uvec4(3679u))*(K/8)+v;
+    for(uint t=0;t<K/8;t+=4){
         [[unroll]] for(uint i=0;i<4;i++){
-            uint j=r+i*32;
-            X[j*5+v]=row+j<p[0]?a[((row+j+(gated?p[3]:0u))*K+t)/8+v]:uvec4(0);
-            if(gated){
-                // Pair 32 gate and 32 up columns per subgroup.
-                uint n=col+j/64*32+j%32;
-                uint offset=(n*K+t)/8+v;
-                W[j*5+v]=n>=3680?uvec4(0):(j%64<32?b[offset]:up[offset]);
-            } else W[j*5+v]=b[((col+j)*K+t)/8+v];
+            uint dst=(r+i*32)*5+v;
+            S[dst]=a[ia[i]+t];
+            W[dst]=(gated && (i&1u)!=0u)?up[iw[i]+t]:b[iw[i]+t];
         }
         barrier();
         [[unroll]] for(uint h=0;h<4;h+=2){
             coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> x[4];
             [[unroll]] for(uint i=0;i<4;i++){
-                coopMatLoad(x[i],X,(rm+i*16)*5+h,5,gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(x[i],S,(rm+i*16)*5+h,5,gl_CooperativeMatrixLayoutRowMajor);
             }
             [[unroll]] for(uint j=0;j<4;j++){
                 coopmat<bfloat16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> w;
@@ -63,33 +71,34 @@ void main(){
         }
         barrier();
     }
-    uint base=sg*512;
+    uint base=sg*160;
     if(gated){
         uint n=col+cn/2;
         if(n>=3680) return;
         [[unroll]] for(uint i=0;i<8;i++){
             uint aidx=(i/2)*4+i%2;
-            coopMatStore(acc[aidx],S,base,16,gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(acc[aidx+2],S,base+256,16,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[aidx],S,base,10,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[aidx+2],S,base+4,10,gl_CooperativeMatrixLayoutRowMajor);
             subgroupBarrier();
-            [[unroll]] for(uint j=0;j<4;j++){
-                uint off=j*64+lane*2, m=row+rm+(i/2)*16+off/16;
-                if(m<p[0]) y[m*1840+n/2+(i%2)*8+lane%8]=activation(base+off)|(activation(base+off+1)<<16);
+            [[unroll]] for(uint j=0;j<2;j++){
+                uint h=j*8+(lane&16u)/4+(lane&4u)/2+lane/8%2;
+                uint m=row+rm+(i/2)*16+h;
+                if(m<p[0]) y[m*920+n/4+(i%2)*4+lane%4]=activation(base+h*10+lane%4);
             }
             subgroupBarrier();
         }
         return;
     }
     [[unroll]] for(uint i=0;i<8;i++){
-        coopMatStore(acc[2*i],S,base,32,gl_CooperativeMatrixLayoutRowMajor);
-        coopMatStore(acc[2*i+1],S,base+16,32,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*i],S,base,10,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*i+1],S,base+4,10,gl_CooperativeMatrixLayoutRowMajor);
         subgroupBarrier();
-        [[unroll]] for(uint j=0;j<16;j++){
-            uint m=row+rm+(i/2)*16+j;
-            float value=S[base+j*32+lane];
-            uint bits=floatBitsToUint(value);
-            if(!isnan(value)) value=uintBitsToFloat((bits+0x7fffu+((bits>>16)&1u))&0xffff0000u);
-            if(m<p[0]) y[(m+(projection?0u:p[3]))*1280+col+cn+(i%2)*32+lane]=floatBitsToUint(value);
+        [[unroll]] for(uint j=0;j<4;j++){
+            uint off=j*32+lane, m=row+rm+(i/2)*16+off/8;
+            vec4 z=uintBitsToFloat(S[base+(off/8)*10+lane%8]);
+            // Expanded output preserves the complete incoming NaN payload.
+            if(m<p[0]) proj[(m+(projection?0u:p[3]))*320+(col+cn)/4+(i%2)*8+lane%8]=
+                mix(vec4(bf16vec4(z)),z,isnan(z));
         }
         subgroupBarrier();
     }
