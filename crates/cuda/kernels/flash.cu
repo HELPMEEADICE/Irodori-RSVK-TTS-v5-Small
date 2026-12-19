@@ -178,10 +178,11 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
-         bool Matrix=false,bool Pipeline=false,typename Input,typename Output>
+         bool Matrix=false,bool Pipeline=false,bool Prefix=false,typename Input,typename Output>
 __device__ __forceinline__ void flash(
     Output *y,const Input *q,const Input *k,const Input *v,
-    int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={}) {
+    int rows,int keys,int heads,int window,const unsigned short *gate=nullptr,KeyGaps gaps={},
+    float *saved_acc=nullptr,float *saved_stats=nullptr,int resume=0) {
     // Each lane holds row g and g+8 within its 16x8 MMA output tile.
     int lane=threadIdx.x%32, g=lane/4, c=lane%4;
     int first=blockIdx.x*64+(threadIdx.x/32)*16;
@@ -210,15 +211,37 @@ __device__ __forceinline__ void flash(
     static_assert(!(Prefetch && Masked), "prefetch requires contiguous key rows");
     static_assert(!Matrix || K8, "matrix loads require K8 MMA");
     static_assert(!Pipeline || (Matrix && Prefetch), "pipeline requires packed matrix loads");
+    static_assert(!Prefix || (Pipeline && Efficient), "prefix requires online K8 attention");
+    // The 1500-row first block has 23 complete, context-free tiles.
+    // Leave the partial tile intact: its softmax also sees condition keys.
+    constexpr int split=23*64;
+    int begin=Prefix && resume?split:0;
     if(Prefetch) {
-        copy_tile(K,(const unsigned short*)k,ks,0,keys);
+        copy_tile(K,(const unsigned short*)k,ks,begin,keys);
         asm volatile("cp.async.commit_group;" ::: "memory");
         if(Pipeline) {
-            copy_tile(V,(const unsigned short*)v,ks,0,keys);
+            copy_tile(V,(const unsigned short*)v,ks,begin,keys);
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
     }
-    for(int start=0;start<keys;start+=64) {
+    if(Prefix && resume) {
+        #pragma unroll
+        for(int r=0;r<2;r++) {
+            int row=first+g+r*8, t=row*heads+head;
+            if(row<rows) {
+                float2 state=((const float2*)saved_stats)[t*4+c];
+                hi[r]=state.x;
+                den[r]=state.y;
+                #pragma unroll
+                for(int j=0;j<8;j++) {
+                    float2 v=((const float2*)saved_acc)[t*32+j*4+c];
+                    acc[j][2*r]=v.x;
+                    acc[j][2*r+1]=v.y;
+                }
+            }
+        }
+    }
+    for(int start=begin;start<keys;start+=64) {
         if(!Pipeline) __syncthreads();
         if(Pipeline) {
             // Previous PV finished reading spare. K is now resident,
@@ -362,6 +385,20 @@ __device__ __forceinline__ void flash(
                 else mma<HalfPV>(acc[j],P,b0,b1);
             }
         }
+        if(Prefix && start+64==split) {
+            // Store the unnormalized FP32 accumulators and each lane's
+            // running maximum and denominator before the next rescale.
+            #pragma unroll
+            for(int r=0;r<2;r++) {
+                int row=first+g+r*8, t=row*heads+head;
+                if(row<rows) {
+                    ((float2*)saved_stats)[t*4+c]=make_float2(hi[r],den[r]);
+                    #pragma unroll
+                    for(int j=0;j<8;j++)
+                        ((float2*)saved_acc)[t*32+j*4+c]=make_float2(acc[j][2*r],acc[j][2*r+1]);
+                }
+            }
+        }
         if(Pipeline) {
             auto old=V;
             V=K;
@@ -478,6 +515,12 @@ extern "C" __global__ void __launch_bounds__(128) head_packed_matrix_k8(unsigned
         const unsigned short *q,const unsigned short *k,const unsigned short *v,
         int rows,int keys,const unsigned short *gate) {
     flash<false,false,true,true,true,false,true,true>(y,q,k,v,rows,keys,20,0,gate);
+}
+extern "C" __global__ void __launch_bounds__(128) prefix_packed_matrix_k8(unsigned short *y,
+        const unsigned short *q,const unsigned short *k,const unsigned short *v,
+        int rows,int keys,const unsigned short *gate,float *saved_acc,float *saved_stats,int resume) {
+    flash<false,false,true,true,true,false,true,true,true>(
+        y,q,k,v,rows,keys,20,0,gate,{},saved_acc,saved_stats,resume);
 }
 extern "C" __global__ void __launch_bounds__(128) cfg_matrix_k8(float *y,
         const unsigned short *q,const unsigned short *k,const unsigned short *v,

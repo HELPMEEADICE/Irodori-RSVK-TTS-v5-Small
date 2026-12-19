@@ -221,6 +221,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "short_swiglu",
             "head_matrix_k8",
             "head_packed_matrix_k8",
+            "prefix_packed_matrix_k8",
         ] {
             f.insert(name, module.load_function(name)?);
         }
@@ -266,6 +267,7 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         shared_qkv: sm120
             && reference
             && std::env::var("IRO_CUDA_SHARED_QKV").as_deref() != Ok("0"),
+        prefix_k8: std::env::var("IRO_CUDA_PREFIX_K8").as_deref() != Ok("0"),
         short_swiglu: sm120
             && reference
             && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
@@ -366,6 +368,12 @@ struct Joint {
     offset: usize,
     start: usize,
     keys: usize,
+}
+
+struct AttentionGate {
+    ptr: u64,
+    packed: bool,
+    prefix: Option<(u64, u64, u32)>,
 }
 
 struct PackedAttention {
@@ -821,6 +829,7 @@ struct Cuda {
     fused_swiglu: bool,
     short_qkv: bool,
     shared_qkv: bool,
+    prefix_k8: bool,
     short_swiglu: bool,
     // Only one cached projection input. No extra storage. Invalidate before
     // writing its source ID, reusing scratch, or changing graph execution.
@@ -1073,7 +1082,7 @@ impl Cuda {
         rows: usize,
         keys: usize,
         ctx: &[(Id, Id, usize)],
-        gate: Option<(u64, bool)>,
+        gate: Option<AttentionGate>,
     ) -> Result<()> {
         self.pack_context(pk, pv, rows, ctx)?;
         let cfg = LaunchConfig {
@@ -1081,13 +1090,16 @@ impl Cuda {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let name = if gate.is_some() && self.head_layout(rows) {
-            if matches!(gate, Some((_, true))) {
+        let packed = gate.as_ref().is_some_and(|g| g.packed);
+        let name = if gate.as_ref().is_some_and(|g| g.prefix.is_some()) {
+            "prefix_packed_matrix_k8"
+        } else if gate.is_some() && self.head_layout(rows) {
+            if packed {
                 "head_packed_matrix_k8"
             } else {
                 "head_matrix_k8"
             }
-        } else if matches!(gate, Some((_, true))) {
+        } else if packed {
             "packed_matrix_k8"
         } else if gate.is_some() {
             self.gate_kernel
@@ -1108,8 +1120,11 @@ impl Cuda {
                 .arg(&pv)
                 .arg(&rows)
                 .arg(&keys);
-            if let Some((g, _)) = &gate {
-                call.arg(g);
+            if let Some(g) = &gate {
+                call.arg(&g.ptr);
+                if let Some((acc, stats, resume)) = &g.prefix {
+                    call.arg(acc).arg(stats).arg(resume);
+                }
             }
             call.launch(cfg)?;
         });
@@ -1261,7 +1276,14 @@ impl Cuda {
                     rows,
                     keys[0] as usize,
                     &[],
-                    Some((g0 + read, packed_out)),
+                    Some(AttentionGate {
+                        ptr: g0 + read,
+                        packed: packed_out,
+                        // Shared raw K/V live in their third slots. FP32
+                        // numerators need two slots, lane stats less than one.
+                        prefix: (shared && packed_out && head_keys != 0 && self.prefix_k8)
+                            .then_some((k0, v0, u32::from(j != 0))),
+                    }),
                 )?;
                 continue;
             }
