@@ -136,6 +136,17 @@ __device__ __forceinline__ unsigned *chunk(unsigned tile[][Width], int row, int 
 template<int Width>
 __device__ __forceinline__ void copy_tile(unsigned tile[64][Width],
         const unsigned short *src,int stride,int start,int keys) {
+    // Full head-major 64x64 tiles need neither row checks nor zero fill.
+    // The XOR swizzle repeats every eight rows, including each 16-row step.
+    if(Width==32 && stride==64 && start+64<=keys) {
+        unsigned shared=(unsigned)__cvta_generic_to_shared(chunk(tile,threadIdx.x/8,4*(threadIdx.x%8)));
+        const unsigned short *p=src+start*64+threadIdx.x*8;
+        #pragma unroll
+        for(int t=0;t<64;t+=16)
+            asm volatile("cp.async.cg.shared.global [%0],[%1],16;"
+                         :: "r"(shared+t*128),"l"(p+t*64) : "memory");
+        return;
+    }
     // Eight lanes copy one aligned 128-byte row. Out-of-bounds lanes
     // use a valid pointer and a zero source size to zero-fill the tail.
     #pragma unroll
@@ -175,6 +186,21 @@ __device__ __forceinline__ void load_k8_tiles(unsigned b[4],const unsigned *ptr)
     else
         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
             :"=r"(b[0]),"=r"(b[1]),"=r"(b[2]),"=r"(b[3]):"r"(src):"memory");
+}
+
+template<int Columns,int Width>
+__device__ __forceinline__ void matrix_qk(float logits[][4],const unsigned Q[][4],
+        unsigned K[][Width],int lane) {
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+        #pragma unroll
+        for(int j=0;j<Columns;j+=2) {
+            unsigned b[4];
+            load_k8_tiles<false>(b,chunk(K,(j+lane/16)*8+lane%8,i*8+(lane/8%2)*4));
+            mma8(logits[j],Q[i],b[0],b[1]);
+            mma8(logits[j+1],Q[i],b[2],b[3]);
+        }
+    }
 }
 
 template<bool HalfQK,bool HalfPV,bool Efficient,bool K8,bool Prefetch=false,bool Masked=false,
@@ -268,23 +294,20 @@ __device__ __forceinline__ void flash(
         }
         if(!Pipeline) __syncthreads();
         float logits[8][4]={};
-        #pragma unroll
-        for(int i=0;i<4;i++){
-            if(Matrix) {
-                #pragma unroll
-                for(int j=0;j<8;j+=2) {
-                    unsigned b[4];
-                    load_k8_tiles<false>(b,chunk(K,(j+lane/16)*8+lane%8,i*8+(lane/8%2)*4));
-                    mma8(logits[j],Q[i],b[0],b[1]);
-                    mma8(logits[j+1],Q[i],b[2],b[3]);
-                }
-                continue;
-            }
+        if(Matrix) {
+            // The upper half of a short final tile is fully masked.
+            // Skip QK only; the denominator and PV still use all 64 keys.
+            if(Pipeline && start+32>=keys) matrix_qk<4>(logits,Q,K,lane);
+            else matrix_qk<8>(logits,Q,K,lane);
+        } else {
             #pragma unroll
-            for(int j=0;j<8;j++) {
-                unsigned b0=K[j*8+g][i*8+c], b1=K[j*8+g][i*8+c+4];
-                if(K8) mma8(logits[j],Q[i],b0,b1);
-                else mma<HalfQK>(logits[j],Q[i],b0,b1);
+            for(int i=0;i<4;i++) {
+                #pragma unroll
+                for(int j=0;j<8;j++) {
+                    unsigned b0=K[j*8+g][i*8+c], b1=K[j*8+g][i*8+c+4];
+                    if(K8) mma8(logits[j],Q[i],b0,b1);
+                    else mma<HalfQK>(logits[j],Q[i],b0,b1);
+                }
             }
         }
         if(Prefetch && !Pipeline) {
@@ -293,6 +316,15 @@ __device__ __forceinline__ void flash(
             if(start+64<keys) {
                 copy_tile(K,(const unsigned short*)k,ks,start+64,keys);
                 asm volatile("cp.async.commit_group;" ::: "memory");
+            }
+        }
+        if(Pipeline && start+64>keys) {
+            #pragma unroll
+            for(int j=0;j<8;j++) {
+                #pragma unroll
+                for(int u=0;u<2;u++)
+                    if(start+j*8+c*2+u>=keys)
+                        logits[j][u]=logits[j][u+2]=-__int_as_float(0x7f800000);
             }
         }
         #pragma unroll
@@ -308,7 +340,7 @@ __device__ __forceinline__ void flash(
                     // Masked Efficient SDPA converts each scaled QK to log2
                     // units before taking the row maximum. Rounding here can
                     // change a probability's BF16 encoding at a midpoint.
-                    value=((Masked?valid[key-start]:key<keys) && (!window || abs(query-key)<=window))
+                    value=((Pipeline || (Masked?valid[key-start]:key<keys)) && (!window || abs(query-key)<=window))
                         ? value*0.125f*(Efficient ? log2e : 1.f) : -__int_as_float(0x7f800000);
                     best=fmaxf(best,value);
                 }
@@ -406,9 +438,8 @@ __device__ __forceinline__ void flash(
             spare=old;
         }
     }
-    // A short matrix tile has few key blocks to amortize the epilogue.
     // Load both rows' gate pairs together, before any sigmoid or store.
-    const bool gather_gate=Matrix && !Pipeline && sizeof(Output)==4 && rows<=256;
+    const bool gather_gate=Pipeline || (Matrix && sizeof(Output)==4 && rows<=256);
     ushort2 gates[2][8];
     if(gather_gate && gate) {
         #pragma unroll
