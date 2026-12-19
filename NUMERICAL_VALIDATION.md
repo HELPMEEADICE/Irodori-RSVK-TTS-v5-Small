@@ -332,3 +332,9 @@ RTX 5080 Laptop，驱动 621.47。7d53da1 与 f311da1 两个固定的 Vulkan 单
 - [长度切换](benchmarks/rf21-switch.csv)用两套程序各执行 1–5 秒正序和倒序，无外部噪声。10 组浮点波形及 WAV 双哈希完全匹配。每个新进程只在主命令缓冲执行 60 次方阵及 36 次 MLP 权重重排。10 次捕获、185 次回放中没有任何重排被录入。可运行 [check-vulkan-cache.ps1](benchmarks/check-vulkan-cache.ps1) 并传入同样的 Base、Exe、Voice 和一个新 Out 目录。测试预期使用本机已验证的参考调度。
 - 通过 [check-reuse.ps1](benchmarks/check-reuse.ps1) 在 Vulkan 依次运行 1、2、3、31、32、33、34、35、36、40、60、1、31、41–50、60、3、31 秒共 26 个请求。开启回收实际淘汰 141 个空闲缓冲区，每个请求的两种摘要与关闭回收一致。[回收明细](benchmarks/rf21-reuse.csv)中 evictions 是累计计数。
 - Vulkan 单端 GPU 算子及回放套件通过。关闭 IRO_VULKAN_REGISTER_ATTN 和 IRO_VULKAN_TILED_DOWN 后另跑 compare_ 组，旧路径通过，依赖新管线的微测按条件跳过。主模型分别使用 FP32 和 BF16、解码使用 FP32 的 20 组接缝检查，以及显式启用 fp16_acc32 的 10 组检查，从 103 到 1500 帧，整段最大误差和接缝最大误差都为零。
+
+### RF21 Windows 包复查
+
+在 08b097f 使用 build.ps1 同时构建程序与监视器，双端和 Vulkan 单端均通过 x64 依赖检查。单端程序 SHA256 为 `E9725210C1D07B55B3645662E9994D52290B4E6E457FE363FAC1C55DFECF2F63`。正式交叉计时固定使用 [rf21-checks.csv](benchmarks/rf21-checks.csv) 的两个独立构建，未中途替换程序。另用包内程序复核 13 组 RF11 双哈希及 10 组长度切换，输出一致，切换报告与原表逐字节相同。
+
+只保留 Windows 系统路径的实卡合成通过，短句 WAV 与前述 Golden 测试中的 Vulkan 回放相同。API 16 项任务、WebSocket 完成、空闲、取消和超长消息、15 项扩展用例、服务及 IPC 退出均通过。ZIP 为 8255340 字节，84 个文件均已读回核对 SHA256、文件清单与 CRC，不含模型、声音样本或生成音频。归档 SHA256 为 `4F9168295C6E70FCED56223FF44B223AAAB8E41DB81A78E05A815A57046DCE08`。
