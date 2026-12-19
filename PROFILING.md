@@ -368,3 +368,11 @@ RTX 5080 Laptop，驱动 621.47，CUDA 13.3，BF16、40 步、48 kHz，codec_mat
 long 基线图内核累计 2528.38 ms。Kernel2 占 49.47%，head_packed_matrix_k8 占 26.20%，up_swiglu 和 dual_swiglu 合计占 18.81%。相同长句注意力的累计耗时在两次采集中从 662.36 变为 782.09 ms，说明不能将跨进程内核时间差当作实际提速。
 
 按每次 conv7_input_half 之后、conv7_snake_half 之前的内核识别七点矩阵乘。基线 60 秒热态解码内核共 249.48 ms，七点乘法与后续 Snake 占 129.19 ms，约为 51.8%。96、192、384、768 通道各占 35.34、48.39、30.85、14.62 ms。新内核分别为 20.93、38.31、21.72、11.45 ms。热态没有重复上传权重，RF17 的 H2D 仅为 192160 字节，对应外部噪声和 40 个步长。
+
+## RF19 诊断与剩余开销
+
+RTX 5080 Laptop、驱动 621.47，Nsight Systems 2026.1.3 同时记录 1 次预热与 1 次正式形状请求。每次 60 秒、1500 帧、40 步、带参考，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off。使用 `--trace=cuda --sample=none --cpuctxsw=none --cuda-graph-trace=node --export=sqlite`，按 graphId > 0 聚合图节点。可用 `python benchmarks/nsys_report.py input.sqlite output.csv --demangle --graph-only` 复查网格。下列比例仅用于归因，正式毫秒数只取未追踪的 stress.ps1。
+
+[两版内核汇总](benchmarks/rf19-profile.csv)的 base 是 e0aba65，final 是 217682c。RF18 的三个主要 BF16 矩阵乘网格占 49.75%，按头 K8 占 26.12%，两种融合 SwiGLU 占 18.63%。单独移除门控、指数或预取的合成诊断表明 K8 主要受 QK、PV 两段乘法限制，去掉任一段会改变结果。实际采用的前缀复用保留计算顺序，只在三路数据完全相同的整块上共用结果。
+
+两次请求的图内核数从 14882 降到 10972。原有 888 组四投影各改为一次网格提交，节约 2664 节点。4500 行 Wo 融合 432 次，下投影融合 814 次，另节约 1246 节点。剩余 456 次独立 packed_residual 来自 1500 行 Wo。首层共享命中 36 次，四投影的 4500 行网格共 396 个、1500 行共 492 个，108 个前缀内核包含 36 次保存和 72 次续算。普通长句 K8 仍有 1644 个节点。新版普通与前缀 K8 合计占 25.38%，四投影 19.35%，下投影融合 14.08%，原库 Kernel2 聚合 14.05%。采样中最大的单个内核仍是普通长句 K8。
