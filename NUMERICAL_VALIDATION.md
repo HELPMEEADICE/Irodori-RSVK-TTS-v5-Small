@@ -319,3 +319,5 @@ CUDA SM120，RF19 的 217682c 对照 RF20 的 d4fd158。60 秒 long、相同参�
 生产回放 13 组浮点波形及 WAV 双哈希与 RF11 记录相同。启停回收对照实际发生 3 次回收，21 组请求的两项哈希均匹配 RF19。Python Golden 的 short、passage、long、ref、tag、continuation、caption、alternating 共 575 项检查通过原阈值，另有 4 项时长检查。三句预测 177.43342200099534 帧，实际 177 帧（7.08 秒），完整试听句间停顿正常。8 份回放 WAV 均与同版追踪和 RF19 逐位相同。相对 Python 参考，long 最终 latent 逐位相同，回放 WAV 信噪比为 67.04 dB。
 
 CUDA 单端和双端 Release 构建、无 SDK 路径 CUDA 合成、API 的 16 项任务、WebSocket 取消及超长消息、服务和 IPC 退出均通过。单端程序 SHA256 为 `DF079ACEEB9D7975AF3E023FCEBB0F556163F7D6C286220537DF207D77C30EF3`，与长句对照的程序相同。
+
+RF20 的 CUDA ZIP 采用与 RF19 相同的 73 项发布清单。逐项读回比对 SHA256 通过，不含模型、声音样本或生成音频。ZIP 共 403593408 字节，SHA256 为 `B522D3B566D2C9FD7AC4BD7824A30562FE177AD688F2C2979CF292A582C8A251`。本轮原始基准数据和诊断源码保存在仓库中。
