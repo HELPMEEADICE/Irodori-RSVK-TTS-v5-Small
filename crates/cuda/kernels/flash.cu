@@ -369,6 +369,21 @@ __device__ __forceinline__ void flash(
             spare=old;
         }
     }
+    // A short matrix tile has few key blocks to amortize the epilogue.
+    // Load both rows' gate pairs together, before any sigmoid or store.
+    const bool gather_gate=Matrix && !Pipeline && sizeof(Output)==4 && rows<=256;
+    ushort2 gates[2][8];
+    if(gather_gate && gate) {
+        #pragma unroll
+        for(int r=0;r<2;r++) {
+            int row=first+g+8*r;
+            if(row<rows) {
+                #pragma unroll
+                for(int j=0;j<8;j++)
+                    gates[r][j]=*(const ushort2*)(gate+row*stride+head*64+8*j+2*c);
+            }
+        }
+    }
     #pragma unroll
     for(int r=0;r<2;r++) {
         float sum=den[r];
@@ -386,7 +401,8 @@ __device__ __forceinline__ void flash(
                     value.x=round_mixed(0,value.x);
                     value.y=round_mixed(0,value.y);
                     if(gate) {
-                        ushort2 z=*(const ushort2*)(gate+row*stride+head*64+8*j+2*c);
+                        ushort2 z=gather_gate?gates[r][j]:
+                            *(const ushort2*)(gate+row*stride+head*64+8*j+2*c);
                         // Mixed point op 105 rounds the sigmoid independently
                         // before multiplying the already rounded SDPA result.
                         float gx=round_mixed(0,1.f/(1.f+expf(-unpack_value(z.x,0))));

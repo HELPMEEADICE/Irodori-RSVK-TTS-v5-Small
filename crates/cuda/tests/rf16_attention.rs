@@ -20,6 +20,7 @@ fn run(mode: &str) -> Result<Vec<Vec<u8>>> {
     std::env::set_var("IRO_CUDA_HEAD_KV", mode);
     std::env::set_var("IRO_CUDA_SHORT_PACKED", mode);
     std::env::set_var("IRO_CUDA_SHORT_QKV", mode);
+    std::env::set_var("IRO_CUDA_SHORT_MATRIX", mode);
     let mut backend = iro_cuda::open(0)?;
     let g = &mut *backend;
     g.set_bf16(true);
@@ -47,6 +48,8 @@ fn run(mode: &str) -> Result<Vec<Vec<u8>>> {
         (75, 11, 3),
         (193, 17, 1),
         (80, 13, 3),
+        (125, 21, 3),
+        (256, 1, 1),
         (1024, 64, 1),
         (1025, 64, 1),
         (1087, 1, 1),
