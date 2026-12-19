@@ -289,3 +289,15 @@ RTX 5080 Laptop，驱动 621.47，CUDA 13.3。生产回放固定 BF16，40 步�
 ### RF18 本地 CUDA 包
 
 双端及 CUDA 单端 Release 构建通过。rf18final 的 CUDA ZIP 包含 73 个清单项，已逐项读回核对 SHA256，压缩包 SHA256 为 E720D450E421650FFE0E0ABD3CBF7ED6E36D29C8AD41B37B3A5A22D79B4BD630。重新链接的程序 SHA256 为 3D7F269344D12C4341D70A0DB9F28BB4D0F144CCD242CA94378E358E41481EF8。与 PERFORMANCE.md 中的计时程序逐字节比较，仅 PE 时间戳和校验和字段内共 4 字节不同。最终程序另跑 13 组生产双哈希通过。独立 PATH 的包测试通过，HTTP 完成 16 个任务，服务退出以及监控 IPC 快照和 EOF 退出通过。未对重链接的程序重复正式计时。
+
+## RF19 长句逐位对照
+
+代码 217682c 对比 RF18 的 e0aba65，使用相同 60 秒长句、参考、seed 42 和固定 FP32 噪声。两版均为 40 步、48 kHz、BF16、codec_math=fp16_acc32、decoder_tf32_scope=off。可用以下命令生成独立目录，需预先设置 IRODORI_MODELS 并清除 IRO_* 诊断覆盖。完整追踪会写入较多中间文件，不能拿来计时。
+
+```powershell
+./benchmarks/check-long.ps1 -Base $rf18 -Exe $rf19 -Voice $voice -Noise $noise -Out $newDirectory
+```
+
+[输入和输出摘要](benchmarks/rf19-checks.csv)记录了固定程序、文本、噪声、音频和各步 SHA256。完整摘要取 matches.txt 各行以 LF 分隔并以一个 LF 结束的 UTF-8 字节。两版 1312 次有序记录、588 个不同名称逐项一致，含首步 12 个块、40 次速度、41 个状态及解码器 735 次分块层输出。最后一次写入的所有张量也从磁盘读回校验。两版追踪各自匹配独立生产路径的 2880000 个 FP32 采样值和 WAV 文件。另与 [RF11 生产记录](benchmarks/rf11-hashes.csv)核对，13 组 CUDA 请求两种哈希均相同。
+
+详细追踪会改变录图条件。为直接覆盖实际优化，另在 GPU 上将四投影（含 1500 行、4500 行及 1500 行带 4500 行槽距）、Wo、下投影的结果与原始 cuBLAS、Lt 加残差逐位比较，并清空输出再回放。K8 前缀测试覆盖四组三分支键长和最后 CTA 的未用行，比较独立内核与保存、恢复状态的输出。按 0、28、56 秒起点各试听 4 秒，未听到明显爆音或断裂。
