@@ -2225,8 +2225,14 @@ fn compare_attention_pairs() -> Result<()> {
         (65, 127, 32),
         (127, 128, 64),
         (177, 191, 0),
+        (1024, 1, 0),
+        (1024, 1024, 0),
+        (1025, 1025, 0),
         (1024, 1031, 32),
+        (1500, 1514, 0),
+        (1500, 1610, 0),
         (1500, 1624, 0),
+        (1500, 2048, 0),
     ] {
         let sizes = [rows * 1280, rows * 1280, keys * 1280, keys * 1280];
         let mut ids = [0; 4];
@@ -2264,8 +2270,11 @@ fn compare_attention_pairs() -> Result<()> {
             "attention mismatch for {rows}x{keys} window {window}"
         );
         if rows >= 1024 && gpu.pipelines[ATTN_KV] != vk::Pipeline::null() {
-            gpu.normal(out, sizes[0], 55, 0)?;
+            gpu.graph_begin();
             gpu.run(op, out, q, k, v)?;
+            gpu.graph_end()?;
+            gpu.normal(out, sizes[0], 55, 0)?;
+            ensure!(gpu.graph_replay()?, "packed KV replay failed");
             let mut packed = vec![0u32; sizes[0]];
             gpu.download(out, bytemuck::cast_slice_mut(&mut packed))?;
             ensure!(
