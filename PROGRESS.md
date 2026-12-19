@@ -165,3 +165,9 @@ CUDA 算子、20 组严格解码接缝、10 组混合解码接缝、13 组生产
 RTX 5080 Laptop，带参考 60 秒，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。共享首层相同输入的四投影与前 1472 个键的 K8 状态，长矩阵共用三段流水，融合部分门控残差写回。相对 RF18，热态采样中位数从 1355.19 到 1324.18 ms（−2.29%），总计从 1584.02 到 1553.10 ms（−1.95%）。两版 1312 次有序追踪、13 组生产双哈希和 21 组跨请求回收对照一致。
 
 复测见[正式计时](PERFORMANCE.md)、[内核筛选](OPTIMIZATION.md)、[热点](PROFILING.md)与[数值验收](NUMERICAL_VALIDATION.md)。三路首层前缀需要完全相同的潜变量输入，详见[调度条件](ARCHITECTURE.md)。普通按头 K8 和四投影仍是两个最大单项。
+
+## RF20 · CUDA 普通 K8 与长矩阵（7eba35f、a9c1a04、be8f79d、d4fd158）
+
+RTX 5080 Laptop，带参考 60 秒，40 步，48 kHz，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off。普通 K8 收紧末块计算范围并使用双缓冲，保留 QK 和 PV 原来的累加次序。两档长矩阵共用重排后的权重读取，融合门和上投影，分组读取残差。与 RF19 交叉运行的 24 次正式测量中，采样中位数从 1330.06 到 1290.58 ms（−2.97%），总耗时从 1560.78 到 1521.79 ms（−2.50%）。
+
+1312 次有序追踪、13 组生产双哈希、8 份回放 WAV 和 21 组回收对照均匹配。详见[正式计时](PERFORMANCE.md)、[图内热点与功耗采集](PROFILING.md)、[乘法吞吐探针](OPTIMIZATION.md)、[内核调度](ARCHITECTURE.md)和[精度验收](NUMERICAL_VALIDATION.md)。
