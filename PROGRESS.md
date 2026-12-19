@@ -153,3 +153,9 @@ RTX 5080 Laptop，BF16，40 步，48 kHz。50 和 150 行的零工作区投影�
 ## RF17 · SM120 长句融合（0e8f0ae、7d0f0d9）
 
 三名子任务分别验证双投影、单投影和数值对照。RTX 5080 Laptop，BF16，40 步，48 kHz。1500 行融合两个投影与 SwiGLU，4500 行保留门投影并融合上投影与激活。其他行数不变。设置 IRO_CUDA_FUSED_SWIGLU=0 可关闭。60 秒长句热态中位耗时较 RF16 降低 2.37%，同一内嵌 PTX 程序开关对照降低 2.08%。13 组生产双哈希和 8 份 WAV 匹配，接缝、逐层和回收检查通过。详见 [性能](PERFORMANCE.md)、[原始计时](benchmarks/rf17.csv)、[内核筛选](OPTIMIZATION.md)、[图内占比](PROFILING.md)、[精度](NUMERICAL_VALIDATION.md)。
+
+## RF18 · CUDA 短句投影与混合解码（5e35266、3b494a8、e0aba65）
+
+RTX 5080 Laptop，BF16、40 步、48 kHz，codec_math=fp16_acc32，decoder_tf32_scope=off。合并短句投影的分段归约，集中读取门控，直接计算解码器的七点滑窗和后续激活。相对 RF17，带参考 1 秒和 3 秒的热态中位总耗时分别下降 10.68%、11.03%。60 秒 long 解码从 277.03 降至 238.08 ms，端到端从 1729.18 降至 1683.51 ms。长句采样仍由矩阵乘和 K8 注意力主导，未观察到稳定的采样提速。笔记本频率波动及额外 GPU 进程的处理见[正式计时](PERFORMANCE.md)。
+
+CUDA 算子、20 组严格解码接缝、10 组混合解码接缝、13 组生产双哈希、8 份同噪声 WAV 与 21 组回收对照通过。详见[热点](PROFILING.md)、[调度开关](ARCHITECTURE.md)、[内核筛选](OPTIMIZATION.md)和[数值验收](NUMERICAL_VALIDATION.md)。
