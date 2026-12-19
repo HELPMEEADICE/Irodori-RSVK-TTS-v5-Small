@@ -227,10 +227,14 @@ __device__ __forceinline__ void flash(
     }
     float acc[8][4]={}, den[2]={};
     float hi[2]={-3.402823466e38f,-3.402823466e38f};
-    // 36 pairs per row so the warp can read a 8x4 fragment in one wave.
+    // Ordinary packed head-major attention runs only on SM120. Two tiles
+    // hold K and V in fixed slots. Prefix and FP32 output retain three.
+    constexpr bool ordinary=Pipeline && !Prefix && sizeof(Output)==2;
+    constexpr bool rotate=Pipeline && !ordinary;
+    // Other layouts pad each row so an 8x4 fragment loads in one wave.
     constexpr int width=Pipeline?32:36;
-    __shared__ __align__(16) unsigned tiles[Pipeline?3:2][64][width];
-    auto K=tiles[0], V=tiles[1], spare=tiles[Pipeline?2:0];
+    __shared__ __align__(16) unsigned tiles[rotate?3:2][64][width];
+    auto spare=tiles[rotate?2:0], V=tiles[1], K=tiles[0];
     __shared__ unsigned valid[64];
     const float log2e=1.4426950408889634f;
     static_assert(!Prefetch || sizeof(Input)==2, "prefetch requires packed inputs");
@@ -245,7 +249,7 @@ __device__ __forceinline__ void flash(
     if(Prefetch) {
         copy_tile(K,(const unsigned short*)k,ks,begin,keys);
         asm volatile("cp.async.commit_group;" ::: "memory");
-        if(Pipeline) {
+        if(rotate) {
             copy_tile(V,(const unsigned short*)v,ks,begin,keys);
             asm volatile("cp.async.commit_group;" ::: "memory");
         }
@@ -269,13 +273,19 @@ __device__ __forceinline__ void flash(
     }
     for(int start=begin;start<keys;start+=64) {
         if(!Pipeline) __syncthreads();
-        if(Pipeline) {
+        if(rotate) {
             // Previous PV finished reading spare. K is now resident,
             // V is in flight. Keep empty groups for the final iteration.
             asm volatile("cp.async.wait_group 1;" ::: "memory");
             __syncthreads();
             if(start+64<keys)
                 copy_tile(spare,(const unsigned short*)k,ks,start+64,keys);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if(ordinary) {
+            // Retire K and finish all previous PV reads before replacing V.
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            copy_tile(V,(const unsigned short*)v,ks,start,keys);
             asm volatile("cp.async.commit_group;" ::: "memory");
         } else if(Prefetch) {
             // Retire this tile's K. V can still be arriving during QK.
@@ -295,9 +305,11 @@ __device__ __forceinline__ void flash(
         if(!Pipeline) __syncthreads();
         float logits[8][4]={};
         if(Matrix) {
-            // The upper half of a short final tile is fully masked.
-            // Skip QK only; the denominator and PV still use all 64 keys.
-            if(Pipeline && start+32>=keys) matrix_qk<4>(logits,Q,K,lane);
+            // Skip only fully masked QK columns. The denominator still
+            // reduces both 32-column fragments in their original order.
+            if(ordinary && start+16>=keys) matrix_qk<2>(logits,Q,K,lane);
+            else if(Pipeline && start+32>=keys) matrix_qk<4>(logits,Q,K,lane);
+            else if(ordinary && start+48>=keys) matrix_qk<6>(logits,Q,K,lane);
             else matrix_qk<8>(logits,Q,K,lane);
         } else {
             #pragma unroll
@@ -374,7 +386,7 @@ __device__ __forceinline__ void flash(
                 }
             }
         }
-        if(Pipeline) {
+        if(rotate) {
             // V is resident. All warps have consumed K, so the next V
             // can reuse its slot while the current PV executes.
             asm volatile("cp.async.wait_group 1;" ::: "memory");
@@ -382,14 +394,24 @@ __device__ __forceinline__ void flash(
             if(start+64<keys)
                 copy_tile(K,(const unsigned short*)v,ks,start+64,keys);
             asm volatile("cp.async.commit_group;" ::: "memory");
+        } else if(ordinary) {
+            // Retire V and finish all QK reads before staging the next K.
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();
+            if(start+64<keys) copy_tile(K,(const unsigned short*)k,ks,start+64,keys);
+            asm volatile("cp.async.commit_group;" ::: "memory");
         } else if(Prefetch) {
             // Retire V before PV. Only the next block's K may be pending.
             if(start+64<keys) asm volatile("cp.async.wait_group 1;" ::: "memory");
             else asm volatile("cp.async.wait_group 0;" ::: "memory");
             __syncthreads();
         }
+        // Fully masked K8 groups have P=+0 and V=+0. The first zero
+        // MMA can change bits. Keep at least one before dropping repeats
+        // (see repeated_zero_pv_is_idempotent on SM120).
         #pragma unroll
         for(int depth=0;depth<4;depth++){
+            if(ordinary && depth>0 && start+16*depth-8>=keys) continue;
             unsigned P[4];
             #pragma unroll
             for(int i=0;i<4;i++) {
@@ -431,7 +453,7 @@ __device__ __forceinline__ void flash(
                 }
             }
         }
-        if(Pipeline) {
+        if(rotate) {
             auto old=V;
             V=K;
             K=spare;
