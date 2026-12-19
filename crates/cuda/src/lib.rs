@@ -263,6 +263,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             && reference
             && std::env::var("IRO_CUDA_FUSED_SWIGLU").as_deref() != Ok("0"),
         short_qkv: sm120 && reference && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
+        shared_qkv: sm120
+            && reference
+            && std::env::var("IRO_CUDA_SHARED_QKV").as_deref() != Ok("0"),
         short_swiglu: sm120
             && reference
             && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
@@ -402,6 +405,26 @@ struct Recording {
     commands: Vec<Command>,
 }
 impl PackedAttention {
+    // Only the first guided block starts with three copies of the same
+    // projected latent. Require the exact copy suffix before the row-local
+    // AdaLN. Branch contexts are still applied independently after RoPE.
+    fn repeated_input(&self, span: &[Command], a: &PackedAdaLn) -> bool {
+        const LEN: usize = 1500 * 1280;
+        if (self.rows, self.branches.len(), self.batch) != (4500, 3, 1)
+            || (a.rows, a.out, a.index) != (self.rows, self.x, 0)
+            || span.len() < 3
+        {
+            return false;
+        }
+        let copies = &span[span.len() - 3..];
+        let source = copies[0].2;
+        source != a.x
+            && copies.iter().enumerate().all(|(i, &cmd)| {
+                matches!(cmd, (Op::Copy { src: 0, dst, len: LEN }, y, x, _, _)
+                if dst == i * LEN && y == a.x && x == source)
+            })
+    }
+
     fn reads_context_or_weight(&self, id: Id) -> bool {
         self.weights.contains(&id)
             || self
@@ -594,6 +617,75 @@ fn residual_needs_a_complete_overwrite_before_any_read() {
 }
 
 #[test]
+fn sharing_requires_three_complete_identical_inputs_before_adaln() {
+    let a = PackedAdaLn {
+        discard: false,
+        out: 3,
+        x: 1,
+        table: 2,
+        rows: 4500,
+        index: 0,
+    };
+    let q = PackedAttention {
+        batch: 1,
+        rows: 4500,
+        x: a.out,
+        out: 4,
+        weights: [5; 6],
+        start: 0,
+        max_keys: 1501,
+        branches: vec![vec![(6, 7, 1)], vec![], vec![]],
+    };
+    let len = 1500 * 1280;
+    let span = [0, 1, 2].map(|i| {
+        (
+            Op::Copy {
+                src: 0,
+                dst: i * len,
+                len,
+            },
+            a.x,
+            8,
+            0,
+            0,
+        )
+    });
+    assert!(q.repeated_input(&span, &a));
+    assert!(!q.repeated_input(&span[1..], &a));
+    assert!(!q.repeated_input(&span, &PackedAdaLn { index: 6, ..a }));
+    for cmd in [
+        (span[1].0, a.x, 9, 0, 0),
+        (span[1].0, 9, 8, 0, 0),
+        (
+            Op::Copy {
+                src: 1,
+                dst: len,
+                len,
+            },
+            a.x,
+            8,
+            0,
+            0,
+        ),
+        (
+            Op::Copy {
+                src: 0,
+                dst: len,
+                len: len - 1,
+            },
+            a.x,
+            8,
+            0,
+            0,
+        ),
+        span[2],
+    ] {
+        assert!(!q.repeated_input(&[span[0], cmd, span[2]], &a));
+    }
+    assert!(!q.repeated_input(&span.map(|(op, y, ..)| (op, y, y, 0, 0)), &a));
+}
+
+#[test]
 fn adaln_discard_requires_full_overwrite_before_any_read() {
     let mut graph = Recording::default();
     let ada = PackedAdaLn {
@@ -728,6 +820,7 @@ struct Cuda {
     silu: Option<CudaSlice<u16>>,
     fused_swiglu: bool,
     short_qkv: bool,
+    shared_qkv: bool,
     short_swiglu: bool,
     // Only one cached projection input. No extra storage. Invalidate before
     // writing its source ID, reusing scratch, or changing graph execution.
@@ -1041,6 +1134,7 @@ impl Cuda {
         op: &PackedAttention,
         ada: Option<PackedAdaLn>,
         packed_out: bool,
+        shared: bool,
     ) -> Result<()> {
         const D: usize = 1280;
         self.stream.context().bind_to_thread()?;
@@ -1054,6 +1148,11 @@ impl Cuda {
         let kw = self.fp(kw, D)?;
         let slot = (len * 2) as u64;
         let row_bytes = (D * 2) as u64;
+        // Store shared projections in the last branch's slots. In the
+        // packed path each attention overwrites its own Q only after the
+        // pack kernel has read it, including the last consumer.
+        let projected = if shared { rows } else { m };
+        let raw = (m - projected) as u64 * row_bytes;
         // One shared X for four GEMMs, followed by one or more compact
         // SDPA branches in the same slot. All addresses are 256B aligned.
         self.packed = None;
@@ -1064,7 +1163,7 @@ impl Cuda {
             self.run_adaln(ada, pq)?;
         }
         if let Some(p) = &mut self.profile {
-            p.tag("PackedQkv", [m, D, D]);
+            p.tag("PackedQkv", [projected, D, D]);
         }
         if ada.is_none() {
             launch!(self, "pack16", len, pq, x, len as u32, 0u32);
@@ -1097,7 +1196,7 @@ impl Cuda {
         } else {
             for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
                 let w = self.ptr(id, 2 * D * D)?;
-                self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
+                self.packed_projection("gemm_qkv", [projected, D, D], w, pq, dst + raw, work)?;
             }
         }
         let pk = pq + (op.batch * rows) as u64 * row_bytes;
@@ -1106,6 +1205,7 @@ impl Cuda {
         let pairs = rows * D / 2;
         for (j, branches) in op.branches.chunks(op.batch).enumerate() {
             let shift = (j * op.batch * rows) as u64 * row_bytes;
+            let read = if shared { raw } else { shift };
             let mut keys = [0u32; 3];
             // Match ContextSpans in flash.cu. Unused entries have zero length.
             let mut spans = [[[0u64; 3]; 5]; 3];
@@ -1137,9 +1237,9 @@ impl Cuda {
                     .arg(&pq)
                     .arg(&pk)
                     .arg(&pv)
-                    .arg(&(q0 + shift))
-                    .arg(&(k0 + shift))
-                    .arg(&(v0 + shift))
+                    .arg(&(q0 + read))
+                    .arg(&(k0 + read))
+                    .arg(&(v0 + read))
                     .arg(&qw)
                     .arg(&kw)
                     .arg(&(pairs as u32))
@@ -1161,7 +1261,7 @@ impl Cuda {
                     rows,
                     keys[0] as usize,
                     &[],
-                    Some((g0 + shift, packed_out)),
+                    Some((g0 + read, packed_out)),
                 )?;
                 continue;
             }
@@ -2314,7 +2414,7 @@ impl Backend for Cuda {
             start,
             max_keys,
         };
-        self.run_qkv(&op, None, false)?;
+        self.run_qkv(&op, None, false, false)?;
         if let Some(r) = &mut self.recording {
             r.groups
                 .push((std::mem::take(&mut r.commands), Fused::Qkv(op)));
@@ -2481,7 +2581,8 @@ impl Backend for Cuda {
                                     && q.batch == 1
                                     && q.rows / q.branches.len() >= 1024
                                     && cmds.feeds_projection(i + 2, q.out, q.rows);
-                                self.run_qkv(q, Some(a), packed_out)?;
+                                let shared = self.shared_qkv && q.repeated_input(span, &a);
+                                self.run_qkv(q, Some(a), packed_out, shared)?;
                                 groups.next();
                                 continue;
                             }
@@ -2501,7 +2602,7 @@ impl Backend for Cuda {
                 }
                 match op {
                     Fused::Masked(op) => self.run_masked(*op)?,
-                    Fused::Qkv(qkv) => self.run_qkv(qkv, None, false)?,
+                    Fused::Qkv(qkv) => self.run_qkv(qkv, None, false, false)?,
                     Fused::AdaLn(ada) => self.run_adaln(*ada, 0)?,
                     Fused::Mlp(mlp) => self.run_mlp(*mlp, None, None)?,
                     Fused::Attention(attention) => self.run_joint(attention)?,
