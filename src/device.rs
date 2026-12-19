@@ -829,30 +829,30 @@ impl Device {
         )?;
         Ok(used.then_some(y))
     }
-    fn use_tiled_weight(&self, m: usize, n: usize) -> bool {
+    fn use_tiled_weight(&self, m: usize, n: usize, k: usize) -> bool {
         let p = self.pool.borrow();
         // Mixed lengths can retain both layouts. Keep constrained pools on one.
-        self.bf && p.budget >= 4096 * 1048576 && p.backend.prefer_tiled_weight(m, n)
+        self.bf && p.budget >= 4096 * 1048576 && p.backend.prefer_tiled_weight(m, n, k)
     }
-    fn tiled_weight(&self, name: &str, n: usize) -> Result<T> {
+    fn tiled_weight(&self, name: &str, n: usize, k: usize) -> Result<T> {
         self.cached(&format!("tile16:{name}"), || {
             let t = self.main.get(name)?;
             ensure!(
-                t.dtype == DType::F32 && t.shape == [n, 1280],
+                t.dtype == DType::F32 && t.shape == [n, k],
                 "invalid tiled weight {name}"
             );
             let src = self.raw(false, name, false, false)?;
-            let y = self.alloc(n, 1280, 2, true)?;
+            let y = self.alloc(n, k, 2, true)?;
             self.measured("weight_pack", || {
                 let mut p = self.pool.borrow_mut();
                 p.stats.dispatches += 1;
-                p.backend.pack_tiled_weight(y.id(), src.id(), n)
+                p.backend.pack_tiled_weight(y.id(), src.id(), n, k)
             })?;
             Ok(y)
         })
     }
     pub(crate) fn packed_mlp(&self, x: &T, block: &str) -> Result<Option<T>> {
-        let tiled = self.use_tiled_weight(x.rows, 3680);
+        let tiled = self.use_tiled_weight(x.rows, 3680, 1280);
         let load = |suffix: &str, rows: usize, cols: usize| -> Result<T> {
             let name = format!("{block}.mlp.{suffix}");
             ensure!(
@@ -860,8 +860,8 @@ impl Device {
                 "unexpected MLP bias"
             );
             let key = format!("{name}.weight");
-            if tiled && rows == 3680 {
-                return self.tiled_weight(&key, rows);
+            if tiled && self.use_tiled_weight(x.rows, rows, cols) {
+                return self.tiled_weight(&key, rows, cols);
             }
             let t = self.cached(&key, || self.raw(false, &key, true, true))?;
             ensure!((t.rows, t.d) == (rows, cols), "MLP shape {key}");
@@ -901,11 +901,11 @@ impl Device {
         if packed
             && !gemv
             && x.d == 1280
-            && self.use_tiled_weight(x.rows, 1280)
+            && self.use_tiled_weight(x.rows, 1280, 1280)
             && self.main.get(&key)?.shape == [1280, 1280]
             && self.main.get(&bias).is_err()
         {
-            let w = self.tiled_weight(&key, 1280)?;
+            let w = self.tiled_weight(&key, 1280, 1280)?;
             let y = self.empty(x.rows, 1280)?;
             let mut p = self.pool.borrow_mut();
             if p.backend.tiled_projection(y.id(), x.id(), w.id(), x.rows)? {

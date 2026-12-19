@@ -25,6 +25,7 @@ impl Node {
         self.grid.shader = crate::dispatch::ADALN_PACK;
         self.grid.groups[0] = 8;
         self.grid.constants[10] = 1;
+        self.grid.constants[11] = pack.grid.constants[11];
         self.buffers[3] = pack.buffers[0];
         true
     }
@@ -123,6 +124,7 @@ pub(super) fn fuse_with_pack(nodes: Vec<Node>, pack_enabled: bool) -> Vec<Node> 
                 node.grid.shader,
                 node.grid.constants[0],
                 node.grid.constants[2],
+                node.grid.constants[11],
             );
             if pack.is_some_and(|(a, b, n)| same(dst, a) && same(src, b) && layout == n) {
                 continue;
@@ -263,6 +265,9 @@ mod tests {
             2
         );
         assert_eq!(count(vec![pack(1500), pack(3000)]), 2);
+        let mut tiled = pack(75);
+        tiled.grid.constants[11] = 1;
+        assert_eq!(count(vec![pack(75), tiled, pack(75)]), 3);
         let rf = |k| {
             let mut n = pack(50);
             n.grid.shader = crate::dispatch::RF_PACK;

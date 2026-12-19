@@ -15,5 +15,9 @@ uvec2 pack4(vec4 v) {
 void main() {
     uint i=gl_GlobalInvocationID.x;
     uint src=i+(branch?p[1]*160:0u), dst=i+(branch?p[2]*160:0u);
+    // For short projections put both 16x16 K fragments in one 32x16
+    // tile. Each adjacent pair of uvec4 values forms one row of a tile.
+    if(!branch && p[11]!=0)
+        dst=(i/5120)*5120+(i%160)/2*64+(i/160%32)*2+i%2;
     y[dst]=i*8<p[0]*1280 ? uvec4(pack4(a[2*src]),pack4(a[2*src+1])) : uvec4(0u);
 }

@@ -281,22 +281,22 @@ pub trait Backend {
     ) -> Result<bool> {
         Ok(false)
     }
-    /// BF16 gate, up and down projections [w1, w3, w2] for a 1280-wide input.
-    /// The intermediate width is 3680. The result is BF16 rounded in FP32 storage.
-    /// Optional 16x16 BF16 weight layout for bias-free [n,1280] projections.
-    fn prefer_tiled_weight(&self, _m: usize, _n: usize) -> bool {
+    /// Optional 16x16 BF16 weight layout for bias-free [n,k] projections.
+    fn prefer_tiled_weight(&self, _m: usize, _n: usize, _k: usize) -> bool {
         false
     }
-    fn pack_tiled_weight(&mut self, _out: Id, _src: Id, _n: usize) -> Result<()> {
+    fn pack_tiled_weight(&mut self, _out: Id, _src: Id, _n: usize, _k: usize) -> Result<()> {
         anyhow::bail!("unsupported tiled weight")
     }
     fn tiled_projection(&mut self, _out: Id, _x: Id, _weight: Id, _m: usize) -> Result<bool> {
         Ok(false)
     }
-    /// Only gate and up use tiles. Down stays row-major.
+    /// Gate and up use tiles. Down uses the layout selected for [1280,3680].
     fn tiled_mlp(&mut self, _out: Id, _x: Id, _weights: [Id; 3], _rows: usize) -> Result<bool> {
         Ok(false)
     }
+    /// BF16 gate, up and down projections [w1, w3, w2] for a 1280-wide input.
+    /// The intermediate width is 3680. The result is BF16 rounded in FP32 storage.
     fn packed_mlp(&mut self, _out: Id, _x: Id, _weights: [Id; 3], _rows: usize) -> Result<bool> {
         Ok(false)
     }

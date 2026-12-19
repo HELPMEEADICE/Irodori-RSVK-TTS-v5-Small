@@ -134,7 +134,11 @@ void main(){
         case 0: emitValue(i,mapValue(i,d,p[3],uintBitsToFloat(p[4])));break;
         case 1: {
             vec2 pair=vec2(a[i*2],i*2+1<d?a[i*2+1]:0.);
-            uint pos=p[7]==0?i:(i/10240)*10240+(i%640)/8*128+(i/640%16)*8+i%8;
+            uint pos=i;
+            if(p[7]!=0){
+                uint stride=p[7], block=16*stride;
+                pos=i/block*block+(i%stride)/8*128+(i/stride%16)*8+i%8;
+            }
             y[pos]=uintBitsToFloat(p[9]!=0?(fp16(pair.x)|(fp16(pair.y)<<16)):(bf16(pair.x)|(bf16(pair.y)<<16)));
             break;
         }

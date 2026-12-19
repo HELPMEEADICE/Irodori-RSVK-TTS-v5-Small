@@ -96,6 +96,7 @@ pub(super) fn label(grid: &Grid, shapes: bool) -> String {
         crate::dispatch::PACK_KV => "pack_kv",
         crate::dispatch::TILED_PROJ => "tiled_proj",
         crate::dispatch::TILED_GATE => "tiled_gate",
+        crate::dispatch::TILED_DOWN => "tiled_down",
         crate::dispatch::SHORT_PROJ => "short_proj",
         crate::dispatch::SHORT_GATE => "short_gate",
         crate::dispatch::SHORT_DOWN => "short_down",
