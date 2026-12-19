@@ -307,3 +307,11 @@ CUDA 实卡套件、20 组严格解码接缝和 10 组 fp16_acc32 接缝通过�
 同噪声 Python Golden 覆盖 short、passage、long、ref、tag、continuation、caption 和 alternating，共 575 项原阈值检查通过。另有 4 项时长检查，三句预测 177.43342200099534 帧，实际 177 帧（7.08 秒）。8 份生产回放 WAV 都与 RF18 对应文件逐位相同。与 Python 对照时，固定长句的最终 latent 相同，WAV 信噪比为 67.04 dB。试听了完整三句，句间停顿正常。
 
 单端 CUDA 和双端 Release 构建通过。rf19 的 CUDA 包从性能对照用的固定文件制作，程序 SHA256 为 `0C97E489AF54169D70EE471AC1255EA415855B7B43D68A38FECDCCD057200BDC`。按 CUDA 包清单读回校验了 73 个条目，ZIP SHA256 为 `66118460570FB14B2F1194E391993DB5803C333F39D24D29533132B25ECE9C67`。无 SDK 路径下合成、API 16 项任务、WebSocket 取消和 IPC 退出测试通过。
+
+## RF20 逐位对照与零乘验证
+
+CUDA SM120，RF19 的 217682c 对照 RF20 的 d4fd158。60 秒 long、相同参考与 FP32 噪声、种子 42、40 步、1500 帧、48 kHz，BF16，codec_math=fp16_acc32，decoder_tf32_scope=off。用 `benchmarks/check-long.ps1` 比较 1312 次有序张量写入，覆盖 588 个名称，两个版本及其生产回放的 FP32 音频与 WAV 均逐位相同。合并摘要仍为 `0f915df3403c3aedcf2641f753192ba71cd296c23340ed98358ed4d32c94b798`。输入、程序、所有采样步和速度、全分支块及生产输出摘要见[对照记录](benchmarks/rf20-checks.csv)。
+
+在实卡上令 Z 表示累加器执行一次正零 P 乘正零 V 的 m16n8k8。遍历全部 4294967296 种 FP32 位型，Z(x) 与 x 有 16777214 处不同，Z(Z(x)) 与 Z(x) 没有差异。因此第一次全零乘法保留，只有它后面的全零组允许跳过。相关测试在 [prefix_attention.rs](crates/cuda/tests/prefix_attention.rs)，同时比较普通路径与前缀路径的末块边界及输出哨兵。另用 RF19 内核逐位复核 22 组普通 K8 输入，包含实际的三种键长、尾块边界、全零和不同幅值。
+
+1500 和 4500 行双投影测试在下投影前直接与独立矩阵乘结果比较，覆盖即时执行、CUDA Graph 回放与非整块行列。两档长投影及 CUDA 算子套件通过。严格解码接缝 20 组通过，另测的 fp16_acc32 解码接缝 10 组从 103 到 1500 帧的偏差均为零。试听长句第 0–4、28–32、56–60 秒，未听到明显爆音或断裂。
