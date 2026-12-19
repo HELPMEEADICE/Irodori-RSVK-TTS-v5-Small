@@ -867,8 +867,10 @@ impl Vulkan {
         // Pack once in the first half of output, then consume the suffix
         // first. Its FP32 result starts beyond all packed input. Keep the
         // same descriptor bases so replay observes every RAW/WAR hazard.
+        // Cap the suffix at 12 row tiles (120 down-projection workgroups).
+        // The prefix fits in 24 tiles and 2 * split >= rows throughout.
         let split = if rows > 3000 {
-            rows.div_ceil(2).next_multiple_of(128)
+            (rows - 1536).max(1536)
         } else {
             rows
         };
