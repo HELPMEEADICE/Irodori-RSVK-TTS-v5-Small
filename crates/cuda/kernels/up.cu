@@ -18,6 +18,8 @@ struct UpSource {
         for(int i=0;i<4;i++) {
             int row=base+i*32+threadIdx.x/4;
             p[i]=src+(row<limit ? row : 0)*width+threadIdx.x%4*8;
+            // Hoist the 64-bit source address out of the K loop.
+            asm("mov.b64 %0, %0;" : "+l"(p[i]));
         }
     }
     __device__ __forceinline__ void copy(uint4 tile[][4],int k) const {
@@ -30,12 +32,17 @@ struct UpSource {
     }
 };
 
+template<bool Weight=false>
 __device__ __forceinline__ void up_load(unsigned frag[4][4],
         const uint4 tile[][4],int first,int half_k) {
-    int lane=threadIdx.x%32, chunk_id=half_k*2+lane/16;
+    // X and W consume K in the same order but have different register
+    // layouts. Make the two K8 fragments of each W row consecutive.
+    int lane=threadIdx.x%32;
+    int chunk_id=half_k*2+(Weight ? (lane/8)%2 : lane/16);
+    int row=Weight ? lane%8+8*(lane/16) : lane%16;
     #pragma unroll
     for(int i=0;i<4;i++) {
-        int r=first+i*16+lane%16;
+        int r=first+i*16+row;
         load_k8_tiles<false>(frag[i],(const unsigned*)&tile[r][up_slot(r,chunk_id)]);
     }
 }
@@ -61,29 +68,33 @@ __device__ __forceinline__ void up_product(float (&acc)[4][8][4],UpStage *stages
     asm volatile("cp.async.wait_group 1;" ::: "memory");
     __syncthreads();
     up_load(aa,stages[0].x,wm,0);
-    up_load(bb,stages[0].w,wn,0);
+    up_load<true>(bb,stages[0].w,wn,0);
+    int read=0;
     #pragma unroll 1
     for(int s=0;s<K/32;s++) {
-        UpStage &cur=stages[s%3], &next=stages[(s+2)%3];
-        if(s<K/32-2) xs.copy(next.x,(s+2)*32);
+        UpStage &cur=stages[read], &next=stages[read==0 ? 2 : read-1];
+        read=read==2 ? 0 : read+1;
+        if(s<K/32-2) {
+            xs.copy(next.x,(s+2)*32);
+            ws.copy(next.w,(s+2)*32);
+        }
         up_load(a1,cur.x,wm,1);
-        up_load(b1,cur.w,wn,1);
+        up_load<true>(b1,cur.w,wn,1);
         #pragma unroll
         for(int i=0;i<4;i++) {
             #pragma unroll
-            for(int j=0;j<8;j++) mma<false>(acc[i][j],aa[i],bb[j/2][j%2],bb[j/2][j%2+2]);
+            for(int j=0;j<8;j++) mma<false>(acc[i][j],aa[i],bb[j/2][(j%2)*2],bb[j/2][(j%2)*2+1]);
         }
-        if(s<K/32-2) ws.copy(next.w,(s+2)*32);
         asm volatile("cp.async.commit_group; cp.async.wait_group 1;" ::: "memory");
         __syncthreads();
         if(s<K/32-1){
-            up_load(aa,stages[(s+1)%3].x,wm,0);
-            up_load(bb,stages[(s+1)%3].w,wn,0);
+            up_load(aa,stages[read].x,wm,0);
+            up_load<true>(bb,stages[read].w,wn,0);
         }
         #pragma unroll
         for(int i=0;i<4;i++) {
             #pragma unroll
-            for(int j=0;j<8;j++) mma<false>(acc[i][j],a1[i],b1[j/2][j%2],b1[j/2][j%2+2]);
+            for(int j=0;j<8;j++) mma<false>(acc[i][j],a1[i],b1[j/2][(j%2)*2],b1[j/2][(j%2)*2+1]);
         }
     }
 }
