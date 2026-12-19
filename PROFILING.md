@@ -392,3 +392,9 @@ RTX 5080 Laptop、驱动 621.47，Nsight Systems 2026.1.3 同时记录 1 次预�
 |1514|396|3072|3056|
 
 每个完整键块中，QK 和 PV 各执行 64 次 m16n8k8。表中按源码的循环边界计算，包括尾块。相对完整乘法工作量，尾块只省去约 1%。[寄存器吞吐探针](crates/cuda/examples/attention_throughput.rs)用于判断这个上限，运行 `cargo run --release --offline -p iro-cuda --example attention_throughput`。它会使用当前源码的完整注意力，同时测两种独立的寄存器乘法。
+
+### CUDA 功耗与温度限制
+
+在长句 `stress.ps1` 命令中用 `-PowerReasons` 代替 `-Telemetry`，可把 nvidia-smi 的采样间隔从 1 秒改为 200 ms，并记录每张 GPU 的编号和四项时钟限制标志。此选项先检查驱动查询是否可用，不更改功耗或时钟。文件仍是输出目录中的 `cuda-long.jsonl.gpu.csv`。用 `./benchmarks/telemetry.ps1 -Out <该目录> -PowerReasons` 按 GPU 统计。
+
+`busy_samples` 是利用率至少 80% 的采样点数。其余四项给出这些点中软件功耗上限、软件过热、硬件过热、外部功率制动分别处于 Active 的次数。某一项有未知值时该项留空，没有高负载样本时四项均留空。各标志可能同时出现。采样覆盖整个设备和预热期，无法由此推算某个内核的限频时长或消耗的能量。

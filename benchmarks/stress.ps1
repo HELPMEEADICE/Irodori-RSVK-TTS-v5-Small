@@ -10,9 +10,11 @@ param(
     [ValidateRange(1,10000)] [int]$Runs=10,
     [switch]$Telemetry,
     [ValidateSet('auto','fp32','tf32','fp16_acc32')][string]$DecoderMath,
-    [ValidateRange(0,65535)][int]$Device
+    [ValidateRange(0,65535)][int]$Device,
+    [switch]$PowerReasons
 )
 $ErrorActionPreference='Stop'
+if ($PowerReasons -and $Backend -ne 'cuda') {throw 'PowerReasons requires CUDA'}
 $seconds='1,2,5,10,20,30,45,60'
 $argumentsList=@()
 if ($PSBoundParameters.ContainsKey('Device')) {
@@ -71,9 +73,17 @@ if(Test-Path -LiteralPath $dest){throw "Choose a fresh -Out directory to preserv
 $argumentsList+=@('--seconds',$seconds,'--warmup',$Warmup,'--runs',$Runs,'--budget-mib',6144)
 $monitor=$null
 try {
-if($Telemetry){
+if($Telemetry -or $PowerReasons){
     $fields='timestamp,name,pstate,temperature.gpu,power.draw,clocks.sm,clocks.mem,utilization.gpu,utilization.memory,memory.used'
-    $monitor=Start-Process nvidia-smi -ArgumentList "--query-gpu=$fields --format=csv -l 1" -WindowStyle Hidden -RedirectStandardOutput "$dest.gpu.csv" -PassThru
+    $interval='-l 1'
+    if($PowerReasons){
+        # Device-wide observations, including startup and warmup. Never set clocks or power.
+        $fields+=',clocks_event_reasons.sw_power_cap,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown,clocks_event_reasons.hw_power_brake_slowdown,index'
+        $interval='-lms 200'
+        & nvidia-smi "--query-gpu=$fields" --format=csv | Out-Null
+        if($LASTEXITCODE -ne 0){throw 'nvidia-smi cannot query clock event reasons'}
+    }
+    $monitor=Start-Process nvidia-smi -ArgumentList "--query-gpu=$fields --format=csv $interval" -WindowStyle Hidden -RedirectStandardOutput "$dest.gpu.csv" -PassThru
 }
 if ($Backend -eq 'python'){
     & "$Reference/build_venv/python.exe" -B "$PSScriptRoot/../tools/golden/benchmark.py" --reference $Reference --out $dest @argumentsList
