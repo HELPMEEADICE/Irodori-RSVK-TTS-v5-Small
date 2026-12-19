@@ -23,6 +23,8 @@ use std::{collections::HashMap, sync::Arc};
 mod fuse;
 mod lt;
 mod profile;
+#[cfg(test)]
+mod short_tests;
 use profile::{Call, Profile};
 
 /// CUDA driver counters in bytes. Device free space includes other processes.
@@ -130,7 +132,9 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "\n",
             include_str!("../kernels/up.cu"),
             "\n",
-            include_str!("../kernels/conv7.cu")
+            include_str!("../kernels/conv7.cu"),
+            "\n",
+            include_str!("../kernels/short.cu")
         ),
         nvrtc::CompileOptions {
             name: Some("ops.cu".into()),
@@ -213,6 +217,8 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
             "dual_swiglu",
             "up_swiglu",
             "conv7_fused_half",
+            "short_qkv",
+            "short_swiglu",
             "head_matrix_k8",
             "head_packed_matrix_k8",
         ] {
@@ -256,6 +262,10 @@ pub fn open(index: usize) -> Result<Box<dyn Backend>> {
         fused_swiglu: sm120
             && reference
             && std::env::var("IRO_CUDA_FUSED_SWIGLU").as_deref() != Ok("0"),
+        short_qkv: sm120 && reference && std::env::var("IRO_CUDA_SHORT_QKV").as_deref() != Ok("0"),
+        short_swiglu: sm120
+            && reference
+            && std::env::var("IRO_CUDA_SHORT_SWIGLU").as_deref() != Ok("0"),
         packed: None,
         reuse_input: std::env::var("IRO_CUDA_REUSE_X").as_deref() != Ok("0"),
         bf16_output: matches!(
@@ -717,6 +727,8 @@ struct Cuda {
     scratch: Option<CudaSlice<u8>>,
     silu: Option<CudaSlice<u16>>,
     fused_swiglu: bool,
+    short_qkv: bool,
+    short_swiglu: bool,
     // Only one cached projection input. No extra storage. Invalidate before
     // writing its source ID, reusing scratch, or changing graph execution.
     packed: Option<(Id, usize)>,
@@ -1057,9 +1069,36 @@ impl Cuda {
         if ada.is_none() {
             launch!(self, "pack16", len, pq, x, len as u32, 0u32);
         }
-        for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
-            let w = self.ptr(id, 2 * D * D)?;
-            self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
+        // The four contiguous slots are the z slices of the same grid.
+        // Only replace the DiT plan with its matching three K partitions.
+        if self.short_qkv
+            && (193..=240).contains(&m)
+            && self.velocity.as_ref().is_some_and(|lt| lt.dit(m, D, D))
+        {
+            let [q, k, v, g] = [q, k, v, g].map(|id| self.ptr(id, 2 * D * D));
+            let (q, k, v, g) = (q?, k?, v?, g?);
+            let cfg = LaunchConfig {
+                grid_dim: ((D / 64) as u32, m.div_ceil(80) as u32, 4),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            measure!(self, "short_qkv", Call::Kernel, unsafe {
+                self.stream
+                    .launch_builder(&self.f["short_qkv"])
+                    .arg(&q0)
+                    .arg(&pq)
+                    .arg(&q)
+                    .arg(&k)
+                    .arg(&v)
+                    .arg(&g)
+                    .arg(&(m as u32))
+                    .launch(cfg)?;
+            });
+        } else {
+            for (id, dst) in [(q, q0), (k, k0), (v, v0), (g, g0)] {
+                let w = self.ptr(id, 2 * D * D)?;
+                self.packed_projection("gemm_qkv", [m, D, D], w, pq, dst, work)?;
+            }
         }
         let pk = pq + (op.batch * rows) as u64 * row_bytes;
         let kv_bytes = op.max_keys as u64 * row_bytes;
@@ -1167,6 +1206,7 @@ impl Cuda {
         if self.silu.is_none() {
             let Ok(mut table) = (unsafe { self.stream.alloc::<u16>(65536) }) else {
                 self.fused_swiglu = false;
+                self.short_swiglu = false;
                 return Ok(None);
             };
             let cfg = LaunchConfig {
@@ -1229,21 +1269,29 @@ impl Cuda {
         if ada.is_none() {
             launch!(self, "pack16", len, y, input, len as u32, 0u32);
         }
-        let table = if self.fused_swiglu && matches!(rows, 1500 | 4500) {
+        let short = self.short_swiglu
+            && (65..=80).contains(&rows)
+            && self.velocity.as_ref().is_some_and(|lt| lt.dit(rows, H, D));
+        let table = if short || self.fused_swiglu && matches!(rows, 1500 | 4500) {
             self.silu_table()?
         } else {
             None
         };
         if let Some(lut) = table {
-            let dual = rows == 1500;
-            let name = if dual { "dual_swiglu" } else { "up_swiglu" };
-            let tile = if dual { 64 } else { 128 };
+            let dual = short || rows == 1500;
+            let (name, tile, height, threads) = if short {
+                ("short_swiglu", 32, 80, 64)
+            } else if dual {
+                ("dual_swiglu", 64, 128, 128)
+            } else {
+                ("up_swiglu", 128, 128, 128)
+            };
             if !dual {
                 self.packed_projection("gemm_up", [rows, H, D], w1, y, gate, work)?;
             }
             let cfg = LaunchConfig {
-                grid_dim: (H.div_ceil(tile) as u32, rows.div_ceil(128) as u32, 1),
-                block_dim: (128, 1, 1),
+                grid_dim: (H.div_ceil(tile) as u32, rows.div_ceil(height) as u32, 1),
+                block_dim: (threads, 1, 1),
                 shared_mem_bytes: 0,
             };
             // The partial fusion reads and replaces gate. The full fusion
@@ -1482,7 +1530,11 @@ impl Cuda {
                 // The padded phase pack contains six additional rows, so
                 // every window can read all 7*C elements without im2col.
                 let cfg = LaunchConfig {
-                    grid_dim: ((pitch * dilation).div_ceil(64) as u32, (channels / 96) as u32, 1),
+                    grid_dim: (
+                        (pitch * dilation).div_ceil(64) as u32,
+                        (channels / 96) as u32,
+                        1,
+                    ),
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 };

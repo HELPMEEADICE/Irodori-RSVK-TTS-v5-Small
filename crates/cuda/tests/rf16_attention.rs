@@ -19,6 +19,7 @@ fn input(g: &mut dyn Backend, rows: usize, seed: &mut u32, scale: f32) -> Result
 fn run(mode: &str) -> Result<Vec<Vec<u8>>> {
     std::env::set_var("IRO_CUDA_HEAD_KV", mode);
     std::env::set_var("IRO_CUDA_SHORT_PACKED", mode);
+    std::env::set_var("IRO_CUDA_SHORT_QKV", mode);
     let mut backend = iro_cuda::open(0)?;
     let g = &mut *backend;
     g.set_bf16(true);
@@ -43,6 +44,9 @@ fn run(mode: &str) -> Result<Vec<Vec<u8>>> {
     for (rows, extra, branches) in [
         (50, 11, 1),
         (50, 11, 3),
+        (75, 11, 3),
+        (193, 17, 1),
+        (80, 13, 3),
         (1024, 64, 1),
         (1025, 64, 1),
         (1087, 1, 1),
