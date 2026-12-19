@@ -1148,6 +1148,39 @@ impl Backend for Vulkan {
         grid.constants[7] = (k / 2) as u32;
         self.enqueue(grid, [y, a, a, a])
     }
+    fn repack_tiled_weight(
+        &mut self,
+        out: Id,
+        src: Id,
+        n: usize,
+        k: usize,
+        to_tiled: bool,
+    ) -> Result<()> {
+        ensure!(
+            out != src && self.prefer_tiled_weight(16, n, k),
+            "invalid packed weight conversion"
+        );
+        let a = self.arena.view(src)?;
+        let y = self.arena.view(out)?;
+        ensure!(
+            a.range.min(y.range) >= (n * k * 2) as u64,
+            "undersized packed weight buffer"
+        );
+        let grid = Grid::element(&[15, n * k / 8, k / 8, to_tiled as usize])?;
+        // Both caches stay live. Record the conversion only on the primary.
+        // If the output once served as scratch in this capture, a replay
+        // could clobber it before the first read. Invalidate as for upload.
+        let capture = self.capture.take().filter(|nodes| {
+            !nodes.iter().any(|node| {
+                node.buffers
+                    .iter()
+                    .any(|b| b.buffer == y.buffer && b.offset == y.offset)
+            })
+        });
+        self.enqueue(grid, [y, a, a, a])?;
+        self.capture = capture;
+        Ok(())
+    }
     fn tiled_projection(&mut self, out: Id, x: Id, weight: Id, m: usize) -> Result<bool> {
         if !self.prefer_tiled_weight(m, 1280, 1280) {
             return Ok(false);
@@ -1870,6 +1903,76 @@ impl Backend for Vulkan {
         self.failed = false;
         Ok(())
     }
+}
+
+#[test]
+#[ignore = "scheduled BF16 Vulkan GPU required"]
+fn compare_cached_weight_layouts() -> Result<()> {
+    let mut gpu = open_device(0, true)?;
+    gpu.set_bf16(true);
+    for (n, k) in [(1280, 1280), (3680, 1280), (1280, 3680)] {
+        if !gpu.prefer_tiled_weight(16, n, k) {
+            continue;
+        }
+        let len = n * k;
+        let src = gpu.alloc(len * 4)?;
+        let linear = gpu.alloc(len * 2)?;
+        let tiled = gpu.alloc(len * 2)?;
+        let out = gpu.alloc(len * 2)?;
+        let small = gpu.alloc(16)?;
+        gpu.normal(src, len, 47, 0)?;
+        gpu.run(Op::Pack { len }, linear, src, 0, 0)?;
+        gpu.pack_tiled_weight(tiled, src, n, k)?;
+        assert!(gpu.repack_tiled_weight(linear, linear, n, k, true).is_err());
+        assert!(gpu.repack_tiled_weight(out, small, n, k, true).is_err());
+        assert!(gpu.repack_tiled_weight(small, linear, n, k, true).is_err());
+        for (input, expected, to_tiled) in [(linear, tiled, true), (tiled, linear, false)] {
+            let mut actual = vec![0; len * 2];
+            let mut reference = vec![0; len * 2];
+            gpu.graph_begin();
+            gpu.run(
+                Op::Copy {
+                    src: 0,
+                    dst: 0,
+                    len: 4,
+                },
+                small,
+                src,
+                0,
+                0,
+            )?;
+            gpu.repack_tiled_weight(out, input, n, k, to_tiled)?;
+            assert!(gpu.capture.as_ref().is_some_and(|nodes| nodes.len() == 1));
+            gpu.graph_end()?;
+            assert!(gpu.graph_replay()?);
+            gpu.download(out, &mut actual)?;
+            gpu.download(expected, &mut reference)?;
+            ensure!(
+                actual == reference,
+                "weight repack mismatch {n}x{k}, to_tiled={to_tiled}"
+            );
+            gpu.graph_begin();
+            gpu.run(
+                Op::Copy {
+                    src: 0,
+                    dst: 0,
+                    len: 4,
+                },
+                out,
+                small,
+                0,
+                0,
+            )?;
+            gpu.repack_tiled_weight(out, input, n, k, to_tiled)?;
+            assert!(gpu.capture.is_none());
+            gpu.graph_end()?;
+            assert!(!gpu.graph_replay()?);
+        }
+        for id in [src, linear, tiled, out, small] {
+            gpu.free(id)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -288,6 +288,19 @@ pub trait Backend {
     fn pack_tiled_weight(&mut self, _out: Id, _src: Id, _n: usize, _k: usize) -> Result<()> {
         anyhow::bail!("unsupported tiled weight")
     }
+    /// Convert the other cached BF16 layout without re-rounding the weights.
+    /// Both buffers are persistent. This is a one-time cache fill, even if a
+    /// sampling graph is being recorded.
+    fn repack_tiled_weight(
+        &mut self,
+        _out: Id,
+        _src: Id,
+        _n: usize,
+        _k: usize,
+        _to_tiled: bool,
+    ) -> Result<()> {
+        anyhow::bail!("unsupported weight repack")
+    }
     fn tiled_projection(&mut self, _out: Id, _x: Id, _weight: Id, _m: usize) -> Result<bool> {
         Ok(false)
     }

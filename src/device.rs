@@ -649,6 +649,11 @@ impl Device {
         ensure!(t.dtype == DType::F32, "not F32 {name}");
         let rows = if t.shape.len() > 1 { t.shape[0] } else { 1 };
         let d = t.data.len() / 4 / rows;
+        if !codec && pack && persist && self.use_tiled_weight(16, rows, d) {
+            if let Some(y) = self.repack_weight(&format!("tile16:{name}"), rows, d, false)? {
+                return Ok(y);
+            }
+        }
         let src = self.alloc(rows, d, 4, persist && !pack)?;
         self.measured("weight_upload", || self.upload(&src, t.data))?;
         if !pack {
@@ -834,6 +839,25 @@ impl Device {
         // Mixed lengths can retain both layouts. Keep constrained pools on one.
         self.bf && p.budget >= 4096 * 1048576 && p.backend.prefer_tiled_weight(m, n, k)
     }
+    // Only called on a cache miss. Keep the source alive across allocation,
+    // even if the pool must purge idle buffers to make space for the output.
+    fn repack_weight(&self, source: &str, n: usize, k: usize, to_tiled: bool) -> Result<Option<T>> {
+        let Some(src) = self.cache.borrow().get(source).cloned() else {
+            return Ok(None);
+        };
+        // A plain cache key can also refer to an unpacked FP32 tensor.
+        if (src.rows, src.d, src.capacity()) != (n, k, n * k * 2) {
+            return Ok(None);
+        }
+        let y = self.alloc(n, k, 2, true)?;
+        self.measured("weight_repack", || {
+            let mut p = self.pool.borrow_mut();
+            p.stats.dispatches += 1;
+            p.backend
+                .repack_tiled_weight(y.id(), src.id(), n, k, to_tiled)
+        })?;
+        Ok(Some(y))
+    }
     fn tiled_weight(&self, name: &str, n: usize, k: usize) -> Result<T> {
         self.cached(&format!("tile16:{name}"), || {
             let t = self.main.get(name)?;
@@ -841,6 +865,9 @@ impl Device {
                 t.dtype == DType::F32 && t.shape == [n, k],
                 "invalid tiled weight {name}"
             );
+            if let Some(y) = self.repack_weight(name, n, k, true)? {
+                return Ok(y);
+            }
             let src = self.raw(false, name, false, false)?;
             let y = self.alloc(n, k, 2, true)?;
             self.measured("weight_pack", || {

@@ -3,6 +3,9 @@
 #include "common.glsl"
 layout(local_size_x=128) in;
 #include "snake.glsl"
+// Integer aliases for exact copies of already rounded BF16 weights.
+layout(set=0,binding=0,std430) writeonly buffer Repacked { uvec4 weightOut[]; };
+layout(set=0,binding=1,std430) readonly buffer Packed { uvec4 weightIn[]; };
 layout(constant_id=0) const bool referenceSnake=false;
 
 // GELU(x)=x*Phi(x), using the A&S 7.1.26 approximation for erf.
@@ -253,6 +256,14 @@ void main(){
             if(i<d) y[p[4]+i]=a[i];
             else if(i<p[3]) y[p[4]+i]=b[i-d];
             else y[p[4]+i]=c[i-p[3]];
+            break;
+        }
+        case 15: {
+            // Eight values per vector, two vectors per 16-column row.
+            uint block=16*d;
+            uint pos=i/block*block+(i%d)/2*32+(i/d%16)*2+i%2;
+            if(p[3]!=0) weightOut[pos]=weightIn[i];
+            else weightOut[i]=weightIn[pos];
             break;
         }
     }

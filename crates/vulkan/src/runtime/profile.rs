@@ -73,6 +73,7 @@ pub(super) fn label(grid: &Grid, shapes: bool) -> String {
             "modulate",
             "pack_branch",
             "pack_residual",
+            "weight_repack",
         ][p[0] as usize],
         1 => ["rmsnorm", "layernorm", "weightnorm"][p[3] as usize],
         2 if p[3] != 0 => "gemm_packed",
